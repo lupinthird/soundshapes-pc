@@ -1,0 +1,8 @@
+gamedata/
+saves/
+pc/build/
+pc/soundshapes
+*.o
+*.elf
+reference/
+*.pdf
