@@ -1,0 +1,38 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+struct DrawVert {
+    float x = 0, y = 0, r = 1, g = 1, b = 1, a = 1, u = 0, v = 0;
+};
+
+struct DrawCmd {
+    enum Type { Clear, Triangles } type = Triangles;
+    int texture = 0;
+    float r = 0, g = 0, b = 0, a = 1;
+    float left = -1, right = 1, bottom = -1, top = 1;
+    std::vector<DrawVert> verts;
+};
+
+class Draw {
+public:
+    bool init(void* sdlWindow);
+    void shutdown();
+    int upload(const uint8_t* rgba, int w, int h);
+    void destroyTexture(int id);
+    void clearCommands();
+    void addClear(float r, float g, float b, float a);
+    void addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top);
+    void flush(int width, int height, float left, float right, float bottom, float top);
+    bool ready() const { return ready_; }
+
+private:
+    bool ready_ = false;
+    void* window_ = nullptr;
+    void* gl_ = nullptr;
+    unsigned vao_ = 0, vbo_ = 0, program_ = 0;
+    int locView_ = -1, locSampler_ = -1, locTextured_ = -1;
+    std::vector<unsigned> textures_;
+    std::vector<DrawCmd> cmds_;
+};
