@@ -30,6 +30,67 @@ void paintSilhouette(FsaFrame& frame) {
     }
 }
 
+// The stream fills column 0 from top to bottom, then column 1.
+void columnToRow(std::vector<uint8_t>& index, int w, int h) {
+    const size_t pixels = (size_t)w * (size_t)h;
+    if (index.size() < pixels || w <= 0 || h <= 0) return;
+    std::vector<uint8_t> row(pixels);
+    for (size_t i = 0; i < pixels; ++i) {
+        const size_t x = i / (size_t)h;
+        const size_t y = i % (size_t)h;
+        row[y * (size_t)w + x] = index[i];
+    }
+    index.swap(row);
+}
+
+// Column-major art sits 90° counter-clockwise. Turn it clockwise.
+void quarterTurnCW(std::vector<uint8_t>& index, int& w, int& h) {
+    const size_t pixels = (size_t)w * (size_t)h;
+    if (index.size() < pixels || w <= 0 || h <= 0) return;
+    std::vector<uint8_t> turned(pixels);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int nx = h - 1 - y;
+            const int ny = x;
+            turned[(size_t)ny * (size_t)h + (size_t)nx] = index[(size_t)y * (size_t)w + (size_t)x];
+        }
+    }
+    index.swap(turned);
+    const int oldW = w;
+    w = h;
+    h = oldW;
+}
+
+// The clockwise turn leaves the picture mirrored. Flip it back across X.
+void mirrorX(std::vector<uint8_t>& index, int w, int h) {
+    const size_t pixels = (size_t)w * (size_t)h;
+    if (index.size() < pixels || w <= 1 || h <= 0) return;
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = index.data() + (size_t)y * (size_t)w;
+        for (int x = 0; x < w / 2; ++x) std::swap(row[x], row[w - 1 - x]);
+    }
+}
+
+bool decompressRle(const uint8_t* src, size_t n, size_t pixels, std::vector<uint8_t>& out) {
+    out.clear();
+    if (pixels == 0 || n < 2) return false;
+    out.reserve(pixels);
+    size_t i = 0;
+    while (i + 1 < n && out.size() < pixels) {
+        uint8_t value = src[i];
+        unsigned count = src[i + 1];
+        i += 2;
+        if (count == 255 && i < n) {
+            count = 255u * src[i];
+            ++i;
+        }
+        if (count == 0) continue;
+        if (out.size() + count > pixels) return false;
+        out.insert(out.end(), count, value);
+    }
+    return out.size() == pixels;
+}
+
 bool unpackRaw(const uint8_t* payload, size_t payloadLen, FsaFrame& frame) {
     const size_t pixels = (size_t)frame.width * (size_t)frame.height;
     if (pixels == 0) return false;
@@ -63,6 +124,52 @@ bool unpackRaw(const uint8_t* payload, size_t payloadLen, FsaFrame& frame) {
 
 } // namespace
 
+void indexedDefaultPalette(uint8_t pal[16][4]) {
+    const uint8_t k[16][4] = {
+        {0, 0, 0, 0},       {255, 255, 255, 255}, {236, 236, 236, 255}, {210, 210, 210, 255},
+        {170, 170, 170, 255}, {96, 96, 96, 255}, {18, 18, 22, 255},     {40, 40, 46, 255},
+        {255, 255, 255, 255}, {255, 255, 255, 255}, {190, 190, 190, 255}, {255, 255, 255, 255},
+        {230, 230, 230, 255}, {24, 24, 28, 255}, {255, 255, 255, 255}, {12, 12, 16, 255},
+    };
+    std::memcpy(pal, k, sizeof k);
+}
+
+void applyIndexedPalette(std::vector<uint8_t>& rgba, const std::vector<uint8_t>& index, int w, int h,
+                         const uint8_t pal[16][4]) {
+    const size_t pixels = (size_t)w * (size_t)h;
+    rgba.assign(pixels * 4, 0);
+    if (index.size() < pixels || w <= 0 || h <= 0) return;
+    for (size_t i = 0; i < pixels; ++i) {
+        uint8_t byte = index[i];
+        int lo = byte & 15;
+        int hi = byte >> 4;
+        const uint8_t* a = pal[lo];
+        const uint8_t* b = pal[hi];
+        uint8_t* p = rgba.data() + i * 4;
+        if (lo == hi) {
+            p[0] = a[0];
+            p[1] = a[1];
+            p[2] = a[2];
+            p[3] = a[3];
+        } else if (lo == 0) {
+            p[0] = b[0];
+            p[1] = b[1];
+            p[2] = b[2];
+            p[3] = b[3] / 2;
+        } else if (hi == 0) {
+            p[0] = a[0];
+            p[1] = a[1];
+            p[2] = a[2];
+            p[3] = a[3] / 2;
+        } else {
+            p[0] = (uint8_t)((a[0] + b[0]) / 2);
+            p[1] = (uint8_t)((a[1] + b[1]) / 2);
+            p[2] = (uint8_t)((a[2] + b[2]) / 2);
+            p[3] = (uint8_t)((a[3] + b[3]) / 2);
+        }
+    }
+}
+
 FsaFile parseFsa(const uint8_t* data, size_t size) {
     FsaFile file;
     if (!data || size < 0x40) return file;
@@ -88,17 +195,36 @@ FsaFile parseFsa(const uint8_t* data, size_t size) {
         if ((size_t)off + 16 <= payloadLen && (size_t)off + len <= payloadLen && len >= 16 &&
             std::memcmp(payload + off, "BCI ", 4) == 0) {
             const uint8_t* bci = payload + off;
-            frame.height = bci[4];
+            frame.height = le16(bci + 4);
             frame.width = le16(bci + 6);
             const uint32_t count = le32(bci + 8);
-            if (frame.width == 0 || frame.height == 0 ||
-                (uint32_t)frame.width * (uint32_t)frame.height != count) {
-                frame.width = frame.width ? frame.width : 1;
-                frame.height = frame.height ? frame.height : 1;
+            const uint32_t flags = le32(bci + 12);
+            if (frame.width <= 0 || frame.height <= 0 || frame.width > 8192 || frame.height > 8192) {
+                frame.width = 32;
+                frame.height = 32;
             }
+            const size_t pixels = (size_t)frame.width * (size_t)frame.height;
             const uint8_t* pix = bci + 16;
             const size_t pixLen = len > 16 ? len - 16 : 0;
-            if (!unpackRaw(pix, pixLen, frame)) paintSilhouette(frame);
+            bool indexed = false;
+            if ((flags & 1u) || pixLen < pixels) {
+                indexed = decompressRle(pix, pixLen, pixels, frame.index);
+            }
+            if (!indexed && pixLen >= pixels && pixLen < pixels * 4 && (count == pixels || pixLen == pixels)) {
+                frame.index.assign(pix, pix + pixels);
+                indexed = true;
+            }
+            if (indexed) {
+                columnToRow(frame.index, frame.width, frame.height);
+                quarterTurnCW(frame.index, frame.width, frame.height);
+                mirrorX(frame.index, frame.width, frame.height);
+                uint8_t pal[16][4];
+                indexedDefaultPalette(pal);
+                applyIndexedPalette(frame.rgba, frame.index, frame.width, frame.height, pal);
+            } else if (!unpackRaw(pix, pixLen, frame)) {
+                frame.index.clear();
+                paintSilhouette(frame);
+            }
         } else {
             frame.width = 32;
             frame.height = 32;

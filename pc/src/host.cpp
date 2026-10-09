@@ -62,11 +62,13 @@ struct DList {
     std::vector<RecTri> tris;
     bool consumed = false;
     bool dirty = false;
+    bool staticCapture = false;
     float lineWidth = 0.01f;
 };
 
 struct Shape {
     int type = 0;
+    int quality = 0;
     std::vector<float> xy;
 };
 
@@ -112,12 +114,18 @@ struct EntityRec {
 
 struct Anim {
     std::vector<int> frames;
+    std::vector<std::vector<uint8_t>> index;
+    std::vector<int> frameW;
+    std::vector<int> frameH;
+    uint8_t pal[16][4]{};
+    std::string path;
     int cur = 0;
     int srcW = 1;
     int srcH = 1;
     double acc = 0;
     bool playing = true;
     bool once = false;
+    bool indexed = false;
 };
 
 struct Vec2 {
@@ -134,6 +142,7 @@ struct App::Detail {
     std::unordered_map<int, bool> down;
     float padX = 0, padY = 0, padRX = 0, padRY = 0;
     std::unordered_map<std::string, std::array<float, 3>> colours;
+    int colourScheme = 1;
     std::unordered_map<std::string, Sample> sounds;
     std::mt19937 rng{1};
     int nextEnt = 1;
@@ -168,6 +177,7 @@ struct App::Detail {
     bool paused = false;
     bool inputEnabled = true;
     bool modal = false;
+    bool drawEntities = false;
     int soundsPlayed = 0;
     double viewScale = 1;
     std::unordered_map<std::string, int> keyCode;
@@ -183,6 +193,11 @@ namespace {
 // 120 BPM and eight steps per quarter note. Two steps fill one editor cell,
 // so the 16-cell tutorial bar lasts two seconds.
 constexpr double kSeqMsPerStep = 62.5;
+
+// Bitmap pixels are square. The console draws the same frame 4/3 as wide and
+// 2/3 as tall (960-wide layout, pixels twice as wide as they are tall).
+int spriteDisplayW(int px) { return px > 1 ? px * 4 / 3 : px; }
+int spriteDisplayH(int px) { return px > 1 ? px * 2 / 3 : px; }
 
 void ensureGlobalScript(App& app, const std::string& name);
 Value callMethod(App& app, const Value& obj, const char* name, const std::vector<Value>& args);
@@ -667,6 +682,91 @@ void quad(App& app, int li, int tex, const float* xy, const float* uv) {
     tri(app, li, tex, xy[0], xy[1], xy[4], xy[5], xy[6], xy[7], uv[0], uv[1], uv[4], uv[5], uv[6], uv[7]);
 }
 
+void emitShape(App& app, int li, const Shape& sh) {
+    const auto& xy = sh.xy;
+    auto emitLine = [&](float x0, float y0, float x1, float y1) {
+        float dx = x1 - x0, dy = y1 - y0;
+        float len = std::hypot(dx, dy);
+        if (len < 1e-6f) return;
+        float w = dlist(app, li).lineWidth * 0.5f;
+        float nx = -dy / len * w, ny = dx / len * w;
+        float q[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
+        float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+        quad(app, li, 0, q, uv);
+    };
+    auto emitTri = [&](size_t i) {
+        tri(app, li, 0, xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5], 0, 0, 1, 0, 1, 1);
+    };
+    if (sh.type == 6) {
+        for (size_t i = 0; i + 7 < xy.size(); i += 8) {
+            float q[8] = {xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5], xy[i + 6], xy[i + 7]};
+            float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+            quad(app, li, 0, q, uv);
+        }
+    } else if (sh.type == 0) {
+        for (size_t i = 0; i + 3 < xy.size(); i += 4) emitLine(xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
+    } else if (sh.type == 1 || sh.type == 2) {
+        for (size_t i = 0; i + 3 < xy.size(); i += 2) emitLine(xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
+        if (sh.type == 2 && xy.size() >= 4) emitLine(xy[xy.size() - 2], xy[xy.size() - 1], xy[0], xy[1]);
+    } else if (sh.type == 3) {
+        for (size_t i = 0; i + 5 < xy.size(); i += 6) emitTri(i);
+    } else if (sh.type == 4 && xy.size() >= 6) {
+        for (size_t i = 0; i + 5 < xy.size(); i += 2) emitTri(i);
+    } else if (sh.type == 5 && xy.size() >= 6) {
+        for (size_t i = 2; i + 3 < xy.size(); i += 2)
+            tri(app, li, 0, xy[0], xy[1], xy[i], xy[i + 1], xy[i + 2], xy[i + 3], 0, 0, 1, 0, 1, 1);
+    }
+}
+
+Value makeShapeValue(App& app, const std::shared_ptr<Shape>& sh) {
+    auto o = makeNative("shape");
+    o->payload = sh;
+    o->methods["plotVertex"] = [sh](VM&, const Value&, const std::vector<Value>& b) {
+        float x = 0, y = 0;
+        if (!plotXY(b, x, y)) return Value::nul();
+        sh->xy.push_back(x);
+        sh->xy.push_back(y);
+        return Value::nul();
+    };
+    o->methods["endShape"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
+    o->methods["draw"] = [&app, sh](VM&, const Value&, const std::vector<Value>&) {
+        emitShape(app, 0, *sh);
+        return Value::nul();
+    };
+    o->methods["getQuality"] = [sh](VM&, const Value&, const std::vector<Value>&) { return Value::integer(sh->quality); };
+    o->methods["reset"] = [sh](VM&, const Value&, const std::vector<Value>&) {
+        sh->xy.clear();
+        return Value::nul();
+    };
+    o->methods["setAsFilledCircle"] = [sh](VM&, const Value&, const std::vector<Value>& a) {
+        float r = (float)argN(a, 0, 1);
+        int unique = std::max(3, sh->quality - 2);
+        sh->type = 5;
+        sh->xy.clear();
+        sh->xy.push_back(0);
+        sh->xy.push_back(0);
+        for (int i = 0; i <= unique; ++i) {
+            float ang = (float)i / (float)unique * 6.2831853f;
+            sh->xy.push_back(std::cos(ang) * r);
+            sh->xy.push_back(std::sin(ang) * r);
+        }
+        return Value::nul();
+    };
+    o->methods["plotVertices"] = [&app, sh](VM&, const Value&, const std::vector<Value>& a) {
+        int n = (int)sh->xy.size() / 2;
+        int from = argI(a, 0, 0);
+        int to = argI(a, 1, n - 1);
+        if (from < 0) from = 0;
+        if (to >= n) to = n - 1;
+        for (int i = from; i <= to; ++i) {
+            app.detail->buildXY.push_back(sh->xy[(size_t)i * 2]);
+            app.detail->buildXY.push_back(sh->xy[(size_t)i * 2 + 1]);
+        }
+        return Value::nul();
+    };
+    return Value::makeNative(o);
+}
+
 void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
     n->methods["pushMatrix"] = [&app, li](VM&, const Value&, const std::vector<Value>&) {
         auto& L = dlist(app, li);
@@ -680,10 +780,16 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
     };
     n->methods["translate"] = [&app, li](VM&, const Value&, const std::vector<Value>& a) {
         Aff t;
-        t.tx = (float)argN(a, 0);
-        t.ty = (float)argN(a, 1);
+        float x = 0, y = 0;
+        if (!plotXY(a, x, y)) {
+            x = (float)argN(a, 0);
+            y = (float)argN(a, 1);
+        }
+        t.tx = x;
+        t.ty = y;
         auto& L = dlist(app, li);
-        L.mats.back() = t.applied(L.mats.back());
+        // New transform is local: it applies before the matrix already on the stack.
+        L.mats.back() = L.mats.back().applied(t);
         return Value::nul();
     };
     n->methods["scale"] = [&app, li](VM&, const Value&, const std::vector<Value>& a) {
@@ -691,11 +797,15 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
         s.a = (float)argN(a, 0, 1);
         s.d = (float)argN(a, 1, s.a);
         auto& L = dlist(app, li);
-        L.mats.back() = s.applied(L.mats.back());
+        L.mats.back() = L.mats.back().applied(s);
         return Value::nul();
     };
     n->methods["rotateZ"] = [&app, li](VM&, const Value&, const std::vector<Value>& a) {
         float ang = (float)argN(a, 0);
+        if (!a.empty() && a[0].type == Value::Type::Native && a[0].native && a[0].native->typeName == "vector" && a[0].native->payload) {
+            auto v = std::static_pointer_cast<Vec2>(a[0].native->payload);
+            ang = (float)std::atan2(v->y, v->x);
+        }
         float co = std::cos(ang), si = std::sin(ang);
         Aff r;
         r.a = co;
@@ -703,7 +813,7 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
         r.c = si;
         r.d = co;
         auto& L = dlist(app, li);
-        L.mats.back() = r.applied(L.mats.back());
+        L.mats.back() = L.mats.back().applied(r);
         return Value::nul();
     };
     n->methods["rotate"] = n->methods["rotateZ"];
@@ -757,17 +867,7 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
         app.detail->buildXY.clear();
         auto sh = std::make_shared<Shape>();
         sh->type = app.detail->buildType;
-        auto o = makeNative("shape");
-        o->payload = sh;
-        o->methods["plotVertex"] = [sh](VM&, const Value&, const std::vector<Value>& b) {
-            float x = 0, y = 0;
-            if (!plotXY(b, x, y)) return Value::nul();
-            sh->xy.push_back(x);
-            sh->xy.push_back(y);
-            return Value::nul();
-        };
-        o->methods["endShape"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
-        return Value::makeNative(o);
+        return makeShapeValue(app, sh);
     };
     n->methods["plotVertex"] = [&app](VM&, const Value&, const std::vector<Value>& a) {
         float x = 0, y = 0;
@@ -776,51 +876,35 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
         app.detail->buildXY.push_back(y);
         return Value::nul();
     };
-    n->methods["endShape"] = [&app](VM&, const Value&, const std::vector<Value>&) {
+    n->methods["endShape"] = [&app, li](VM&, const Value&, const std::vector<Value>&) {
         auto sh = std::make_shared<Shape>();
         sh->type = app.detail->buildType;
         sh->xy = app.detail->buildXY;
+        app.detail->buildXY.clear();
         app.detail->building = false;
-        auto n = makeNative("shape");
-        n->payload = sh;
-        return Value::makeNative(n);
+        emitShape(app, li, *sh);
+        return makeShapeValue(app, sh);
     };
     n->methods["drawShape"] = [&app, li](VM&, const Value&, const std::vector<Value>& a) {
         if (a.empty() || a[0].type != Value::Type::Native || !a[0].native || !a[0].native->payload) return Value::nul();
-        auto sh = std::static_pointer_cast<Shape>(a[0].native->payload);
-        const auto& xy = sh->xy;
-        auto emitLine = [&](float x0, float y0, float x1, float y1) {
-            float dx = x1 - x0, dy = y1 - y0;
-            float len = std::hypot(dx, dy);
-            if (len < 1e-6f) return;
-            float w = dlist(app, li).lineWidth * 0.5f;
-            float nx = -dy / len * w, ny = dx / len * w;
-            float q[8] = {x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny};
-            float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
-            quad(app, li, 0, q, uv);
-        };
-        auto emitTri = [&](size_t i) {
-            tri(app, li, 0, xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5], 0, 0, 1, 0, 1, 1);
-        };
-        if (sh->type == 6) {
-            for (size_t i = 0; i + 7 < xy.size(); i += 8) {
-                float q[8] = {xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5], xy[i + 6], xy[i + 7]};
-                float uv[8] = {0, 0, 1, 0, 1, 1, 0, 1};
-                quad(app, li, 0, q, uv);
-            }
-        } else if (sh->type == 0) {
-            for (size_t i = 0; i + 3 < xy.size(); i += 4) emitLine(xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
-        } else if (sh->type == 1 || sh->type == 2) {
-            for (size_t i = 0; i + 3 < xy.size(); i += 2) emitLine(xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
-            if (sh->type == 2 && xy.size() >= 4) emitLine(xy[xy.size() - 2], xy[xy.size() - 1], xy[0], xy[1]);
-        } else if (sh->type == 3) {
-            for (size_t i = 0; i + 5 < xy.size(); i += 6) emitTri(i);
-        } else if (sh->type == 4 && xy.size() >= 6) {
-            for (size_t i = 0; i + 5 < xy.size(); i += 2) emitTri(i);
-        } else if (sh->type == 5 && xy.size() >= 6) {
-            for (size_t i = 2; i + 3 < xy.size(); i += 2)
-                tri(app, li, 0, xy[0], xy[1], xy[i], xy[i + 1], xy[i + 2], xy[i + 3], 0, 0, 1, 0, 1, 1);
-        }
+        if (a[0].native->typeName != "shape") return Value::nul();
+        emitShape(app, li, *std::static_pointer_cast<Shape>(a[0].native->payload));
+        return Value::nul();
+    };
+    n->methods["draw"] = n->methods["drawShape"];
+    n->methods["drawAnimation"] = [&app, li](VM&, const Value&, const std::vector<Value>& a) {
+        if (a.empty() || a[0].type != Value::Type::Native || !a[0].native || a[0].native->typeName != "animation")
+            return Value::nul();
+        int id = a[0].native->tag;
+        if (id < 0 || id >= (int)app.detail->anims.size()) return Value::nul();
+        auto& an = app.detail->anims[(size_t)id];
+        if (an.frames.empty()) return Value::nul();
+        int tex = an.frames[(size_t)(an.cur % (int)an.frames.size())];
+        if (tex <= 0) return Value::nul();
+        // Callers translate to the bottom left and scale by the animation size.
+        float xy[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+        float uv[8] = {0, 1, 1, 1, 1, 0, 0, 0};
+        quad(app, li, tex, xy, uv);
         return Value::nul();
     };
     n->methods["drawTextureByHandle"] = [&app, li](VM&, const Value&, const std::vector<Value>& a) {
@@ -1036,7 +1120,9 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
     n->methods["printUntranslated"] = n->methods["print"];
     n->methods["setFontRenderAttributes"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
     n->methods["reset"] = [&app, li](VM&, const Value&, const std::vector<Value>&) {
+        bool capture = dlist(app, li).staticCapture;
         dlist(app, li) = DList{};
+        dlist(app, li).staticCapture = capture;
         return Value::nul();
     };
     n->methods["setupAspectRatioOrthoView"] = [&app](VM&, const Value&, const std::vector<Value>&) {
@@ -1055,6 +1141,126 @@ void bindDraw(App& app, const std::shared_ptr<Native>& n, int li) {
     n->methods["setAttrAlphaTest"] = attr;
     n->methods["setAttrCull"] = attr;
     n->methods["setAttrScissor"] = attr;
+    n->methods["drawStaticSurface"] = [&app, li](VM&, const Value&, const std::vector<Value>&) {
+        float left, right, bottom, top;
+        viewRect(app, left, right, bottom, top);
+        auto& dst = dlist(app, li);
+        for (size_t i = 0; i < app.detail->lists.size(); ++i) {
+            if ((int)i == li) continue;
+            auto& src = app.detail->lists[i];
+            if (!src.staticCapture || src.tris.empty()) continue;
+            if (li == 0) {
+                for (const auto& t : src.tris)
+                    app.draw.addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, left, right, bottom, top);
+            } else {
+                for (auto t : src.tris) {
+                    t.left = left;
+                    t.right = right;
+                    t.bottom = bottom;
+                    t.top = top;
+                    dst.tris.push_back(t);
+                }
+                dst.dirty = true;
+            }
+            src.consumed = true;
+        }
+        return Value::nul();
+    };
+    n->methods["flushStaticSurface"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
+}
+
+Value makeDrawList(App& app, bool staticCapture) {
+    int idx = (int)app.detail->lists.size();
+    DList list;
+    list.staticCapture = staticCapture;
+    app.detail->lists.push_back(std::move(list));
+    auto n = makeNative("DrawList");
+    n->tag = idx;
+    bindDraw(app, n, idx);
+    return Value::makeNative(n);
+}
+
+void recolorAnim(App& app, Anim& anim) {
+    for (size_t i = 0; i < anim.frames.size() && i < anim.index.size(); ++i) {
+        if (anim.index[i].empty()) continue;
+        int w = i < anim.frameW.size() ? anim.frameW[i] : anim.srcW;
+        int h = i < anim.frameH.size() ? anim.frameH[i] : anim.srcH;
+        std::vector<uint8_t> rgba;
+        applyIndexedPalette(rgba, anim.index[i], w, h, anim.pal);
+        if (app.headless || !app.draw.ready()) continue;
+        app.draw.replace(anim.frames[i], rgba.data(), w, h);
+    }
+}
+
+bool colourOf(const App& app, const std::string& name, float& r, float& g, float& b) {
+    auto it = app.detail->colours.find(name);
+    if (it == app.detail->colours.end()) return false;
+    r = it->second[0];
+    g = it->second[1];
+    b = it->second[2];
+    return true;
+}
+
+void schemePalette(uint8_t pal[16][4], float fr, float fg, float fb, float orr, float og, float ob) {
+    auto put = [&](int i, float r, float g, float b, float a) {
+        auto ch = [](float v) {
+            if (v < 0) v = 0;
+            if (v > 1) v = 1;
+            return (uint8_t)(v * 255.f + 0.5f);
+        };
+        pal[i][0] = ch(r);
+        pal[i][1] = ch(g);
+        pal[i][2] = ch(b);
+        pal[i][3] = ch(a);
+    };
+    auto lerp = [&](int i, float t) { put(i, fr + (orr - fr) * t, fg + (og - fg) * t, fb + (ob - fb) * t, 1); };
+    put(0, 0, 0, 0, 0);
+    put(1, fr, fg, fb, 1);
+    lerp(2, 0.12f);
+    lerp(3, 0.28f);
+    lerp(4, 0.5f);
+    lerp(5, 0.75f);
+    put(6, orr, og, ob, 1);
+    lerp(7, 0.9f);
+    put(8, fr, fg, fb, 1);
+    put(9, fr, fg, fb, 1);
+    lerp(10, 0.4f);
+    for (int i = 11; i < 16; ++i) lerp(i, (i - 11) / 4.f);
+}
+
+Anim* animById(App& app, int id) {
+    if (id < 0 || id >= (int)app.detail->anims.size()) return nullptr;
+    return &app.detail->anims[(size_t)id];
+}
+
+Anim* animFromArg(App& app, const Value& v) {
+    if (v.type == Value::Type::Native && v.native && v.native->typeName == "animation") return animById(app, v.native->tag);
+    if (v.type != Value::Type::Str || v.str.empty()) return nullptr;
+    std::string want = v.str;
+    for (char& c : want)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    for (auto& an : app.detail->anims) {
+        std::string got = an.path;
+        for (char& c : got)
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (!got.empty() && (got == want || (got.size() >= want.size() && got.compare(got.size() - want.size(), want.size(), want) == 0)))
+            return &an;
+    }
+    return nullptr;
+}
+
+void paintPaletteIndex(App& app, Anim& anim, int index, float r, float g, float b, float a) {
+    if (index < 0 || index > 15) return;
+    auto ch = [](float v) {
+        if (v < 0) v = 0;
+        if (v > 1) v = 1;
+        return (uint8_t)(v * 255.f + 0.5f);
+    };
+    anim.pal[index][0] = ch(r);
+    anim.pal[index][1] = ch(g);
+    anim.pal[index][2] = ch(b);
+    anim.pal[index][3] = ch(a);
+    if (anim.indexed) recolorAnim(app, anim);
 }
 
 int uploadRgba(App& app, const std::vector<uint8_t>& rgba, int w, int h) {
@@ -1687,6 +1893,11 @@ Value makePhysics(App& app, const std::shared_ptr<EntityRec>& ent) {
     n->methods["getNumBodies"] = [ent](VM&, const Value&, const std::vector<Value>&) {
         return Value::integer((int)ent->bodies.size());
     };
+    n->methods["setIsCollidable"] = [ent](VM&, const Value&, const std::vector<Value>& a) {
+        bool on = a.empty() || a[0].truthy();
+        for (auto& b : ent->bodies) b.sensor = !on;
+        return Value::nul();
+    };
     auto shapeBounds = [](const Body& b, const ShapeItem& s, double& minx, double& miny, double& maxx, double& maxy) {
         auto grow = [&](double x, double y) {
             minx = std::min(minx, x);
@@ -2071,6 +2282,10 @@ Value makeBodyNative(App& app, const std::shared_ptr<EntityRec>& ent, int bodyId
         if (Body* b = find()) b->sensor = argB(a, 0);
         return Value::nul();
     };
+    n->methods["setIsCollidable"] = [find](VM&, const Value&, const std::vector<Value>& a) {
+        if (Body* b = find()) b->sensor = a.empty() ? false : !a[0].truthy();
+        return Value::nul();
+    };
     n->methods["setCollisionCategory"] = [find](VM&, const Value&, const std::vector<Value>& a) {
         if (Body* b = find()) b->category = argI(a, 0, -1);
         return Value::nul();
@@ -2349,6 +2564,97 @@ Value nativeFn(NativeFn fn) {
     auto n = makeNative("function");
     n->call = std::move(fn);
     return Value::makeNative(n);
+}
+
+bool callableValue(const Value& fn) {
+    return fn.type == Value::Type::Func || (fn.type == Value::Type::Native && fn.native && fn.native->call);
+}
+
+Value tableField(const Value& row, const char* name) {
+    if (row.type != Value::Type::Table || !row.table) return Value::nul();
+    return row.table->get(Value::string(name));
+}
+
+void rowsOf(const Value& table, std::vector<Value>& rows) {
+    rows.clear();
+    if (table.type != Value::Type::Table || !table.table) return;
+    std::vector<std::pair<double, Value>> indexed;
+    bool numeric = false;
+    for (auto& e : table.table->entries) {
+        if (e.val.type != Value::Type::Table) continue;
+        if (e.key.type == Value::Type::Int || e.key.type == Value::Type::Float) {
+            numeric = true;
+            indexed.push_back({e.key.asNumber(), e.val});
+        }
+    }
+    if (numeric) {
+        std::sort(indexed.begin(), indexed.end(), [](auto& a, auto& b) { return a.first < b.first; });
+        for (auto& e : indexed) rows.push_back(e.second);
+        return;
+    }
+    for (auto& e : table.table->entries)
+        if (e.val.type == Value::Type::Table) rows.push_back(e.val);
+}
+
+// SauceBase.draw was moved into the engine. Record idle (or pulsing) frames
+// into the entity draw list; static lists keep those triangles for the blit.
+void redrawSauceBase(App& app, const Value& ent) {
+    if (ent.type != Value::Type::Table || !ent.table) return;
+    std::vector<Value> pulses;
+    rowsOf(app.vm.memberGet(ent, "pulseAnimData"), pulses);
+    bool pulsePlaying = false;
+    for (auto& row : pulses) {
+        Value anim = tableField(row, "anim");
+        Value playing = app.vm.call(app.vm.memberGet(anim, "isPlaying"), {}, anim);
+        if (playing.truthy()) {
+            pulsePlaying = true;
+            break;
+        }
+    }
+    bool edited = false;
+    Value editFn = app.vm.memberGet(ent, "isBeingEdited");
+    if (callableValue(editFn)) edited = app.vm.call(editFn, {}, ent).truthy();
+    int sid = app.detail->colourScheme;
+    Value cached = ent.table->get(Value::string("cachedSchemeID"));
+    Value lastPulse = ent.table->get(Value::string("lastDrawPulsePlaying"));
+    if (!edited && !cached.isNull() && (int)cached.asInt() == sid && !lastPulse.isNull() && lastPulse.truthy() == pulsePlaying) return;
+    app.vm.memberSet(ent, "cachedSchemeID", Value::integer(sid));
+    app.vm.memberSet(ent, "lastDrawPulsePlaying", Value::boolean(pulsePlaying));
+
+    Value dl = app.vm.memberGet(ent, "drawList");
+    if (dl.isNull()) return;
+    callMethod(app, dl, "reset", {});
+    callMethod(app, dl, "pushMatrix", {});
+    Value pb = app.vm.memberGet(ent, "mainpb");
+    Value pos = app.vm.call(app.vm.memberGet(pb, "getPos"), {}, pb);
+    Value dir = app.vm.call(app.vm.memberGet(pb, "getDir"), {}, pb);
+    callMethod(app, dl, "translate", {pos, app.vm.memberGet(ent, "z")});
+    callMethod(app, dl, "rotateZ", {dir});
+
+    std::vector<Value> rows;
+    rowsOf(pulsePlaying ? app.vm.memberGet(ent, "pulseAnimData") : app.vm.memberGet(ent, "idleAnimData"), rows);
+    Value origin = app.vm.memberGet(ent, "bottomLeftRegistration_pos");
+    bool bottomLeft = !origin.isNull();
+    Value centered = app.vm.getGlobal("ENTITYBASE_DrawAnimationCentered");
+    for (auto& row : rows) {
+        Value anim = tableField(row, "anim");
+        if (anim.isNull()) continue;
+        Value c1 = tableField(row, "colour1");
+        Value c2 = tableField(row, "colour2");
+        Value width = tableField(row, "animWidth");
+        Value height = tableField(row, "animHeight");
+        if (bottomLeft) {
+            callMethod(app, dl, "pushMatrix", {});
+            callMethod(app, dl, "translate", {origin, tableField(row, "zofs")});
+            callMethod(app, dl, "scale", {width, height});
+            app.vm.call(app.vm.getGlobal("COLOURSCHEME_SetAnimationPaletteColour"), {anim, c1, c2});
+            callMethod(app, dl, "drawAnimation", {anim});
+            callMethod(app, dl, "popMatrix", {});
+        } else if (callableValue(centered)) {
+            app.vm.call(centered, {tableField(row, "ofsX"), tableField(row, "ofsY"), tableField(row, "zofs"), width, height, anim, c1, c2, dl});
+        }
+    }
+    callMethod(app, dl, "popMatrix", {});
 }
 
 Value duplicateValue(const Value& v, std::unordered_map<const Table*, Value>& seen) {
@@ -3166,10 +3472,18 @@ bool hostBoot(App& app) {
     const char* shapes[] = {"SHAPETYPE_LINES", "SHAPETYPE_LINESTRIP", "SHAPETYPE_LINELOOP", "SHAPETYPE_TRIANGLES",
                             "SHAPETYPE_TRIANGLESTRIP", "SHAPETYPE_TRIANGLEFAN", "SHAPETYPE_QUADS"};
     for (int i = 0; i < 7; ++i) app.vm.setGlobal(shapes[i], Value::integer(i));
+    app.vm.setGlobal("SHAPE", nativeFn([&app](VM&, const Value&, const std::vector<Value>& a) {
+                         auto sh = std::make_shared<Shape>();
+                         sh->type = argI(a, 0, 5);
+                         sh->quality = std::max(4, argI(a, 1, 32));
+                         return makeShapeValue(app, sh);
+                     }));
     app.vm.setGlobal("PI", Value::floating(3.141592653589793));
     app.vm.setGlobal("TWOPI", Value::floating(6.283185307179586));
     app.vm.setGlobal("PIBYTWO", Value::floating(1.5707963267948966));
-    app.vm.setGlobal("SW", Value::floating(1));
+    // One page is 16 cells of 4*SW. The camera page is 39.0365, so SW is that
+    // width over 64. The ball copies this once, when it is created.
+    app.vm.setGlobal("SW", Value::floating(39.0365 / 64.0));
     // World units per source pixel. One 1280-wide frame covers the 39-unit page.
     app.vm.setGlobal("PX2SW", Value::floating(39.0365 / 1280.0));
     // Script gravity is scaled by this. Zero makes a jump rise and never come down.
@@ -3247,6 +3561,11 @@ bool hostBoot(App& app) {
             if (a.size() == 1 && a[0].type == Value::Type::Native && a[0].native && a[0].native->typeName == "vector" && a[0].native->payload) {
                 auto v = std::static_pointer_cast<Vec2>(a[0].native->payload);
                 return makeVec(v->x, v->y);
+            }
+            // vector2D(angle) is a unit direction. The player aura and the checkpoint head are built from it.
+            if (a.size() == 1) {
+                double ang = a[0].asNumber();
+                return makeVec(std::cos(ang), std::sin(ang));
             }
             return makeVec(argN(a, 0), argN(a, 1));
         };
@@ -3379,15 +3698,27 @@ bool hostBoot(App& app) {
     video->methods["setFont"] = video->methods["setNormalFont"];
     video->methods["loadAnimation"] = [&app](VM&, const Value&, const std::vector<Value>& a) {
         std::string path = argS(a, 0);
+        // The console build draws the PS3_Platformer copies. Those frames are twice the Platformer size.
+        if (path.rfind("Platformer/", 0) == 0) {
+            std::string ps3 = "PS3_Platformer/" + path.substr(std::string("Platformer/").size());
+            if (app.vfs.exists(ps3)) path = ps3;
+        }
+        if (!app.vfs.exists(path)) path = resolveAssetPath(app, argS(a, 0));
         auto bytes = app.vfs.read(path);
         Anim anim;
+        anim.path = path;
+        indexedDefaultPalette(anim.pal);
         if (bytes) {
             FsaFile file = parseFsa(bytes->data(), bytes->size());
             for (auto& fr : file.frames) {
                 int handle = uploadRgba(app, fr.rgba, fr.width, fr.height);
                 anim.frames.push_back(handle);
-                if (fr.width > 1) anim.srcW = fr.width;
-                if (fr.height > 1) anim.srcH = fr.height;
+                anim.index.push_back(fr.index);
+                anim.frameW.push_back(fr.width);
+                anim.frameH.push_back(fr.height);
+                if (!fr.index.empty()) anim.indexed = true;
+                if (fr.width > 1) anim.srcW = spriteDisplayW(fr.width);
+                if (fr.height > 1) anim.srcH = spriteDisplayH(fr.height);
             }
         } else app.vm.logOnce("missing animation " + path);
         int id = (int)app.detail->anims.size();
@@ -3418,6 +3749,10 @@ bool hostBoot(App& app) {
             app.detail->anims[id].cur = 0;
             return Value::nul();
         };
+        n->methods["playOnceHide"] = n->methods["playOnce"];
+        n->methods["isPlaying"] = [&app, id](VM&, const Value&, const std::vector<Value>&) {
+            return Value::boolean(app.detail->anims[id].playing);
+        };
         n->methods["stop"] = [&app, id](VM&, const Value&, const std::vector<Value>&) {
             app.detail->anims[id].playing = false;
             return Value::nul();
@@ -3432,13 +3767,28 @@ bool hostBoot(App& app) {
         n->methods["setPlayTime"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
         return Value::makeNative(n);
     };
-    video->methods["setTexturePaletteColour"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
+    video->methods["setTexturePaletteColour"] = [&app](VM&, const Value&, const std::vector<Value>& a) {
+        if (a.size() < 2) return Value::nul();
+        Anim* anim = animFromArg(app, a[0]);
+        if (!anim) return Value::nul();
+        int index = argI(a, 1);
+        float r = (float)argN(a, 2, 1);
+        float g = (float)argN(a, 3, 1);
+        float b = (float)argN(a, 4, 1);
+        float alpha = (float)argN(a, 5, 1);
+        paintPaletteIndex(app, *anim, index, r, g, b, alpha);
+        return Value::nul();
+    };
     video->methods["createPalette"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::integer(1); };
     video->methods["takeScreenShot"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::boolean(true); };
     video->methods["getTextureMemFree"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::integer(64 * 1024 * 1024); };
     video->methods["debug_clearWorldMarkers"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
     video->methods["setIsShowingFPS"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); };
     video->methods["isShowingFPS"] = [](VM&, const Value&, const std::vector<Value>&) { return Value::boolean(false); };
+    video->methods["setIsShouldDrawEntities"] = [&app](VM&, const Value&, const std::vector<Value>& a) {
+        app.detail->drawEntities = a.empty() ? true : argB(a, 0);
+        return Value::nul();
+    };
     video->methods["setScreenViewScale"] = [&app](VM&, const Value&, const std::vector<Value>& a) {
         app.detail->viewScale = argN(a, 0, 1);
         return Value::nul();
@@ -4011,6 +4361,145 @@ bool hostBoot(App& app) {
             }
         }
     }
+    app.vm.missingMember = [&app](VM&, const Value& obj, const std::string& name) -> Value {
+        if (name == "setupDrawList" || name == "setupStaticDrawList") {
+            bool capture = name == "setupStaticDrawList";
+            auto fn = makeNative("function");
+            fn->call = [&app, capture](VM&, const Value&, const std::vector<Value>&) { return makeDrawList(app, capture); };
+            return Value::makeNative(fn);
+        }
+        if (name == "setIsStaticDraw") {
+            auto fn = makeNative("function");
+            fn->call = [](VM& vm, const Value& self, const std::vector<Value>& a) {
+                vm.memberSet(self, "_isStaticDraw", Value::boolean(a.empty() ? true : a[0].truthy()));
+                return Value::nul();
+            };
+            return Value::makeNative(fn);
+        }
+        if (name == "isStaticDraw") {
+            auto fn = makeNative("function");
+            fn->call = [](VM& vm, const Value& self, const std::vector<Value>&) {
+                return Value::boolean(vm.memberGet(self, "_isStaticDraw").truthy());
+            };
+            return Value::makeNative(fn);
+        }
+        if (name == "setIsSauceBase") {
+            auto fn = makeNative("function");
+            fn->call = [](VM& vm, const Value& self, const std::vector<Value>& a) {
+                vm.memberSet(self, "_isSauceBase", Value::boolean(a.empty() ? true : a[0].truthy()));
+                return Value::nul();
+            };
+            return Value::makeNative(fn);
+        }
+        if (name == "isSauceBase") {
+            auto fn = makeNative("function");
+            fn->call = [](VM& vm, const Value& self, const std::vector<Value>&) {
+                return Value::boolean(vm.memberGet(self, "_isSauceBase").truthy());
+            };
+            return Value::makeNative(fn);
+        }
+        if (name == "redrawSauceBase") {
+            auto fn = makeNative("function");
+            fn->call = [&app](VM&, const Value& self, const std::vector<Value>&) {
+                redrawSauceBase(app, self);
+                return Value::nul();
+            };
+            return Value::makeNative(fn);
+        }
+        return Value::nul();
+    };
+    auto applyScheme = [&app](const Value& target, const std::string& fillName, const std::string& outName) {
+        Anim* anim = animFromArg(app, target);
+        if (!anim) return;
+        float fr = 1, fg = 1, fb = 1, orr = 0.1f, og = 0.1f, ob = 0.12f;
+        colourOf(app, fillName, fr, fg, fb);
+        colourOf(app, outName, orr, og, ob);
+        schemePalette(anim->pal, fr, fg, fb, orr, og, ob);
+        if (anim->indexed) recolorAnim(app, *anim);
+    };
+    app.vm.setGlobal("COLOURSCHEME_SetAnimationPaletteColour", nativeFn([&app, applyScheme](VM&, const Value&, const std::vector<Value>& a) {
+                         if (a.size() < 3) return Value::nul();
+                         applyScheme(a[0], argS(a, 2), argS(a, 1));
+                         return Value::nul();
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_SetGeneratedPaletteColour", nativeFn([&app, applyScheme](VM&, const Value&, const std::vector<Value>& a) {
+                         if (a.size() < 3) return Value::nul();
+                         applyScheme(a[0], argS(a, 1), argS(a, 2));
+                         return Value::nul();
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_SetTexturePaletteColour", nativeFn([&app](VM&, const Value&, const std::vector<Value>& a) {
+                         Anim* anim = a.empty() ? nullptr : animFromArg(app, a[0]);
+                         if (!anim || a.size() < 3) return Value::nul();
+                         float r = 1, g = 1, b = 1;
+                         colourOf(app, argS(a, 2), r, g, b);
+                         paintPaletteIndex(app, *anim, argI(a, 1), r, g, b, 1);
+                         return Value::nul();
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_SetColour", nativeFn([](VM& vm, const Value&, const std::vector<Value>& a) {
+                         if (a.size() < 2) return Value::nul();
+                         Value dl = a.back();
+                         if (a.size() >= 3 && (a[1].type == Value::Type::Int || a[1].type == Value::Type::Float))
+                             return vm.call(vm.memberGet(dl, "setColour"), {a[0], a[1]}, dl);
+                         return vm.call(vm.memberGet(dl, "setColour"), {a[0]}, dl);
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_SetInterpolatedColour", nativeFn([&app](VM& vm, const Value&, const std::vector<Value>& a) {
+                         if (a.size() < 4) return Value::nul();
+                         float t = std::clamp((float)argN(a, 0), 0.f, 1.f);
+                         float r0 = 1, g0 = 1, b0 = 1, r1 = 1, g1 = 1, b1 = 1;
+                         colourOf(app, argS(a, 1), r0, g0, b0);
+                         colourOf(app, argS(a, 2), r1, g1, b1);
+                         float alpha = 1.f;
+                         Value dl = a.back();
+                         if (a.size() >= 5) alpha = (float)argN(a, 3, 1);
+                         return vm.call(vm.memberGet(dl, "setColour"),
+                                        {Value::floating(r0 + (r1 - r0) * t), Value::floating(g0 + (g1 - g0) * t), Value::floating(b0 + (b1 - b0) * t), Value::floating(alpha)}, dl);
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_GetCurrentSchemeID", nativeFn([&app](VM&, const Value&, const std::vector<Value>&) {
+                         return Value::integer(app.detail->colourScheme);
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_GetCOLOURSCHEMEID", nativeFn([](VM&, const Value&, const std::vector<Value>& a) {
+                         int h = 1;
+                         for (unsigned char c : argS(a, 0)) h = h * 131 + c;
+                         return Value::integer(h);
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_SetColourScheme", nativeFn([&app](VM&, const Value&, const std::vector<Value>& a) {
+                         if (!a.empty() && (a[0].type == Value::Type::Int || a[0].type == Value::Type::Float))
+                             app.detail->colourScheme = (int)a[0].asInt();
+                         return Value::nul();
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_GetColour", nativeFn([&app](VM& vm, const Value&, const std::vector<Value>& a) {
+                         float r = 1, g = 1, b = 1;
+                         colourOf(app, argS(a, 0), r, g, b);
+                         return vm.call(vm.getGlobal("COLOUR"), {Value::floating(r), Value::floating(g), Value::floating(b), Value::floating(1)});
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_CopyColoursToActiveColours", nativeFn([](VM&, const Value&, const std::vector<Value>&) { return Value::nul(); }));
+    app.vm.setGlobal("COLOURSCHEME_SetInterpolatedAnimationPaletteColour", nativeFn([&app](VM&, const Value&, const std::vector<Value>& a) {
+                         if (a.size() < 4) return Value::nul();
+                         float t = std::clamp((float)argN(a, 1), 0.f, 1.f);
+                         float fr0 = 1, fg0 = 1, fb0 = 1, or0 = 0.1f, og0 = 0.1f, ob0 = 0.12f;
+                         float fr1 = fr0, fg1 = fg0, fb1 = fb0, or1 = or0, og1 = og0, ob1 = ob0;
+                         colourOf(app, argS(a, 2), fr0, fg0, fb0);
+                         colourOf(app, argS(a, 3), or0, og0, ob0);
+                         if (a.size() >= 7) {
+                             colourOf(app, argS(a, 5), fr1, fg1, fb1);
+                             colourOf(app, argS(a, 6), or1, og1, ob1);
+                         }
+                         Anim* anim = animFromArg(app, a[0]);
+                         if (!anim) return Value::nul();
+                         schemePalette(anim->pal, fr0 + (fr1 - fr0) * t, fg0 + (fg1 - fg0) * t, fb0 + (fb1 - fb0) * t, or0 + (or1 - or0) * t, og0 + (og1 - og0) * t, ob0 + (ob1 - ob0) * t);
+                         if (anim->indexed) recolorAnim(app, *anim);
+                         return Value::nul();
+                     }));
+    app.vm.setGlobal("COLOURSCHEME_SetInterpolatedTexturePaletteColour", nativeFn([&app](VM&, const Value&, const std::vector<Value>& a) {
+                         Anim* anim = a.empty() ? nullptr : animFromArg(app, a[0]);
+                         if (!anim || a.size() < 5) return Value::nul();
+                         float t = std::clamp((float)argN(a, 2), 0.f, 1.f);
+                         float r0 = 1, g0 = 1, b0 = 1, r1 = 1, g1 = 1, b1 = 1;
+                         colourOf(app, argS(a, 3), r0, g0, b0);
+                         colourOf(app, argS(a, 4), r1, g1, b1);
+                         paintPaletteIndex(app, *anim, argI(a, 1), r0 + (r1 - r0) * t, g0 + (g1 - g0) * t, b0 + (b1 - b0) * t, 1);
+                         return Value::nul();
+                     }));
     loadColours(app);
     auto script = app.vfs.readText("Main.gm");
     if (!script) {
@@ -4172,7 +4661,6 @@ void drawWorldBodies(App& app) {
     if (std::fabs(app.detail->camZ) < 1) app.detail->camZ = 35.78;
     bool savedAspect = app.detail->aspectView;
     app.detail->aspectView = false;
-    app.draw.addClear(0.10f, 0.11f, 0.14f, 1.f);
     auto& L = dlist(app, 0);
     auto savedMats = L.mats;
     auto savedCols = L.colors;
@@ -4188,6 +4676,7 @@ void drawWorldBodies(App& app) {
                                                e.behavior.table->get(Value::string("isStamp")).truthy()));
         if (preview || stampNote) return;
         if (note && inEditor(app) && !e.placed) return;
+        if (player) return;
         bool ground = !note && (e.type.find("Wall") != std::string::npos || e.type.find("Ground") != std::string::npos ||
                                 e.type.find("Hill") != std::string::npos);
         bool goal = e.type.find("WinThing") != std::string::npos;
@@ -4201,16 +4690,34 @@ void drawWorldBodies(App& app) {
             }
         }
         int sprite = 0;
-        if ((goal || checkpoint) && e.behavior.type == Value::Type::Table && e.behavior.table) {
-            const char* animName = goal ? "idleAnim" : "closedAnim";
-            Value anim = e.behavior.table->get(Value::string(animName));
-            if (anim.isNull()) anim = e.behavior.table->get(Value::string("idleAnim"));
-            if (anim.type == Value::Type::Native && anim.native && anim.native->tag >= 0 &&
-                anim.native->tag < (int)app.detail->anims.size()) {
+        float spriteW = 0, spriteH = 0;
+        if (!ground && e.behavior.type == Value::Type::Table && e.behavior.table) {
+            const char* animNames[] = {"currentAnimation", "idleAnim", "closedAnim", "anim"};
+            for (const char* animName : animNames) {
+                Value anim = e.behavior.table->get(Value::string(animName));
+                if (anim.type == Value::Type::Table && anim.table) anim = anim.table->get(Value::string("anim"));
+                if (anim.type != Value::Type::Native || !anim.native || anim.native->typeName != "animation") continue;
+                if (anim.native->tag < 0 || anim.native->tag >= (int)app.detail->anims.size()) continue;
                 auto& an = app.detail->anims[anim.native->tag];
-                if (!an.frames.empty()) sprite = an.frames[an.cur % (int)an.frames.size()];
+                if (an.frames.empty()) continue;
+                int fi = an.cur % (int)an.frames.size();
+                sprite = an.frames[fi];
+                int pw = fi < (int)an.frameW.size() ? an.frameW[fi] : an.srcW;
+                int ph = fi < (int)an.frameH.size() ? an.frameH[fi] : an.srcH;
+                const float px2sw = 39.0365f / 1280.f;
+                spriteW = spriteDisplayW(pw) * px2sw;
+                spriteH = spriteDisplayH(ph) * px2sw;
+                break;
             }
         }
+        bool scriptDraw = false;
+        if (e.behavior.type == Value::Type::Table && e.behavior.table) {
+            Value drawFn = e.behavior.table->get(Value::string("draw"));
+            scriptDraw = drawFn.type == Value::Type::Func ||
+                         (drawFn.type == Value::Type::Native && drawFn.native && drawFn.native->call);
+        }
+        // Spawn and the goal draw their own animation. A second copy on the collision box stretches it.
+        if (scriptDraw && sprite) return;
         if (player) paint(app, 0.95f, 0.97f, 1.f);
         else if (note) paint(app, 1.f, 0.78f, 0.25f);
         else if (sprite) paint(app, 1.f, 1.f, 1.f);
@@ -4250,7 +4757,8 @@ void drawWorldBodies(App& app) {
                 float wx = (float)(b.x + s.x * bc - s.y * bs);
                 float wy = (float)(b.y + s.x * bs + s.y * bc);
                 if (s.box) {
-                    if (sprite) fillSprite(app, wx, wy, (float)s.w, (float)s.h, (float)(b.ang + s.rot), sprite);
+                    if (sprite) fillSprite(app, wx, wy, spriteW > 0.01f ? spriteW : (float)s.w, spriteH > 0.01f ? spriteH : (float)s.h,
+                                           (float)(b.ang + s.rot), sprite);
                     else fillBox(app, wx, wy, (float)s.w, (float)s.h, (float)(b.ang + s.rot));
                 }
                 else fillCircle(app, wx, wy, (float)(s.r > 0.05 ? s.r : 0.2));
@@ -4263,6 +4771,23 @@ void drawWorldBodies(App& app) {
         if (e.second && e.second->type == "Platformer_Player") drawOne(*e.second, true);
     L.mats = std::move(savedMats);
     L.colors = std::move(savedCols);
+    app.detail->aspectView = savedAspect;
+}
+
+// Player.gm testDraw is what the retail game draws. The script call is commented
+// out because that draw moved into the engine.
+void drawScriptedPlayers(App& app) {
+    if (!levelHasStarted(app)) return;
+    bool savedAspect = app.detail->aspectView;
+    app.detail->aspectView = false;
+    for (auto& proc : app.detail->stack) {
+        if (proc.type != Value::Type::Table || !proc.table) continue;
+        Value player = proc.table->get(Value::string("player"));
+        if (player.isNull()) continue;
+        Value dl = proc.table->get(Value::string("preDrawList"));
+        if (dl.isNull()) continue;
+        callMethod(app, player, "testDraw", {dl});
+    }
     app.detail->aspectView = savedAspect;
 }
 
@@ -4675,9 +5200,7 @@ void editorArmPlace(App& app) {
         return;
     }
     if (!cursorIsStamping(app)) return;
-    // The note grid is 16 cells across the 39-unit screen. The tutorial markers
-    // sit on those cell centers. SW stays 1 for the campaign ball, so the
-    // editor's own snap (which multiplies by SW) has to be told the real scale.
+    // The note grid is 16 cells across the page. Snap uses SW, which is the page over 64.
     app.vm.setGlobal("SW", Value::floating(editorPageW() / 64.0));
     bool notes = editorNoteTool(app);
     double sx = notes ? editorCell(x) : x, sy = notes ? editorCell(y) : y;
@@ -5079,7 +5602,10 @@ void playSequencedNotes(App& app, int step) {
 void hostFrame(App& app, double dtMs) {
     if (!app.detail) return;
     app.frame++;
-    app.vm.setGlobal("SW", Value::floating(inEditor(app) ? editorPageW() / 64.0 : 1.0));
+    // The player is created from update() on tick 2, after this runs. SW has to
+    // already be the page scale or the ball and its sticky speed stay at the
+    // campaign size on a page that is only 39 units wide.
+    app.vm.setGlobal("SW", Value::floating(editorPageW() / 64.0));
     if (!app.detail->paused) app.detail->simMs += dtMs;
     if (app.detail->seqRunning && !app.detail->paused) {
         app.detail->seqAcc += dtMs;
@@ -5146,10 +5672,24 @@ void hostFrame(App& app, double dtMs) {
     followEditorScreen(app);
     pumpProcessInits(app);
     stack = app.detail->stack.empty() ? stack : app.detail->stack;
-    for (auto& proc : stack) callMethod(app, proc, "preDraw", {});
-    for (auto& proc : stack) callMethod(app, proc, "draw", {});
-    placeEditorGhosts(app);
+    // Collision boxes sit under the script draw. A clear here used to erase it.
     drawWorldBodies(app);
+    for (auto& proc : stack) callMethod(app, proc, "preDraw", {});
+    drawScriptedPlayers(app);
+    for (auto& proc : stack) callMethod(app, proc, "draw", {});
+    if (app.detail->drawEntities) {
+        for (int id : entIds) {
+            auto it = app.detail->entities.find(id);
+            if (it == app.detail->entities.end() || !it->second->alive || !it->second->enabled) continue;
+            Value ent = entityValue(app, id);
+            Value drawFn = app.vm.memberGet(ent, "draw");
+            if (callableValue(drawFn)) app.vm.call(drawFn, {}, ent);
+            else if (it->second->behavior.type == Value::Type::Table && it->second->behavior.table &&
+                     it->second->behavior.table->get(Value::string("_isSauceBase")).truthy())
+                redrawSauceBase(app, it->second->behavior);
+        }
+    }
+    placeEditorGhosts(app);
     drawEditorGrid(app);
     double savedZ = app.detail->camZ;
     bool widenStats = false;
@@ -5166,6 +5706,17 @@ void hostFrame(App& app, double dtMs) {
     if (widenStats) app.detail->camZ = savedZ;
     for (size_t i = 1; i < app.detail->lists.size(); ++i) {
         auto& list = app.detail->lists[i];
+        if (list.staticCapture) {
+            if (!list.consumed && !list.tris.empty()) {
+                float sl, sr, sb, st;
+                viewRect(app, sl, sr, sb, st);
+                for (auto& t : list.tris)
+                    app.draw.addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, sl, sr, sb, st);
+            }
+            list.dirty = false;
+            list.consumed = false;
+            continue;
+        }
         if (list.dirty && !list.consumed) {
             for (auto& t : list.tris)
                 app.draw.addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, t.left, t.right, t.bottom, t.top);
@@ -5343,6 +5894,10 @@ int hostSelfTest() {
         global cat = "a" + 1;
         global acc = 0;
         for (i = 0; i < 4; i = i + 1) { global acc; acc = acc + i; }
+        global implicit = function() { 41; };
+        global implicitGot = implicit();
+        global noImplicit = function() { local x = 1; };
+        global noImplicitGot = noImplicit();
     )";
     if (!vm.execute(code, "selftest")) return 1;
     auto expectInt = [&](const char* name, int64_t v) {
@@ -5367,6 +5922,8 @@ int hostSelfTest() {
     expectInt("missingNull", 1);
     expectInt("sum", 2);
     expectInt("acc", 6);
+    expectInt("implicitGot", 41);
+    expectNull("noImplicitGot");
     if (vm.getGlobal("cat").str != "a1") {
         std::cerr << "cat mismatch\n";
         ++fails;

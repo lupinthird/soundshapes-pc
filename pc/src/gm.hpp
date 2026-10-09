@@ -109,6 +109,10 @@ struct VM {
     Value call(const Value& fn, const std::vector<Value>& args, const Value& ths = {});
     std::string stringify(const Value& v) const;
     void logOnce(const std::string& message);
+    // Called when a table has no field of this name. Host uses it for methods
+    // the retail runtime attached to entity tables.
+    std::function<Value(VM&, const Value& obj, const std::string& name)> missingMember;
+
     Value memberGet(const Value& obj, const std::string& name);
     void memberSet(const Value& obj, const std::string& name, const Value& v);
 };

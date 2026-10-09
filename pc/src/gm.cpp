@@ -1084,7 +1084,7 @@ struct DepthGuard {
 
 Value evalExpr(VM& vm, const Expr& e);
 void execStmt(VM& vm, const Stmt& s);
-void execBlock(VM& vm, const Block& b);
+Value execBlock(VM& vm, const Block& b);
 
 ExecFrame& frame(VM& vm) { return vm.stack.back(); }
 
@@ -1294,9 +1294,23 @@ Value evalExpr(VM& vm, const Expr& e) {
     return Value::nul();
 }
 
-void execBlock(VM& vm, const Block& b) {
-    for (auto& s : b.stmts)
-        if (s) execStmt(vm, *s);
+Value execBlock(VM& vm, const Block& b) {
+    // A function with no return statement yields its last expression. Shape
+    // helpers end on Video.endShape() and the caller stores that shape.
+    Value last;
+    bool fromExpr = false;
+    for (auto& s : b.stmts) {
+        if (!s) continue;
+        if (auto e = dynamic_cast<const ExprStmt*>(s.get())) {
+            if (!vm.stack.empty()) frame(vm).line = s->line;
+            last = e->e ? evalExpr(vm, *e->e) : Value::nul();
+            fromExpr = true;
+        } else {
+            execStmt(vm, *s);
+            fromExpr = false;
+        }
+    }
+    return fromExpr ? last : Value::nul();
 }
 
 void execStmt(VM& vm, const Stmt& s) {
@@ -1542,7 +1556,15 @@ std::string VM::stringify(const Value& v) const {
 }
 
 Value VM::memberGet(const Value& obj, const std::string& name) {
-    if (obj.type == Value::Type::Table && obj.table) return obj.table->get(Value::string(name));
+    if (obj.type == Value::Type::Table && obj.table) {
+        Value got = obj.table->get(Value::string(name));
+        if (!got.isNull()) return got;
+        if (missingMember) {
+            Value filled = missingMember(*this, obj, name);
+            if (!filled.isNull()) return filled;
+        }
+        return Value::nul();
+    }
     if (obj.type == Value::Type::Native && obj.native) {
         if (obj.native->getter) {
             Value got = obj.native->getter(*this, obj, name);
@@ -1600,9 +1622,9 @@ Value VM::call(const Value& fn, const std::vector<Value>& args, const Value& ths
     DepthGuard guard(*this);
     prepareFrame(*this, *fn.func, args, ths);
     try {
-        execBlock(*this, *std::static_pointer_cast<Block>(fn.func->body));
+        Value result = execBlock(*this, *std::static_pointer_cast<Block>(fn.func->body));
         stack.pop_back();
-        return Value::nul();
+        return result;
     } catch (const FlowReturn& r) {
         stack.pop_back();
         return r.value;

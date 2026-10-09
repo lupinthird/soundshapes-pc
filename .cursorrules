@@ -1,0 +1,18 @@
+# Context: GameMonkey Script C++ Interpreter Host
+- Project Role: Developer implementing a C++ host environment (`host.cpp`) to execute legacy GameMonkey (GM) scripts.
+- Architecture: Porting from PS3 to modern PC (x86_64, little-endian).
+- Focus: Writing C++ bindings, VM execution hooks, and bridge logic. Do NOT modify the `.gm` scripts themselves.
+
+# Code Style & GameMonkey API Specs
+- All C++ binding functions must strictly use the GameMonkey calling convention:
+  `int GM_CDECL gm_myFunction(gmThread* a_thread)`
+- Argument Extraction: Use standard `a_thread->GetParams()` or `GM_CHECK_NUM_PARAMS(x)`. Extract values via `gmArgumentHelper` or raw object pointers:
+  `gmVariable *var = a_thread->GetParam(0);`
+- Return Values: Always return `GM_OK` or `GM_EXCEPTION`. Pass values back to the script using `a_thread->PushInt()`, `PushFloat()`, `PushString()`, or `PushNull()`.
+- String Handling: When binding C++ strings to GM, utilize the machine's string table allocator: `a_machine->AllocStringObject("text")`.
+- Memory Management: Avoid copying large structures. Safely hold user objects using `gmUserObject` bindings and respect the GameMonkey garbage collector (`gmGarbageCollect`).
+
+# Token & Cost Efficiency Constraints
+- Be highly concise. Do not explain standard C++ features or include long conversational filler.
+- Provide direct, copy-pasteable code blocks for header registrations and implementation code.
+- If a task involves mapping a primitive type, default to using cheap models like DeepSeek Flash or Gemini Flash.

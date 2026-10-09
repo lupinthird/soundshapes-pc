@@ -20,6 +20,7 @@ public:
     bool init(void* sdlWindow);
     void shutdown();
     int upload(const uint8_t* rgba, int w, int h);
+    void replace(int id, const uint8_t* rgba, int w, int h);
     void destroyTexture(int id);
     void clearCommands();
     void addClear(float r, float g, float b, float a);
