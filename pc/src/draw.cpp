@@ -152,6 +152,13 @@ int Draw::upload(const uint8_t* rgba, int w, int h) {
     return (int)textures_.size() - 1;
 }
 
+void Draw::replace(int id, const uint8_t* rgba, int w, int h) {
+    if (!ready_ || !rgba || w <= 0 || h <= 0) return;
+    if (id <= 0 || id >= (int)textures_.size() || !textures_[id]) return;
+    glBindTexture(GL_TEXTURE_2D, textures_[id]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
 void Draw::destroyTexture(int id) {
     if (id <= 0 || id >= (int)textures_.size() || !textures_[id]) return;
     glDeleteTextures(1, &textures_[id]);
