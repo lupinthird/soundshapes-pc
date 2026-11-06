@@ -38,6 +38,7 @@ public:
     void setLoop(int id, bool loop);
     void stop(int id);
     void stopAll();
+    bool alive(int id);
     void setMaster(float volume);
     float master() const { return master_; }
 

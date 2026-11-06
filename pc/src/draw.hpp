@@ -12,6 +12,7 @@ struct DrawCmd {
     int texture = 0;
     float r = 0, g = 0, b = 0, a = 1;
     float left = -1, right = 1, bottom = -1, top = 1;
+    float distLo = 0, distHi = 0;
     std::vector<DrawVert> verts;
 };
 
@@ -24,7 +25,8 @@ public:
     void destroyTexture(int id);
     void clearCommands();
     void addClear(float r, float g, float b, float a);
-    void addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top);
+    void addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
+                      float distLo = 0, float distHi = 0);
     void flush(int width, int height, float left, float right, float bottom, float top);
     bool ready() const { return ready_; }
 
@@ -33,7 +35,7 @@ private:
     void* window_ = nullptr;
     void* gl_ = nullptr;
     unsigned vao_ = 0, vbo_ = 0, program_ = 0;
-    int locView_ = -1, locSampler_ = -1, locTextured_ = -1;
+    int locView_ = -1, locSampler_ = -1, locTextured_ = -1, locDist_ = -1;
     std::vector<unsigned> textures_;
     std::vector<DrawCmd> cmds_;
 };
