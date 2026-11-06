@@ -23,7 +23,9 @@
 #endif
 
 /// \brief Align pointer
-#define _gmAlignMem(PTR, ALIGN)                   (void*)(((gmuptr)(PTR) + (ALIGN) - 1) & ~((ALIGN)-1))
+// Complement must be pointer-width. ~ on a 32-bit unsigned alignment
+// zero-extends and clears the high half of an x86_64 address.
+#define _gmAlignMem(PTR, ALIGN)                   (void*)(((gmuptr)(PTR) + (ALIGN) - 1) & ~((gmuptr)(ALIGN)-1))
 
 
 /// \brief gmConstructElement will construct a single object at location

@@ -370,6 +370,15 @@ static int GM_CDECL gmfThread(gmThread * a_thread) // fn, params, returns thread
 
 
 
+static int GM_CDECL gmSsExists(gmThread * a_thread)
+{
+  GM_CHECK_NUM_PARAMS(1);
+  a_thread->PushInt(a_thread->ParamType(0) != GM_NULL ? 1 : 0);
+  return GM_OK;
+}
+
+
+
 static int GM_CDECL gmAssert(gmThread * a_thread)
 {
   if(a_thread->GetNumParams() > 0)
@@ -1292,6 +1301,7 @@ static gmFunctionEntry s_binding[] =
     \param string
   */
   {"format", gmfFormat},
+  {"__ss_exists", gmSsExists},
 };
 
 
