@@ -170,7 +170,15 @@ void gmTableObject::Set(gmMachine * a_machine, const gmVariable &a_key, const gm
 void gmTableObject::Set(gmMachine * a_machine, const gmVariable &a_key, const gmVariable &a_value)
 #endif //GM_USE_INCGC
 {
-  GM_ASSERT(m_firstFree >= &m_nodes[0] && m_firstFree <= &m_nodes[m_tableSize-1]);
+  if (!m_nodes) {
+    m_tableSize = 0;
+    m_slotsUsed = 0;
+    m_firstFree = NULL;
+  }
+
+  if (m_tableSize > 0) {
+    GM_ASSERT(m_firstFree >= &m_nodes[0] && m_firstFree <= &m_nodes[m_tableSize - 1]);
+  }
 
   if(!m_tableSize)
   {

@@ -22,7 +22,9 @@
 #endif //GMMACHINE_REMOVECOMPILER
 #include "gmOperators.h"
 #include "gmMachineLib.h"
+#include "gmExists.h"
 #include "gmCrc.h"
+#include <string>
 #include "gmStream.h"
 #include "gmLibHooks.h"
 
@@ -589,8 +591,12 @@ int gmMachine::ExecuteString(const char * a_string, int * a_threadId, bool a_now
 #else // GMMACHINE_REMOVECOMPILER
   if(a_threadId) { *a_threadId = GM_INVALID_THREAD; }
 
+  std::string rewritten;
+  const char* source = a_string;
+  if(a_string && gmRewriteExists(a_string, rewritten)) source = rewritten.c_str();
+
   // parse
-  int errors = gmCodeTree::Get().Lock(a_string, &m_log);
+  int errors = gmCodeTree::Get().Lock(source, &m_log);
   if(errors > 0) 
   {
     gmCodeTree::Get().Unlock();
@@ -598,7 +604,7 @@ int gmMachine::ExecuteString(const char * a_string, int * a_threadId, bool a_now
   }
 
   // compile
-  gmHooks hooks(this, a_string, a_filename);
+  gmHooks hooks(this, source, a_filename);
   errors = gmCodeGen::Get().Lock(gmCodeTree::Get().GetCodeTree(), &hooks, m_debug, &m_log);
   if(errors > 0)
   {

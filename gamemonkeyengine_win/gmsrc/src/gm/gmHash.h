@@ -171,7 +171,9 @@ public:
   
   static inline gmuint Hash(const void * a_key) 
   {
-    return (gmuint) (((gmuint) a_key) / sizeof(double));
+    // Pointer to gmuint is a narrowing cast on x86_64. Truncate through gmuptr
+    // so the low 32 bits are hashed, matching the 64-bit MSVC build.
+    return ((gmuint)(gmuptr)a_key) / (gmuint)sizeof(double);
   }
 
   static inline int Compare(const void * a_keyA, const void * a_keyB)

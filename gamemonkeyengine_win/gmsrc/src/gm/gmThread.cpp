@@ -204,6 +204,13 @@ gmThread::State gmThread::Sys_Execute(gmVariable * a_return)
   code = (const gmuint8 *) fn->GetByteCode();
   if(m_instruction == NULL) instruction = code;
   else instruction = m_instruction;
+  if(instruction == NULL)
+  {
+    // A collected or empty function has no bytecode. Leave the thread killed or
+    // machine.Execute keeps visiting it forever.
+    m_machine->Sys_SwitchState(this, KILLED);
+    return KILLED;
+  }
   top = GetTop();
   base = GetBase();
 
@@ -1055,6 +1062,14 @@ gmThread::State gmThread::PushStackFrame(int a_numParameters, const gmuint8 ** a
   }
 
   gmVariable * fnVar = &m_stack[base - 1];
+  // A dot call with a missing member is an optional callback (onStateSteal, onChangeState).
+  // The callee is null and this is the receiver. A missing global has a null this and still fails.
+  if(fnVar->m_type == GM_NULL && m_stack[base - 2].m_type != GM_NULL)
+  {
+    m_stack[base - 2].Nullify();
+    m_top = base - 1;
+    return m_frame ? RUNNING : KILLED;
+  }
   if(fnVar->m_type != GM_FUNCTION) 
   {
     m_machine->GetLog().LogEntry("attempt to call non function type");
@@ -1160,6 +1175,12 @@ gmThread::State gmThread::PushStackFrame(int a_numParameters, const gmuint8 ** a
   //
   // Its a script function call, push a stack frame
   //
+
+  if(!fn->GetByteCode())
+  {
+    m_machine->GetLog().LogEntry("attempt to call function with no bytecode");
+    return SYS_EXCEPTION;
+  }
 
   int clearSize = fn->GetNumParamsLocals() - a_numParameters;
   if(!Touch(clearSize + fn->GetMaxStackSize())) 
