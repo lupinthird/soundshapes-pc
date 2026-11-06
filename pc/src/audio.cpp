@@ -182,6 +182,13 @@ void AudioMixer::setLoop(int id, bool loop) {
     for (auto& v : voices_)
         if (v.id == id) v.loop = loop;
 }
+bool AudioMixer::alive(int id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& v : voices_)
+        if (v.id == id && v.alive) return true;
+    return false;
+}
+
 void AudioMixer::stop(int id) {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& v : voices_)

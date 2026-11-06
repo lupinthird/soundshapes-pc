@@ -1,0 +1,8823 @@
+#include "audio.hpp"
+#include "draw.hpp"
+#include "fsa.hpp"
+#include "gmFunctionObject.h"
+#include "gmMachine.h"
+#include "gmOperators.h"
+#include "gmStringObject.h"
+#include "gmTableObject.h"
+#include "gmThread.h"
+#include "vfs.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <linux/joystick.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <png.h>
+
+#include <cstdint>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+void GM_CDECL printCallback(gmMachine*, const char* text) {
+    std::fprintf(stdout, "%s\n", text ? text : "");
+}
+
+bool GM_CDECL machineCallback(gmMachine* machine, gmMachineCommand command, const void* context) {
+    if (command != MC_THREAD_EXCEPTION || !machine) return false;
+    auto* thread = (gmThread*)context;
+    std::fprintf(stderr, "GM exception in thread %d\n", thread ? thread->GetId() : -1);
+    bool first = true;
+    const char* entry;
+    while ((entry = machine->GetLog().GetEntry(first)) != nullptr) std::fprintf(stderr, "GM: %s\n", entry);
+    machine->GetLog().Reset();
+    return false;
+}
+
+int GM_CDECL gm_loadScript(gmThread* a_thread) {
+    GM_CHECK_NUM_PARAMS(1);
+    gmMachine* machine = a_thread->GetMachine();
+    const gmVariable* fnVar = a_thread->GetFunction();
+    auto* fn = (gmFunctionObject*)GM_MOBJECT(machine, fnVar->m_value.m_ref);
+    auto* vfs = (Vfs*)fn->m_cUserData;
+    const char* path = a_thread->ParamString(0, "");
+    const auto text = vfs->readText(path);
+    if (!text) {
+        machine->GetLog().LogEntry("ERROR: Could not load script %s", path);
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    const int errors = machine->ExecuteString(text->c_str(), nullptr, true, path);
+    a_thread->PushInt(errors ? 0 : 1);
+    return errors ? GM_EXCEPTION : GM_OK;
+}
+
+int GM_CDECL gm_getOsid(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+void replaceToken(std::string& text, const char* from, const char* to) {
+    const size_t fromLen = std::strlen(from);
+    const size_t toLen = std::strlen(to);
+    for (size_t at = 0; (at = text.find(from, at)) != std::string::npos;) {
+        text.replace(at, fromLen, to);
+        at += toLen;
+    }
+}
+
+Vfs* g_vfs = nullptr;
+
+std::unordered_map<std::string, std::string> g_extraStrings;
+bool g_extraStringsLoaded = false;
+int g_tutorialMessageCount = 0;
+
+void expandPlatformTokens(std::string& text) {
+    replaceToken(text, "{ACCEPT}", "{CROSS}");
+    replaceToken(text, "{JUMP}", "{CROSS}");
+    replaceToken(text, "{CANCEL}", "{CIRCLE}");
+    replaceToken(text, "{LSX}", "{LS}");
+    replaceToken(text, "{LSY}", "{LS}");
+    replaceToken(text, "{RSX}", "{RS}");
+    replaceToken(text, "{RSY}", "{RS}");
+}
+
+void loadExtraStrings() {
+    if (g_extraStringsLoaded || !g_vfs) return;
+    g_extraStringsLoaded = true;
+    const auto text = g_vfs->readText("localization/ExtraStrings.gm");
+    if (!text) return;
+    for (size_t at = 0; (at = text->find("_(\"", at)) != std::string::npos;) {
+        at += 3;
+        const size_t end = text->find("\")", at);
+        if (end == std::string::npos) break;
+        const std::string key = text->substr(at, end - at);
+        g_extraStrings[key] = key;
+        at = end + 2;
+    }
+}
+
+int GM_CDECL gm_localize(gmThread* a_thread) {
+    loadExtraStrings();
+    std::string out = a_thread->ParamString(0, "");
+    const auto found = g_extraStrings.find(out);
+    if (found != g_extraStrings.end()) out = found->second;
+    expandPlatformTokens(out);
+    a_thread->PushNewString(out.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_trace(gmThread* a_thread) {
+    std::string line;
+    char buffer[256];
+    gmMachine* machine = a_thread->GetMachine();
+    for (int i = 0; i < a_thread->GetNumParams(); ++i) {
+        const char* part = a_thread->Param(i).AsString(machine, buffer, 256);
+        if (part) line += part;
+    }
+    std::fprintf(stdout, "%s\n", line.c_str());
+    return GM_OK;
+}
+
+double g_simMs = 0;
+int g_seqStep = -1;
+int g_seqSteps = 32;
+bool g_seqRunning = false;
+double g_seqAcc = 0;
+double g_seqMs = 62.5;
+float g_bpm = 120.0f;
+int g_textPrints = 0;
+
+struct SeqTrig {
+    gmVariable action;
+    bool looped = true;
+};
+std::vector<std::vector<SeqTrig>> g_seqTrigs;
+
+int GM_CDECL gm_resetSimulationTimer(gmThread*) {
+    g_simMs = 0;
+    return GM_OK;
+}
+
+int GM_CDECL gm_getCurrentStep(gmThread* a_thread) {
+    a_thread->PushInt(g_seqStep);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setSaveSystemSafe(gmThread*) {
+    return GM_OK;
+}
+
+int GM_CDECL gm_registerFunctionCallbacks(gmThread*) {
+    return GM_OK;
+}
+
+int GM_CDECL gm_coodrinatorIsOnline(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_coordinatorIsOnline(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+gmTableObject* thisTable(gmThread* a_thread);
+float fieldFloat(gmTableObject* table, gmMachine* machine, const char* key, float fallback);
+gmVariable makeVec(gmMachine* machine, float x, float y);
+void bindMethod(gmMachine* machine, gmTableObject* table, const char* name, gmCFunction fn);
+int GM_CDECL gm_loadAnimation(gmThread* a_thread);
+int GM_CDECL gm_dlDrawTexture(gmThread* a_thread);
+int GM_CDECL gm_textureIsValid(gmThread* a_thread);
+int GM_CDECL gm_getDimensions(gmThread* a_thread);
+
+struct TexRec {
+    int id = 0;
+    int w = 128;
+    int h = 128;
+};
+TexRec ensureTexture(const std::string& path);
+
+struct Colour {
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    float a = 1.0f;
+};
+
+Draw* g_draw = nullptr;
+
+struct HostAnim {
+    std::vector<int> frames;
+    std::vector<std::vector<uint8_t>> rgbaCache;
+    std::vector<std::vector<uint8_t>> index;
+    std::vector<int> frameW;
+    std::vector<int> frameH;
+    uint8_t pal[16][4]{};
+    std::string path;
+    int cur = 0;
+    int srcW = 1;
+    int srcH = 1;
+    double acc = 0;
+    double playMs = 0;
+    bool playing = false;
+    bool once = false;
+    bool reversed = false;
+    bool indexed = false;
+};
+
+std::vector<HostAnim> g_hostAnims;
+std::unordered_map<std::string, int> g_animCache;
+
+int spriteDisplayW(int px) { return px > 1 ? px * 4 / 3 : px; }
+int spriteDisplayH(int px) { return px > 1 ? px * 2 / 3 : px; }
+
+HostAnim* hostAnimFromTable(gmTableObject* table, gmMachine* machine) {
+    if (!table) return nullptr;
+    const gmVariable idVar = table->Get(machine, "_hostAnim");
+    if (idVar.m_type != GM_INT) return nullptr;
+    const int id = idVar.m_value.m_int;
+    if (id < 0 || id >= (int)g_hostAnims.size()) return nullptr;
+    return &g_hostAnims[(size_t)id];
+}
+
+void schemePalette(uint8_t pal[16][4], float fr, float fg, float fb, float orr, float og, float ob) {
+    auto put = [&](int i, float r, float g, float b, float a) {
+        auto ch = [](float v) {
+            if (v < 0) v = 0;
+            if (v > 1) v = 1;
+            return (uint8_t)(v * 255.f + 0.5f);
+        };
+        pal[i][0] = ch(r);
+        pal[i][1] = ch(g);
+        pal[i][2] = ch(b);
+        pal[i][3] = ch(a);
+    };
+    auto lerp = [&](int i, float t) { put(i, fr + (orr - fr) * t, fg + (og - fg) * t, fb + (ob - fb) * t, 1); };
+    put(0, 0, 0, 0, 0);
+    put(1, fr, fg, fb, 1);
+    lerp(2, 0.12f);
+    lerp(3, 0.28f);
+    lerp(4, 0.5f);
+    lerp(5, 0.75f);
+    put(6, orr, og, ob, 1);
+    lerp(7, 0.9f);
+    put(8, fr, fg, fb, 1);
+    put(9, fr, fg, fb, 1);
+    lerp(10, 0.4f);
+    for (int i = 11; i < 16; ++i) lerp(i, (i - 11) / 4.f);
+}
+
+void recolorHostAnim(HostAnim& anim) {
+    if (!g_draw || !g_draw->ready()) return;
+    for (size_t i = 0; i < anim.frames.size() && i < anim.index.size(); ++i) {
+        if (anim.index[i].empty() || anim.frames[i] <= 0) continue;
+        const int w = i < anim.frameW.size() ? anim.frameW[i] : anim.srcW;
+        const int h = i < anim.frameH.size() ? anim.frameH[i] : anim.srcH;
+        std::vector<uint8_t> rgba;
+        applyIndexedPalette(rgba, anim.index[i], w, h, anim.pal);
+        g_draw->replace(anim.frames[i], rgba.data(), w, h);
+    }
+}
+
+std::string resolveAssetPath(const std::string& path) {
+    if (path.empty() || !g_vfs) return path;
+    if (g_vfs->exists(path)) return path;
+    const auto slash = path.find_last_of('/');
+    const std::string localized =
+        slash == std::string::npos ? "en/" + path : path.substr(0, slash + 1) + "en/" + path.substr(slash + 1);
+    auto ps3Path = [](const std::string& p) -> std::string {
+        if (p.rfind("Platformer/", 0) != 0) return {};
+        return "PS3_Platformer/" + p.substr(std::string("Platformer/").size());
+    };
+    if (g_vfs->exists(localized)) return localized;
+    if (const std::string alt = ps3Path(path); !alt.empty() && g_vfs->exists(alt)) return alt;
+    if (const std::string alt = ps3Path(localized); !alt.empty() && g_vfs->exists(alt)) return alt;
+    return path;
+}
+
+void uploadPendingAnimFrames() {
+    if (!g_draw || !g_draw->ready()) return;
+    for (auto& anim : g_hostAnims) {
+        for (size_t i = 0; i < anim.rgbaCache.size(); ++i) {
+            if (i < anim.frames.size() && anim.frames[i] > 0) continue;
+            if (anim.rgbaCache[i].empty()) continue;
+            const int w = i < anim.frameW.size() ? anim.frameW[i] : anim.srcW;
+            const int h = i < anim.frameH.size() ? anim.frameH[i] : anim.srcH;
+            const int handle = g_draw->upload(anim.rgbaCache[i].data(), w, h);
+            if (i >= anim.frames.size()) anim.frames.resize(i + 1, 0);
+            anim.frames[i] = handle;
+        }
+    }
+}
+
+double animDuration(const HostAnim& anim) {
+    const int n = (int)anim.frames.size();
+    if (anim.playMs > 1.0) return anim.playMs;
+    return (n > 1 ? n : 1) * (1000.0 / 30.0);
+}
+
+void placeAnimFrame(HostAnim& anim) {
+    const int n = (int)anim.frames.size();
+    if (n <= 0) {
+        anim.cur = 0;
+        return;
+    }
+    const double dur = animDuration(anim);
+    const double frameMs = dur / (double)n;
+    int frame = frameMs > 0.0 ? (int)(anim.acc / frameMs) : 0;
+    if (frame < 0) frame = 0;
+    if (frame >= n) frame = n - 1;
+    anim.cur = frame;
+}
+
+void stepHostAnims(double dtMs) {
+    for (auto& anim : g_hostAnims) {
+        if (!anim.playing) continue;
+        const int n = (int)anim.frames.size();
+        if (n < 2) {
+            if (anim.once) anim.playing = false;
+            continue;
+        }
+        const double dur = animDuration(anim);
+        anim.acc += anim.reversed ? -dtMs : dtMs;
+        if (anim.once) {
+            if (!anim.reversed && anim.acc >= dur) {
+                anim.acc = dur - 0.001;
+                anim.playing = false;
+            } else if (anim.reversed && anim.acc <= 0.0) {
+                anim.acc = 0.0;
+                anim.playing = false;
+            }
+        } else if (dur > 0.0) {
+            anim.acc = std::fmod(anim.acc, dur);
+            if (anim.acc < 0.0) anim.acc += dur;
+        }
+        placeAnimFrame(anim);
+    }
+}
+std::unordered_map<std::string, Colour> g_colours;
+std::vector<std::string> g_colourNames;
+std::unordered_map<std::string, int> g_colourIds;
+std::string g_colourFile = "Platformer/colours.dat";
+int g_colourScheme = 0;
+std::unordered_map<std::string, int> g_entityTypes;
+std::vector<std::string> g_entityTypeNames;
+float g_masterVolume = 1.0f;
+AudioMixer g_audio;
+std::unordered_map<std::string, Sample> g_samples;
+
+std::unordered_map<std::string, int> g_keyCode;
+std::unordered_map<int, bool> g_keyDown;
+int g_keySeq = 1;
+float g_padX = 0, g_padY = 0, g_padRX = 0, g_padRY = 0;
+bool g_inputEnabled = true;
+gmMachine* g_machine = nullptr;
+std::vector<gmVariable> g_processStack;
+
+struct PlayerContact {
+    gmTableObject* ground = nullptr;
+    float nx = 0;
+    float ny = 1;
+    float cx = 0;
+    float cy = 0;
+};
+std::vector<PlayerContact> g_playerContacts;
+gmTableObject* g_playerPhysics = nullptr;
+std::unordered_map<int, gmTableObject*> g_bodiesById;
+
+gmVariable levelMain(gmMachine* machine) {
+    if (!g_processStack.empty() && g_processStack[0].m_type == GM_TABLE) return g_processStack[0];
+    gmVariable none;
+    none.Nullify();
+    if (!machine) return none;
+    return machine->GetGlobals()->Get(machine, "__ss_active");
+}
+
+gmThread::State callMethod(gmMachine& machine, const gmVariable& self, const char* name, const gmVariable* args, int argCount,
+                           gmVariable* result);
+void dispatchEntityKey(const char* keyName, bool down);
+void dispatchProcessKey(const char* keyName, bool down);
+
+int keyOf(gmMachine* machine, const char* name) {
+    auto found = g_keyCode.find(name);
+    if (found != g_keyCode.end()) return found->second;
+    const int id = g_keySeq++;
+    g_keyCode[name] = id;
+    if (machine) machine->GetGlobals()->Set(machine, name, gmVariable(id));
+    return id;
+}
+
+bool keyDown(int code) {
+    const auto found = g_keyDown.find(code);
+    return found != g_keyDown.end() && found->second;
+}
+
+void setDown(const char* name, bool down) { g_keyDown[keyOf(nullptr, name)] = down; }
+
+void dispatchEntityKey(const char* keyName, bool down) {
+    if (!g_machine || !keyName || !keyName[0]) return;
+    const gmVariable code(keyOf(g_machine, keyName));
+    const gmVariable rooted = g_machine->GetGlobals()->Get(g_machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(g_machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        const gmVariable ent = all->Get(index);
+        if (ent.m_type != GM_TABLE) continue;
+        callMethod(*g_machine, ent, down ? "onKeyPress" : "onKeyRelease", &code, 1, nullptr);
+    }
+}
+
+void pageEntityMenuIfNeeded(const char* keyName, bool down) {
+    if (!down || !g_machine || !keyName) return;
+    if (std::strcmp(keyName, "JOYSTICK0_L1") != 0 && std::strcmp(keyName, "JOYSTICK0_R1") != 0) return;
+    const gmVariable rooted = g_machine->GetGlobals()->Get(g_machine, "__ss_procs");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* procs = (gmTableObject*)GM_MOBJECT(g_machine, rooted.m_value.m_ref);
+    const gmVariable mainVar = procs->Get(g_machine, "Platformer_Main");
+    if (mainVar.m_type != GM_TABLE) return;
+    auto* mainTable = (gmTableObject*)GM_MOBJECT(g_machine, mainVar.m_value.m_ref);
+    const gmVariable mode = mainTable->Get(g_machine, "mode");
+    const char* modeText = mode.m_type == GM_STRING ? ((gmStringObject*)GM_MOBJECT(g_machine, mode.m_value.m_ref))->GetString() : nullptr;
+    if (!modeText) return;
+    if (std::strcmp(modeText, "edit") != 0 && std::strcmp(modeText, "editPlay") != 0 && std::strcmp(modeText, "trophyEdit") != 0) return;
+    gmVariable tf = mainTable->Get(g_machine, "tutorialFlags");
+    if (tf.m_type == GM_TABLE) {
+        auto* tft = (gmTableObject*)GM_MOBJECT(g_machine, tf.m_value.m_ref);
+        const gmVariable allow = tft->Get(g_machine, "entityMenuChangePage");
+        if (allow.m_type == GM_INT && allow.m_value.m_int) return;
+        if (allow.m_type == GM_FLOAT && allow.m_value.m_float != 0.0f) return;
+    }
+    gmVariable menu;
+    gmTableIterator it;
+    for (gmTableNode* node = procs->GetFirst(it); node; node = procs->GetNext(it)) {
+        if (node->m_key.m_type != GM_STRING) continue;
+        const char* name = ((gmStringObject*)GM_MOBJECT(g_machine, node->m_key.m_value.m_ref))->GetString();
+        if (name && std::strstr(name, "EntityMenu")) {
+            menu = node->m_value;
+            break;
+        }
+    }
+    if (menu.m_type != GM_TABLE) return;
+    auto* menuTable = (gmTableObject*)GM_MOBJECT(g_machine, menu.m_value.m_ref);
+    const gmVariable open = menuTable->Get(g_machine, "open");
+    if (open.m_type == GM_INT && !open.m_value.m_int) return;
+    if (open.m_type == GM_FLOAT && open.m_value.m_float == 0.0f) return;
+    const gmVariable dir(std::strcmp(keyName, "JOYSTICK0_L1") == 0 ? -1 : 1);
+    callMethod(*g_machine, menu, "changePage", &dir, 1, nullptr);
+}
+
+void dispatchProcessKey(const char* keyName, bool down) {
+    if (!g_machine || !keyName || !keyName[0]) return;
+    const gmVariable code(keyOf(g_machine, keyName));
+    auto dispatch = [&](const gmVariable& proc) {
+        if (proc.m_type != GM_TABLE) return;
+        callMethod(*g_machine, proc, down ? "onKeyPress" : "onKeyRelease", &code, 1, nullptr);
+        if (down) callMethod(*g_machine, proc, "onKeyType", &code, 1, nullptr);
+    };
+    for (int i = (int)g_processStack.size() - 1; i >= 0; --i) dispatch(g_processStack[(size_t)i]);
+    pageEntityMenuIfNeeded(keyName, down);
+}
+
+void registerInputKeys(gmMachine& machine) {
+    const char* names[] = {
+        "KEYBOARD_UP", "KEYBOARD_DOWN", "KEYBOARD_LEFT", "KEYBOARD_RIGHT", "KEYBOARD_SPACE", "KEYBOARD_ENTER",
+        "KEYBOARD_ESCAPE", "KEYBOARD_TAB", "KEYBOARD_BACKSPACE", "KEYBOARD_LEFTSHIFT", "KEYBOARD_RIGHTSHIFT",
+        "KEYBOARD_LEFTCONTROL", "KEYBOARD_RIGHTCONTROL", "KEYBOARD_LEFTALT", "KEYBOARD_A", "KEYBOARD_B",
+        "KEYBOARD_C", "KEYBOARD_D", "KEYBOARD_E", "KEYBOARD_F", "KEYBOARD_G", "KEYBOARD_H", "KEYBOARD_I",
+        "KEYBOARD_J", "KEYBOARD_K", "KEYBOARD_L", "KEYBOARD_M", "KEYBOARD_N", "KEYBOARD_O", "KEYBOARD_P",
+        "KEYBOARD_Q", "KEYBOARD_R", "KEYBOARD_S", "KEYBOARD_T", "KEYBOARD_U", "KEYBOARD_V", "KEYBOARD_W",
+        "KEYBOARD_X", "KEYBOARD_Y", "KEYBOARD_Z", "KEYBOARD_0", "KEYBOARD_1", "KEYBOARD_2", "KEYBOARD_3",
+        "KEYBOARD_4", "KEYBOARD_5", "KEYBOARD_6", "KEYBOARD_7", "KEYBOARD_8", "KEYBOARD_9", "KEYBOARD_F1",
+        "KEYBOARD_F2", "KEYBOARD_F3", "KEYBOARD_F4", "KEYBOARD_F5", "KEYBOARD_F6", "KEYBOARD_F9", "KEYBOARD_F11",
+        "KEYBOARD_LEFTSQUAREBRACKET", "KEYBOARD_RIGHTSQUAREBRACKET",
+        "JOYSTICK0_UP", "JOYSTICK0_DOWN", "JOYSTICK0_LEFT", "JOYSTICK0_RIGHT", "JOYSTICK0_CROSS", "JOYSTICK0_CIRCLE",
+        "JOYSTICK0_SQUARE", "JOYSTICK0_TRIANGLE", "JOYSTICK0_L1", "JOYSTICK0_R1", "JOYSTICK0_L2", "JOYSTICK0_R2",
+        "JOYSTICK0_START", "JOYSTICK0_SELECT", "JOYSTICK0_ACCEPT", "JOYSTICK0_CANCEL", "JOYSTICK0_LS_UP",
+        "JOYSTICK0_LS_DOWN", "JOYSTICK0_LS_LEFT", "JOYSTICK0_LS_RIGHT", "JOYSTICK0_RS_UP", "JOYSTICK0_RS_DOWN",
+        "JOYSTICK0_RS_LEFT", "JOYSTICK0_RS_RIGHT"};
+    for (const char* name : names) keyOf(&machine, name);
+    for (int i = 0; i < 16; ++i) keyOf(&machine, ("JOYSTICK0_BUTTON" + std::to_string(i)).c_str());
+}
+
+void hostKey(int scancode, bool down) {
+    struct Map {
+        int scan;
+        const char* name;
+        const char* also;
+    };
+    const Map maps[] = {
+        {SDL_SCANCODE_UP, "KEYBOARD_UP", "JOYSTICK0_UP"},
+        {SDL_SCANCODE_DOWN, "KEYBOARD_DOWN", "JOYSTICK0_DOWN"},
+        {SDL_SCANCODE_LEFT, "KEYBOARD_LEFT", "JOYSTICK0_LEFT"},
+        {SDL_SCANCODE_RIGHT, "KEYBOARD_RIGHT", "JOYSTICK0_RIGHT"},
+        {SDL_SCANCODE_W, "KEYBOARD_W", "JOYSTICK0_UP"},
+        {SDL_SCANCODE_S, "KEYBOARD_S", "JOYSTICK0_DOWN"},
+        {SDL_SCANCODE_A, "KEYBOARD_A", "JOYSTICK0_LEFT"},
+        {SDL_SCANCODE_D, "KEYBOARD_D", "JOYSTICK0_RIGHT"},
+        {SDL_SCANCODE_RETURN, "KEYBOARD_ENTER", "JOYSTICK0_CROSS"},
+        {SDL_SCANCODE_SPACE, "KEYBOARD_SPACE", "JOYSTICK0_ACCEPT"},
+        {SDL_SCANCODE_ESCAPE, "KEYBOARD_ESCAPE", "JOYSTICK0_CIRCLE"},
+        {SDL_SCANCODE_Z, "KEYBOARD_Z", "JOYSTICK0_CROSS"},
+        {SDL_SCANCODE_X, "KEYBOARD_X", nullptr},
+        {SDL_SCANCODE_C, "KEYBOARD_C", nullptr},
+        {SDL_SCANCODE_LSHIFT, "KEYBOARD_LEFTSHIFT", nullptr},
+        {SDL_SCANCODE_RSHIFT, "KEYBOARD_RIGHTSHIFT", nullptr},
+        {SDL_SCANCODE_LCTRL, "KEYBOARD_LEFTCONTROL", nullptr},
+        {SDL_SCANCODE_LALT, "KEYBOARD_LEFTALT", nullptr},
+        {SDL_SCANCODE_P, "KEYBOARD_P", nullptr},
+        {SDL_SCANCODE_J, "KEYBOARD_J", "JOYSTICK0_RS_LEFT"},
+        {SDL_SCANCODE_L, "KEYBOARD_L", "JOYSTICK0_RS_RIGHT"},
+        {SDL_SCANCODE_I, "KEYBOARD_I", "JOYSTICK0_RS_UP"},
+        {SDL_SCANCODE_K, "KEYBOARD_K", "JOYSTICK0_RS_DOWN"},
+        {SDL_SCANCODE_Q, "KEYBOARD_Q", "JOYSTICK0_L1"},
+        {SDL_SCANCODE_E, "KEYBOARD_E", "JOYSTICK0_R1"},
+    };
+    for (const auto& m : maps) {
+        if (m.scan != scancode) continue;
+        setDown(m.name, down);
+        if (m.also) setDown(m.also, down);
+    }
+    if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_Z || scancode == SDL_SCANCODE_SPACE)
+        setDown("JOYSTICK0_ACCEPT", down);
+    if (scancode == SDL_SCANCODE_ESCAPE) setDown("JOYSTICK0_CANCEL", down);
+    if (scancode == SDL_SCANCODE_SPACE || scancode == SDL_SCANCODE_X) setDown("KEYBOARD_X", down);
+    if (scancode == SDL_SCANCODE_Z) setDown("JOYSTICK0_CROSS", down);
+    if (!g_machine) return;
+    const char* pressed = nullptr;
+    if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_Z || scancode == SDL_SCANCODE_SPACE)
+        pressed = "JOYSTICK0_ACCEPT";
+    else if (scancode == SDL_SCANCODE_ESCAPE) pressed = "JOYSTICK0_CANCEL";
+    else if (scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_W) pressed = "JOYSTICK0_UP";
+    else if (scancode == SDL_SCANCODE_DOWN || scancode == SDL_SCANCODE_S) pressed = "JOYSTICK0_DOWN";
+    else if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A) pressed = "JOYSTICK0_LEFT";
+    else if (scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) pressed = "JOYSTICK0_RIGHT";
+    else if (scancode == SDL_SCANCODE_Q) pressed = "JOYSTICK0_L1";
+    else if (scancode == SDL_SCANCODE_E) pressed = "JOYSTICK0_R1";
+    const bool cross = scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_Z || scancode == SDL_SCANCODE_SPACE;
+    if (pressed) dispatchProcessKey(pressed, down);
+    if (cross) dispatchProcessKey("JOYSTICK0_CROSS", down);
+    const char* typed = nullptr;
+    if (scancode == SDL_SCANCODE_X || scancode == SDL_SCANCODE_SPACE) typed = "KEYBOARD_X";
+    else if (scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_W) typed = "KEYBOARD_UP";
+    else if (scancode == SDL_SCANCODE_DOWN || scancode == SDL_SCANCODE_S) typed = "KEYBOARD_DOWN";
+    else if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A) typed = "KEYBOARD_LEFT";
+    else if (scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) typed = "KEYBOARD_RIGHT";
+    else if (scancode == SDL_SCANCODE_Z) typed = "KEYBOARD_Z";
+    else if (scancode == SDL_SCANCODE_RETURN) typed = "KEYBOARD_ENTER";
+    else if (scancode == SDL_SCANCODE_ESCAPE) typed = "KEYBOARD_ESCAPE";
+    if (typed) dispatchEntityKey(typed, down);
+}
+
+void hostPadButton(int button, bool down) {
+    struct Map {
+        int button;
+        const char* name;
+    };
+    const Map maps[] = {
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, "JOYSTICK0_UP"},
+        {SDL_GAMEPAD_BUTTON_DPAD_DOWN, "JOYSTICK0_DOWN"},
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, "JOYSTICK0_LEFT"},
+        {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "JOYSTICK0_RIGHT"},
+        {SDL_GAMEPAD_BUTTON_SOUTH, "JOYSTICK0_CROSS"},
+        {SDL_GAMEPAD_BUTTON_EAST, "JOYSTICK0_CIRCLE"},
+        {SDL_GAMEPAD_BUTTON_WEST, "JOYSTICK0_SQUARE"},
+        {SDL_GAMEPAD_BUTTON_NORTH, "JOYSTICK0_TRIANGLE"},
+        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, "JOYSTICK0_L1"},
+        {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "JOYSTICK0_R1"},
+        {SDL_GAMEPAD_BUTTON_START, "JOYSTICK0_START"},
+        {SDL_GAMEPAD_BUTTON_BACK, "JOYSTICK0_SELECT"},
+    };
+    const char* pressed = nullptr;
+    for (const auto& m : maps) {
+        if (m.button == button) {
+            setDown(m.name, down);
+            pressed = m.name;
+        }
+    }
+    if (button == SDL_GAMEPAD_BUTTON_SOUTH) {
+        setDown("JOYSTICK0_ACCEPT", down);
+        setDown("JOYSTICK0_BUTTON0", down);
+        setDown("KEYBOARD_X", down);
+        pressed = "JOYSTICK0_ACCEPT";
+        dispatchEntityKey("KEYBOARD_X", down);
+    }
+    if (button == SDL_GAMEPAD_BUTTON_WEST || button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) {
+        setDown("JOYSTICK0_BUTTON2", down);
+        setDown("KEYBOARD_Z", down);
+    }
+    if (button == SDL_GAMEPAD_BUTTON_EAST) {
+        setDown("JOYSTICK0_CANCEL", down);
+        pressed = "JOYSTICK0_CANCEL";
+    }
+    if (button == SDL_GAMEPAD_BUTTON_SOUTH) setDown("JOYSTICK0_CROSS", down);
+    if (button == SDL_GAMEPAD_BUTTON_NORTH) {
+        setDown("KEYBOARD_X", down);
+        setDown("JOYSTICK0_BUTTON0", down);
+        dispatchEntityKey("KEYBOARD_X", down);
+        dispatchProcessKey("JOYSTICK0_CROSS", down);
+    }
+    if (button >= 0 && button < 16) setDown(("JOYSTICK0_BUTTON" + std::to_string(button)).c_str(), down);
+    if (pressed) dispatchProcessKey(pressed, down);
+    if (button == SDL_GAMEPAD_BUTTON_SOUTH) dispatchProcessKey("JOYSTICK0_CROSS", down);
+}
+
+void hostPadAxis(float x, float y, float rx, float ry) {
+    g_padX = x;
+    g_padY = y;
+    g_padRX = rx;
+    g_padRY = ry;
+}
+
+static void closeGamepad(SDL_Gamepad*& pad) {
+    if (pad) {
+        SDL_CloseGamepad(pad);
+        pad = nullptr;
+    }
+}
+
+static SDL_Gamepad* tryOpenGamepad(SDL_JoystickID id) {
+    if (!SDL_IsGamepad(id)) return nullptr;
+    return SDL_OpenGamepad(id);
+}
+
+static float normAxis(Sint16 raw);
+static void hostJoystickButton(int button, bool down);
+static SDL_Joystick* g_rawJoy = nullptr;
+static bool g_loggedPad = false;
+
+static void closeRawJoy() {
+    if (!g_rawJoy) return;
+    SDL_CloseJoystick(g_rawJoy);
+    g_rawJoy = nullptr;
+}
+
+static SDL_Gamepad* openBestGamepad() {
+    int count = 0;
+    SDL_Gamepad* pad = nullptr;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; ++i) {
+        SDL_Gamepad* g = tryOpenGamepad(ids[i]);
+        if (!g) continue;
+        closeGamepad(pad);
+        pad = g;
+    }
+    SDL_free(ids);
+    if (pad) return pad;
+
+    ids = SDL_GetJoysticks(&count);
+    for (int i = 0; ids && i < count; ++i) {
+        pad = tryOpenGamepad(ids[i]);
+        if (pad) break;
+    }
+    SDL_free(ids);
+    return pad;
+}
+
+static void openRawJoystick() {
+    if (g_rawJoy && SDL_JoystickConnected(g_rawJoy)) return;
+    closeRawJoy();
+    SDL_UpdateJoysticks();
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    for (int i = 0; ids && i < count; ++i) {
+        g_rawJoy = SDL_OpenJoystick(ids[i]);
+        if (g_rawJoy) break;
+    }
+    SDL_free(ids);
+}
+
+struct LinuxPad {
+    int fd = -1;
+    int naxes = 0;
+    int ix = -1, iy = -1, irx = -1, iry = -1, ilt = -1, irt = -1, ihx = -1, ihy = -1;
+    int16_t axis[16]{};
+    bool prevBtn[32]{};
+    char name[128]{};
+};
+
+static LinuxPad g_linuxPad;
+
+static int linuxAxisIndex(const uint8_t* map, int naxes, uint8_t code) {
+    for (int i = 0; i < naxes && i < ABS_MAX + 1; ++i)
+        if (map[i] == code) return i;
+    return -1;
+}
+
+static bool openLinuxPad() {
+    if (g_linuxPad.fd >= 0) return true;
+    DIR* dir = ::opendir("/dev/input");
+    if (!dir) return false;
+    int bestFd = -1;
+    int bestScore = -1;
+    LinuxPad best;
+    while (dirent* ent = ::readdir(dir)) {
+        if (std::strncmp(ent->d_name, "js", 2) != 0) continue;
+        const std::string path = std::string("/dev/input/") + ent->d_name;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+        uint8_t axes = 0;
+        if (::ioctl(fd, JSIOCGAXES, &axes) < 0 || axes < 2) {
+            ::close(fd);
+            continue;
+        }
+        LinuxPad pad;
+        pad.fd = fd;
+        pad.naxes = axes < 16 ? axes : 16;
+        uint8_t map[ABS_MAX + 1];
+        std::memset(map, 0, sizeof(map));
+        ::ioctl(fd, JSIOCGAXMAP, map);
+        pad.ix = linuxAxisIndex(map, pad.naxes, ABS_X);
+        pad.iy = linuxAxisIndex(map, pad.naxes, ABS_Y);
+        pad.irx = linuxAxisIndex(map, pad.naxes, ABS_RX);
+        pad.iry = linuxAxisIndex(map, pad.naxes, ABS_RY);
+        pad.ilt = linuxAxisIndex(map, pad.naxes, ABS_Z);
+        pad.irt = linuxAxisIndex(map, pad.naxes, ABS_RZ);
+        pad.ihx = linuxAxisIndex(map, pad.naxes, ABS_HAT0X);
+        pad.ihy = linuxAxisIndex(map, pad.naxes, ABS_HAT0Y);
+        if (pad.ix < 0) pad.ix = 0;
+        if (pad.iy < 0) pad.iy = 1;
+        ::ioctl(fd, JSIOCGNAME(sizeof(pad.name)), pad.name);
+        int score = pad.naxes;
+        if (std::strstr(pad.name, "Box") || std::strstr(pad.name, "pad") || std::strstr(pad.name, "Pad")) score += 10;
+        if (score > bestScore) {
+            if (bestFd >= 0) ::close(bestFd);
+            bestScore = score;
+            bestFd = fd;
+            best = pad;
+        } else ::close(fd);
+    }
+    ::closedir(dir);
+    if (bestFd < 0) return false;
+    g_linuxPad = best;
+    return true;
+}
+
+static void applyStickKeys(float x, float y, float rx, float ry);
+
+static void pollLinuxPad() {
+    if (g_linuxPad.fd < 0) return;
+    js_event event{};
+    while (::read(g_linuxPad.fd, &event, sizeof(event)) == (ssize_t)sizeof(event)) {
+        const uint8_t type = event.type & ~JS_EVENT_INIT;
+        if (type == JS_EVENT_AXIS && event.number < 16) g_linuxPad.axis[event.number] = event.value;
+        else if (type == JS_EVENT_BUTTON && event.number < 32) {
+            const bool down = event.value != 0;
+            if (down != g_linuxPad.prevBtn[event.number]) {
+                g_linuxPad.prevBtn[event.number] = down;
+                hostJoystickButton((int)event.number, down);
+            }
+        }
+    }
+    auto axisAt = [&](int index, float sign) {
+        if (index < 0 || index >= 16) return 0.0f;
+        return sign * normAxis(g_linuxPad.axis[index]);
+    };
+    const float x = axisAt(g_linuxPad.ix, 1.0f);
+    const float y = axisAt(g_linuxPad.iy, -1.0f);
+    const float rx = axisAt(g_linuxPad.irx, 1.0f);
+    const float ry = axisAt(g_linuxPad.iry, -1.0f);
+    setDown("JOYSTICK0_L2", axisAt(g_linuxPad.ilt, 1.0f) > 0.5f);
+    setDown("JOYSTICK0_R2", axisAt(g_linuxPad.irt, 1.0f) > 0.5f);
+    applyStickKeys(x, y, rx, ry);
+    const float hx = axisAt(g_linuxPad.ihx, 1.0f);
+    const float hy = axisAt(g_linuxPad.ihy, -1.0f);
+    if (hx < -0.5f) {
+        setDown("JOYSTICK0_LEFT", true);
+        setDown("JOYSTICK0_RIGHT", false);
+    } else if (hx > 0.5f) {
+        setDown("JOYSTICK0_RIGHT", true);
+        setDown("JOYSTICK0_LEFT", false);
+    }
+    if (hy < -0.5f) {
+        setDown("JOYSTICK0_DOWN", true);
+        setDown("JOYSTICK0_UP", false);
+    } else if (hy > 0.5f) {
+        setDown("JOYSTICK0_UP", true);
+        setDown("JOYSTICK0_DOWN", false);
+    }
+}
+
+static void logJoystickScan() {
+    static bool logged = false;
+    if (logged) return;
+    logged = true;
+    SDL_UpdateJoysticks();
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    std::fprintf(stderr, "joysticks: %d\n", count);
+    for (int i = 0; ids && i < count; ++i) {
+        std::fprintf(stderr, "  [%d] %s gamepad=%d\n", i, SDL_GetJoystickNameForID(ids[i]), SDL_IsGamepad(ids[i]) ? 1 : 0);
+    }
+    SDL_free(ids);
+    if (count == 0) {
+        if (openLinuxPad()) std::fprintf(stderr, "  js: %s\n", g_linuxPad.name[0] ? g_linuxPad.name : "(unnamed)");
+        else std::fprintf(stderr, "  (none — /dev/input/js* not readable by this process)\n");
+    }
+}
+
+static void notePad(const char* kind, const char* name) {
+    if (g_loggedPad) return;
+    g_loggedPad = true;
+    std::fprintf(stderr, "input: %s %s\n", kind, name ? name : "(unnamed)");
+}
+
+static void pollGamepadButtons(SDL_Gamepad* pad) {
+    static bool prev[32]{};
+    const int n = SDL_GAMEPAD_BUTTON_COUNT < 32 ? SDL_GAMEPAD_BUTTON_COUNT : 32;
+    for (int i = 0; i < n; ++i) {
+        const bool down = SDL_GetGamepadButton(pad, (SDL_GamepadButton)i) != 0;
+        if (down == prev[i]) continue;
+        prev[i] = down;
+        hostPadButton(i, down);
+    }
+}
+
+static void pollRawJoystick(SDL_Joystick* joy) {
+    const int naxes = SDL_GetNumJoystickAxes(joy);
+    auto axis = [&](int i, float sign) {
+        if (i >= naxes) return 0.0f;
+        return sign * normAxis(SDL_GetJoystickAxis(joy, i));
+    };
+    hostPadAxis(axis(0, 1.0f), axis(1, -1.0f), axis(2, 1.0f), axis(3, -1.0f));
+    if (naxes > 5) {
+        setDown("JOYSTICK0_L2", axis(4, 1.0f) > 0.5f);
+        setDown("JOYSTICK0_R2", axis(5, 1.0f) > 0.5f);
+    }
+    if (SDL_GetNumJoystickHats(joy) > 0) {
+        const Uint8 hat = SDL_GetJoystickHat(joy, 0);
+        setDown("JOYSTICK0_UP", (hat & SDL_HAT_UP) != 0);
+        setDown("JOYSTICK0_DOWN", (hat & SDL_HAT_DOWN) != 0);
+        setDown("JOYSTICK0_LEFT", (hat & SDL_HAT_LEFT) != 0);
+        setDown("JOYSTICK0_RIGHT", (hat & SDL_HAT_RIGHT) != 0);
+    }
+    static bool prev[32]{};
+    const int nbtn = SDL_GetNumJoystickButtons(joy);
+    const int n = nbtn < 32 ? nbtn : 32;
+    for (int i = 0; i < n; ++i) {
+        const bool down = SDL_GetJoystickButton(joy, i) != 0;
+        if (down == prev[i]) continue;
+        prev[i] = down;
+        hostJoystickButton(i, down);
+    }
+}
+
+static void adoptGamepad(SDL_Gamepad*& pad, SDL_JoystickID id) {
+    SDL_Gamepad* g = tryOpenGamepad(id);
+    if (!g) return;
+    closeGamepad(pad);
+    pad = g;
+}
+
+static void refreshGamepad(SDL_Gamepad*& pad) {
+    if (pad && SDL_GamepadConnected(pad)) return;
+    closeGamepad(pad);
+    pad = openBestGamepad();
+}
+
+static float normAxis(Sint16 raw) {
+    const float scale = raw < 0 ? 32768.0f : 32767.0f;
+    return (float)raw / scale;
+}
+
+static void hostJoystickButton(int button, bool down) {
+    struct Map {
+        int button;
+        int gamepadButton;
+    };
+    const Map maps[] = {
+        {0, SDL_GAMEPAD_BUTTON_SOUTH},  {1, SDL_GAMEPAD_BUTTON_EAST},  {2, SDL_GAMEPAD_BUTTON_WEST},
+        {3, SDL_GAMEPAD_BUTTON_NORTH},  {4, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {5, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+        {6, SDL_GAMEPAD_BUTTON_BACK},   {7, SDL_GAMEPAD_BUTTON_START}, {8, SDL_GAMEPAD_BUTTON_LEFT_STICK},
+        {9, SDL_GAMEPAD_BUTTON_RIGHT_STICK}, {11, SDL_GAMEPAD_BUTTON_DPAD_UP}, {12, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+        {13, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {14, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+    };
+    for (const auto& m : maps) {
+        if (m.button == button) {
+            hostPadButton(m.gamepadButton, down);
+            return;
+        }
+    }
+}
+
+static void applyStickKeys(float x, float y, float rx, float ry) {
+    hostPadAxis(x, y, rx, ry);
+    const float dead = 0.2f;
+    if (x < -dead) {
+        setDown("JOYSTICK0_LEFT", true);
+        setDown("JOYSTICK0_RIGHT", false);
+        setDown("JOYSTICK0_LS_LEFT", true);
+        setDown("JOYSTICK0_LS_RIGHT", false);
+    } else if (x > dead) {
+        setDown("JOYSTICK0_RIGHT", true);
+        setDown("JOYSTICK0_LEFT", false);
+        setDown("JOYSTICK0_LS_RIGHT", true);
+        setDown("JOYSTICK0_LS_LEFT", false);
+    } else {
+        setDown("JOYSTICK0_LEFT", false);
+        setDown("JOYSTICK0_RIGHT", false);
+        setDown("JOYSTICK0_LS_LEFT", false);
+        setDown("JOYSTICK0_LS_RIGHT", false);
+    }
+    if (y < -dead) {
+        setDown("JOYSTICK0_DOWN", true);
+        setDown("JOYSTICK0_UP", false);
+        setDown("JOYSTICK0_LS_DOWN", true);
+        setDown("JOYSTICK0_LS_UP", false);
+    } else if (y > dead) {
+        setDown("JOYSTICK0_UP", true);
+        setDown("JOYSTICK0_DOWN", false);
+        setDown("JOYSTICK0_LS_UP", true);
+        setDown("JOYSTICK0_LS_DOWN", false);
+    } else {
+        setDown("JOYSTICK0_DOWN", false);
+        setDown("JOYSTICK0_UP", false);
+        setDown("JOYSTICK0_LS_DOWN", false);
+        setDown("JOYSTICK0_LS_UP", false);
+    }
+    if (rx < -dead) {
+        setDown("JOYSTICK0_RS_LEFT", true);
+        setDown("JOYSTICK0_RS_RIGHT", false);
+    } else if (rx > dead) {
+        setDown("JOYSTICK0_RS_RIGHT", true);
+        setDown("JOYSTICK0_RS_LEFT", false);
+    } else {
+        setDown("JOYSTICK0_RS_LEFT", false);
+        setDown("JOYSTICK0_RS_RIGHT", false);
+    }
+    if (ry < -dead) {
+        setDown("JOYSTICK0_RS_DOWN", true);
+        setDown("JOYSTICK0_RS_UP", false);
+    } else if (ry > dead) {
+        setDown("JOYSTICK0_RS_UP", true);
+        setDown("JOYSTICK0_RS_DOWN", false);
+    } else {
+        setDown("JOYSTICK0_RS_DOWN", false);
+        setDown("JOYSTICK0_RS_UP", false);
+    }
+}
+
+static void pollGamepadAxes(SDL_Gamepad* pad) {
+    float x = normAxis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
+    float y = -normAxis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
+    float rx = normAxis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
+    float ry = -normAxis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
+    if (SDL_Joystick* joy = SDL_GetGamepadJoystick(pad)) {
+        if (std::fabs(x) < 0.01f) x = normAxis(SDL_GetJoystickAxis(joy, 0));
+        if (std::fabs(y) < 0.01f) y = -normAxis(SDL_GetJoystickAxis(joy, 1));
+        if (std::fabs(rx) < 0.01f) rx = normAxis(SDL_GetJoystickAxis(joy, 2));
+        if (std::fabs(ry) < 0.01f) ry = -normAxis(SDL_GetJoystickAxis(joy, 3));
+    }
+    const float lt = normAxis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
+    const float rt = normAxis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+    setDown("JOYSTICK0_L2", lt > 0.5f);
+    setDown("JOYSTICK0_R2", rt > 0.5f);
+    applyStickKeys(x, y, rx, ry);
+}
+
+int GM_CDECL gm_colourGetRed(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "r", 1.0f) : 1.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGetGreen(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "g", 1.0f) : 1.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGetBlue(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "b", 1.0f) : 1.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGetAlpha(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "a", 1.0f) : 1.0f);
+    return GM_OK;
+}
+
+gmVariable makeColour(gmMachine* machine, const Colour& colour) {
+    gmTableObject* table = machine->AllocTableObject();
+    table->Set(machine, "r", gmVariable(colour.r));
+    table->Set(machine, "g", gmVariable(colour.g));
+    table->Set(machine, "b", gmVariable(colour.b));
+    table->Set(machine, "a", gmVariable(colour.a));
+    bindMethod(machine, table, "getRed", gm_colourGetRed);
+    bindMethod(machine, table, "getGreen", gm_colourGetGreen);
+    bindMethod(machine, table, "getBlue", gm_colourGetBlue);
+    bindMethod(machine, table, "getAlpha", gm_colourGetAlpha);
+    return gmVariable(table);
+}
+
+int GM_CDECL gm_colour(gmThread* a_thread) {
+    Colour colour;
+    colour.r = a_thread->ParamFloatOrInt(0, 0.0f);
+    colour.g = a_thread->ParamFloatOrInt(1, 0.0f);
+    colour.b = a_thread->ParamFloatOrInt(2, 0.0f);
+    colour.a = a_thread->ParamFloatOrInt(3, 1.0f);
+    a_thread->Push(makeColour(a_thread->GetMachine(), colour));
+    return GM_OK;
+}
+
+bool schemeColour(const char* name, Colour& out) {
+    if (!name || !name[0]) return false;
+    if (g_colourScheme != 0) {
+        const std::string keyed = "s" + std::to_string(g_colourScheme) + "_" + name;
+        auto keyedColour = g_colours.find(keyed);
+        if (keyedColour != g_colours.end()) {
+            out = keyedColour->second;
+            return true;
+        }
+    }
+    auto found = g_colours.find(name);
+    if (found == g_colours.end()) return false;
+    out = found->second;
+    return true;
+}
+
+Colour colourOf(gmThread* a_thread, int index) {
+    const gmVariable& value = a_thread->Param(index);
+    if (value.m_type == GM_STRING) {
+        Colour colour;
+        if (schemeColour(a_thread->ParamString(index, ""), colour)) return colour;
+        return {};
+    }
+    if (value.m_type == GM_TABLE) {
+        auto* table = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), value.m_value.m_ref);
+        Colour colour;
+        colour.r = fieldFloat(table, a_thread->GetMachine(), "r", 1.0f);
+        colour.g = fieldFloat(table, a_thread->GetMachine(), "g", 1.0f);
+        colour.b = fieldFloat(table, a_thread->GetMachine(), "b", 1.0f);
+        colour.a = fieldFloat(table, a_thread->GetMachine(), "a", 1.0f);
+        return colour;
+    }
+    return {};
+}
+
+void rememberColour(const std::string& name, const Colour& colour) {
+    if (!g_colourIds.count(name)) {
+        g_colourIds[name] = (int)g_colourNames.size();
+        g_colourNames.push_back(name);
+    }
+    g_colours[name] = colour;
+}
+
+void loadColoursFromVfs() {
+    if (!g_vfs) return;
+    const auto text = g_vfs->readText("Platformer/colours.dat");
+    if (!text) return;
+    std::istringstream in(*text);
+    std::string name;
+    float r = 0, g = 0, b = 0;
+    while (in >> name >> r >> g >> b) rememberColour(name, Colour{r, g, b, 1.0f});
+}
+
+void activateColourScheme(int schemeId) {
+    g_colourScheme = schemeId;
+    if (schemeId == 0) return;
+    const std::string prefix = "s" + std::to_string(schemeId) + "_";
+    for (const auto& entry : g_colours) {
+        if (entry.first.compare(0, prefix.size(), prefix) != 0) continue;
+        rememberColour(entry.first.substr(prefix.size()), entry.second);
+    }
+}
+
+int GM_CDECL gm_colourLoad(gmThread* a_thread) {
+    const char* path = a_thread->GetNumParams() > 0 ? a_thread->ParamString(0, g_colourFile.c_str()) : g_colourFile.c_str();
+    if (!path || !path[0]) path = "Platformer/colours.dat";
+    g_colourFile = path;
+    if (!g_vfs) return GM_OK;
+    const auto text = g_vfs->readText(path);
+    if (!text) {
+        a_thread->GetMachine()->GetLog().LogEntry("ERROR: Could not load colours %s", path);
+        return GM_OK;
+    }
+    std::istringstream in(*text);
+    std::string name;
+    float r = 0, g = 0, b = 0;
+    while (in >> name >> r >> g >> b) rememberColour(name, Colour{r, g, b, 1.0f});
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGet(gmThread* a_thread) {
+    Colour colour;
+    if (!schemeColour(a_thread->ParamString(0, ""), colour)) colour = {};
+    a_thread->Push(makeColour(a_thread->GetMachine(), colour));
+    return GM_OK;
+}
+
+int GM_CDECL gm_effectOn(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourSet(gmThread* a_thread) {
+    rememberColour(a_thread->ParamString(0, ""), colourOf(a_thread, 1));
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGetId(gmThread* a_thread) {
+    const std::string name = a_thread->ParamString(0, "");
+    if (!g_colourIds.count(name)) rememberColour(name, Colour{});
+    a_thread->PushInt(g_colourIds[name]);
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGetNames(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* names = machine->AllocTableObject();
+    for (int i = 0; i < (int)g_colourNames.size(); ++i)
+        names->Set(machine, i, gmVariable(machine->AllocStringObject(g_colourNames[(size_t)i].c_str())));
+    a_thread->PushTable(names);
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourGetFilename(gmThread* a_thread) {
+    a_thread->PushNewString(g_colourFile.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourSave(gmThread*) {
+    return GM_OK;
+}
+
+int GM_CDECL gm_colourLerp(gmThread* a_thread) {
+    const float t = a_thread->ParamFloatOrInt(0, 0.0f);
+    const Colour a = colourOf(a_thread, 1);
+    const Colour b = colourOf(a_thread, 2);
+    Colour out;
+    out.r = a.r + (b.r - a.r) * t;
+    out.g = a.g + (b.g - a.g) * t;
+    out.b = a.b + (b.b - a.b) * t;
+    out.a = a.a + (b.a - a.a) * t;
+    a_thread->Push(makeColour(a_thread->GetMachine(), out));
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityGetType(gmThread* a_thread) {
+    const std::string name = a_thread->ParamString(0, "");
+    auto found = g_entityTypes.find(name);
+    if (found == g_entityTypes.end()) {
+        const int id = (int)g_entityTypeNames.size() + 1;
+        g_entityTypes[name] = id;
+        g_entityTypeNames.push_back(name);
+        a_thread->PushInt(id);
+        return GM_OK;
+    }
+    a_thread->PushInt(found->second);
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityGetTypeName(gmThread* a_thread) {
+    const int id = (int)a_thread->ParamFloatOrInt(0, 0.0f);
+    if (id < 1 || id > (int)g_entityTypeNames.size()) {
+        a_thread->PushNewString("");
+        return GM_OK;
+    }
+    a_thread->PushNewString(g_entityTypeNames[(size_t)id - 1].c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_hackSetEnabled(gmThread*) {
+    return GM_OK;
+}
+
+int GM_CDECL gm_setMasterVolume(gmThread* a_thread) {
+    g_masterVolume = a_thread->ParamFloatOrInt(0, 1.0f);
+    if (g_masterVolume < 0.0f) g_masterVolume = 0.0f;
+    g_audio.setMaster(g_masterVolume);
+    return GM_OK;
+}
+
+std::string g_autoLevel;
+std::string g_autoPath = "Platformer/levels";
+std::string g_autoMode = "play";
+
+int GM_CDECL gm_typeName(gmThread* a_thread) {
+    const char* name = "null";
+    if (a_thread->GetNumParams() > 0) {
+        switch (a_thread->Param(0).m_type) {
+        case GM_INT: name = "int"; break;
+        case GM_FLOAT: name = "float"; break;
+        case GM_STRING: name = "string"; break;
+        case GM_TABLE: name = "table"; break;
+        case GM_FUNCTION: name = "function"; break;
+        case GM_NULL: name = "null"; break;
+        default: name = "user"; break;
+        }
+    }
+    a_thread->PushNewString(name);
+    return GM_OK;
+}
+
+int GM_CDECL gm_clearMixer(gmThread*) { return GM_OK; }
+int GM_CDECL gm_setMixerData(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_entityList(gmThread* a_thread) {
+    a_thread->PushTable(a_thread->GetMachine()->AllocTableObject());
+    return GM_OK;
+}
+
+int GM_CDECL gm_isAutoLoadLevel(gmThread* a_thread) {
+    a_thread->PushInt(g_autoLevel.empty() ? 0 : 1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getAutoLoadMode(gmThread* a_thread) {
+    if (g_autoMode.empty()) return GM_OK;
+    a_thread->PushNewString(g_autoMode.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_getAutoLoadLevel(gmThread* a_thread) {
+    if (g_autoLevel.empty()) return GM_OK;
+    a_thread->PushNewString(g_autoLevel.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_getAutoLoadPath(gmThread* a_thread) {
+    a_thread->PushNewString(g_autoPath.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_getAutoLoadArea(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_splashResults(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* table = machine->AllocTableObject();
+    table->Set(machine, "savedataResult", gmVariable(0));
+    table->Set(machine, "SAVEDATARESULT_NOSAVE", gmVariable(0));
+    table->Set(machine, "SAVEDATARESULT_NEWSAVE", gmVariable(1));
+    table->Set(machine, "SAVEDATARESULT_NOTOC", gmVariable(2));
+    table->Set(machine, "SAVEDATARESULT_OK", gmVariable(3));
+    table->Set(machine, "SAVEDATARESULT_OK_TOCXML", gmVariable(4));
+    a_thread->PushTable(table);
+    return GM_OK;
+}
+
+struct XmlP {
+    const std::string& s;
+    size_t i = 0;
+    void skip() {
+        while (i < s.size()) {
+            if (std::isspace((unsigned char)s[i])) {
+                ++i;
+                continue;
+            }
+            if (s.compare(i, 4, "<!--") == 0) {
+                i += 4;
+                while (i + 2 < s.size() && !(s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '>')) ++i;
+                i = std::min(i + 3, s.size());
+                continue;
+            }
+            break;
+        }
+    }
+};
+
+bool readTag(XmlP& p, std::string& name, std::unordered_map<std::string, std::string>& attr, bool& closing, bool& self) {
+    p.skip();
+    if (p.i >= p.s.size() || p.s[p.i] != '<') return false;
+    ++p.i;
+    closing = false;
+    self = false;
+    if (p.i < p.s.size() && p.s[p.i] == '/') {
+        closing = true;
+        ++p.i;
+    }
+    name.clear();
+    while (p.i < p.s.size() && (std::isalnum((unsigned char)p.s[p.i]) || p.s[p.i] == '_' || p.s[p.i] == ':')) name.push_back(p.s[p.i++]);
+    attr.clear();
+    while (p.i < p.s.size() && p.s[p.i] != '>' && p.s[p.i] != '/') {
+        while (p.i < p.s.size() && std::isspace((unsigned char)p.s[p.i])) ++p.i;
+        if (p.i < p.s.size() && (p.s[p.i] == '>' || p.s[p.i] == '/')) break;
+        std::string key;
+        while (p.i < p.s.size() && (std::isalnum((unsigned char)p.s[p.i]) || p.s[p.i] == '_' || p.s[p.i] == ':')) key.push_back(p.s[p.i++]);
+        while (p.i < p.s.size() && std::isspace((unsigned char)p.s[p.i])) ++p.i;
+        if (p.i < p.s.size() && p.s[p.i] == '=') ++p.i;
+        while (p.i < p.s.size() && std::isspace((unsigned char)p.s[p.i])) ++p.i;
+        std::string value;
+        if (p.i < p.s.size() && (p.s[p.i] == '"' || p.s[p.i] == '\'')) {
+            const char quote = p.s[p.i++];
+            while (p.i < p.s.size() && p.s[p.i] != quote) value.push_back(p.s[p.i++]);
+            if (p.i < p.s.size()) ++p.i;
+        }
+        if (!key.empty()) attr[key] = value;
+    }
+    if (p.i < p.s.size() && p.s[p.i] == '/') {
+        self = true;
+        ++p.i;
+    }
+    if (p.i < p.s.size() && p.s[p.i] == '>') ++p.i;
+    return !name.empty();
+}
+
+gmVariable xmlToken(gmMachine* machine, const std::string& text) {
+    if (text.empty()) return gmVariable(machine->AllocStringObject(""));
+    char* end = nullptr;
+    if (text.find('.') != std::string::npos || text.find('e') != std::string::npos || text.find('E') != std::string::npos) {
+        const float number = std::strtof(text.c_str(), &end);
+        if (end && *end == 0) return gmVariable(number);
+    } else {
+        const long number = std::strtol(text.c_str(), &end, 10);
+        if (end && *end == 0 && end != text.c_str()) return gmVariable((int)number);
+    }
+    return gmVariable(machine->AllocStringObject(text.c_str()));
+}
+
+gmTableObject* parseXmlChildren(gmMachine* machine, XmlP& p) {
+    gmTableObject* table = machine->AllocTableObject();
+    int next = 0;
+    for (;;) {
+        p.skip();
+        if (p.i >= p.s.size() || p.s[p.i] != '<') break;
+        if (p.i + 1 < p.s.size() && p.s[p.i + 1] == '/') break;
+        std::string name;
+        std::unordered_map<std::string, std::string> attr;
+        bool closing = false, self = false;
+        const size_t mark = p.i;
+        if (!readTag(p, name, attr, closing, self)) break;
+        if (closing) {
+            p.i = mark;
+            break;
+        }
+        gmVariable child;
+        child.Nullify();
+        if (name == "element") child = xmlToken(machine, attr["value"]);
+        else if (name == "tableElement") child = gmVariable(self ? machine->AllocTableObject() : parseXmlChildren(machine, p));
+        else {
+            if (!self) {
+                std::string dummy;
+                std::unordered_map<std::string, std::string> ignored;
+                bool close = false, alone = false;
+                while (p.i < p.s.size()) {
+                    if (!readTag(p, dummy, ignored, close, alone)) break;
+                    if (close && dummy == name) break;
+                }
+            }
+            continue;
+        }
+        if (!self && name == "tableElement") {
+            std::string endName;
+            std::unordered_map<std::string, std::string> ignored;
+            bool close = false, alone = false;
+            readTag(p, endName, ignored, close, alone);
+        }
+        if (attr.count("key")) table->Set(machine, attr["key"].c_str(), child);
+        else table->Set(machine, next++, child);
+    }
+    return table;
+}
+
+void jsonSkipWs(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace((unsigned char)s[i])) ++i;
+}
+
+gmVariable parseJsonValue(gmMachine* machine, const std::string& s, size_t& i);
+
+gmVariable parseJsonString(gmMachine* machine, const std::string& s, size_t& i) {
+    ++i;
+    std::string out;
+    while (i < s.size() && s[i] != '"') {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            ++i;
+            if (s[i] == 'n') out.push_back('\n');
+            else if (s[i] == 't') out.push_back('\t');
+            else out.push_back(s[i]);
+        } else
+            out.push_back(s[i]);
+        ++i;
+    }
+    if (i < s.size()) ++i;
+    return gmVariable(machine->AllocStringObject(out.c_str()));
+}
+
+gmVariable parseJsonValue(gmMachine* machine, const std::string& s, size_t& i) {
+    jsonSkipWs(s, i);
+    if (i >= s.size()) {
+        gmVariable n;
+        n.Nullify();
+        return n;
+    }
+    const char c = s[i];
+    if (c == '"') return parseJsonString(machine, s, i);
+    if (c == '{') {
+        ++i;
+        gmTableObject* table = machine->AllocTableObject();
+        jsonSkipWs(s, i);
+        if (i < s.size() && s[i] == '}') {
+            ++i;
+            return gmVariable(table);
+        }
+        while (i < s.size()) {
+            jsonSkipWs(s, i);
+            gmVariable keyVar = parseJsonValue(machine, s, i);
+            jsonSkipWs(s, i);
+            if (i < s.size() && s[i] == ':') ++i;
+            gmVariable value = parseJsonValue(machine, s, i);
+            if (keyVar.m_type == GM_STRING) {
+                const char* key = ((gmStringObject*)GM_MOBJECT(machine, keyVar.m_value.m_ref))->GetString();
+                table->Set(machine, key, value);
+            } else
+                table->Set(machine, table->Count(), value);
+            jsonSkipWs(s, i);
+            if (i < s.size() && s[i] == ',') {
+                ++i;
+                continue;
+            }
+            if (i < s.size() && s[i] == '}') ++i;
+            break;
+        }
+        return gmVariable(table);
+    }
+    if (c == '[') {
+        ++i;
+        gmTableObject* table = machine->AllocTableObject();
+        int next = 0;
+        jsonSkipWs(s, i);
+        if (i < s.size() && s[i] == ']') {
+            ++i;
+            return gmVariable(table);
+        }
+        while (i < s.size()) {
+            table->Set(machine, next++, parseJsonValue(machine, s, i));
+            jsonSkipWs(s, i);
+            if (i < s.size() && s[i] == ',') {
+                ++i;
+                continue;
+            }
+            if (i < s.size() && s[i] == ']') ++i;
+            break;
+        }
+        return gmVariable(table);
+    }
+    if (s.compare(i, 4, "true") == 0) {
+        i += 4;
+        return gmVariable(1);
+    }
+    if (s.compare(i, 5, "false") == 0) {
+        i += 5;
+        return gmVariable(0);
+    }
+    if (s.compare(i, 4, "null") == 0) {
+        i += 4;
+        gmVariable n;
+        n.Nullify();
+        return n;
+    }
+    const size_t start = i;
+    if (c == '-' || std::isdigit((unsigned char)c)) {
+        ++i;
+        bool flt = false;
+        while (i < s.size() &&
+               (std::isdigit((unsigned char)s[i]) || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-')) {
+            if (s[i] == '.' || s[i] == 'e' || s[i] == 'E') flt = true;
+            ++i;
+        }
+        const std::string num = s.substr(start, i - start);
+        if (flt) return gmVariable((float)std::strtod(num.c_str(), nullptr));
+        return gmVariable((int)std::strtoll(num.c_str(), nullptr, 10));
+    }
+    gmVariable n;
+    n.Nullify();
+    return n;
+}
+
+int GM_CDECL gm_loadJson(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    const char* path = a_thread->ParamString(0, "");
+    if (!g_vfs || !path || !path[0]) {
+        a_thread->PushTable(machine->AllocTableObject());
+        return GM_OK;
+    }
+    const auto text = g_vfs->readText(path);
+    if (!text || text->empty()) {
+        machine->GetLog().LogEntry("missing json %s", path);
+        a_thread->PushTable(machine->AllocTableObject());
+        return GM_OK;
+    }
+    size_t at = 0;
+    gmVariable root = parseJsonValue(machine, *text, at);
+    if (root.m_type == GM_TABLE) a_thread->Push(root);
+    else a_thread->PushTable(machine->AllocTableObject());
+    return GM_OK;
+}
+
+int GM_CDECL gm_freeQuota(gmThread* a_thread) {
+    a_thread->PushInt(1024 * 1024);
+    return GM_OK;
+}
+
+int GM_CDECL gm_doRequest(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_requestDone(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_keyPressed(gmThread* a_thread) {
+    const int code = (int)a_thread->ParamFloatOrInt(0, 0.0f);
+    a_thread->PushInt(keyDown(code) ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_controllerPresent(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_joyAxis(gmThread* a_thread) {
+    const int axis = (int)a_thread->ParamFloatOrInt(1, 0.0f);
+    float v = 0.0f;
+    if (axis == 0) v = g_padX;
+    else if (axis == 1) v = g_padY;
+    else if (axis == 2) v = g_padRX;
+    else if (axis == 3) v = g_padRY;
+    if (axis == 0) {
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_LEFT")) || keyDown(keyOf(nullptr, "KEYBOARD_LEFT")) ||
+            keyDown(keyOf(nullptr, "KEYBOARD_A")))
+            v -= 1.0f;
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_RIGHT")) || keyDown(keyOf(nullptr, "KEYBOARD_RIGHT")) ||
+            keyDown(keyOf(nullptr, "KEYBOARD_D")))
+            v += 1.0f;
+    } else if (axis == 1) {
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_DOWN")) || keyDown(keyOf(nullptr, "KEYBOARD_DOWN")) ||
+            keyDown(keyOf(nullptr, "KEYBOARD_S")))
+            v -= 1.0f;
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_UP")) || keyDown(keyOf(nullptr, "KEYBOARD_UP")) ||
+            keyDown(keyOf(nullptr, "KEYBOARD_W")))
+            v += 1.0f;
+    } else if (axis == 2) {
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_RS_LEFT"))) v -= 1.0f;
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_RS_RIGHT"))) v += 1.0f;
+    } else if (axis == 3) {
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_RS_DOWN"))) v -= 1.0f;
+        if (keyDown(keyOf(nullptr, "JOYSTICK0_RS_UP"))) v += 1.0f;
+    }
+    if (v < -1.0f) v = -1.0f;
+    if (v > 1.0f) v = 1.0f;
+    a_thread->PushFloat(v);
+    return GM_OK;
+}
+
+int GM_CDECL gm_touchCount(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mousePos(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* point = machine->AllocTableObject();
+    point->Set(machine, "x", gmVariable(0.0f));
+    point->Set(machine, "y", gmVariable(0.0f));
+    a_thread->PushTable(point);
+    return GM_OK;
+}
+
+int GM_CDECL gm_altPressed(gmThread* a_thread) {
+    (void)a_thread;
+    a_thread->PushInt(keyDown(keyOf(nullptr, "KEYBOARD_LEFTALT")) ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_shiftPressed(gmThread* a_thread) {
+    (void)a_thread;
+    const int down = keyDown(keyOf(nullptr, "KEYBOARD_LEFTSHIFT")) || keyDown(keyOf(nullptr, "KEYBOARD_RIGHTSHIFT"));
+    a_thread->PushInt(down ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_controlPressed(gmThread* a_thread) {
+    (void)a_thread;
+    a_thread->PushInt(keyDown(keyOf(nullptr, "KEYBOARD_LEFTCONTROL")) ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathReal(gmThread* a_thread) {
+    a_thread->PushFloat(a_thread->ParamFloatOrInt(0, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathInt(gmThread* a_thread) {
+    a_thread->PushInt((int)a_thread->ParamFloatOrInt(0, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathSign(gmThread* a_thread) {
+    const float x = a_thread->ParamFloatOrInt(0, 0.0f);
+    a_thread->PushInt(x < 0.0f ? -1 : x > 0.0f ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathMod(gmThread* a_thread) {
+    const float b = a_thread->ParamFloatOrInt(1, 0.0f);
+    a_thread->PushFloat(b == 0.0f ? 0.0f : std::fmod(a_thread->ParamFloatOrInt(0, 0.0f), b));
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathAtan2(gmThread* a_thread) {
+    a_thread->PushFloat(std::atan2(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_math1(gmThread* a_thread) {
+    const float x = a_thread->ParamFloatOrInt(0, 0.0f);
+    const gmVariable* fnVar = a_thread->GetFunction();
+    auto* fn = (gmFunctionObject*)GM_MOBJECT(a_thread->GetMachine(), fnVar->m_value.m_ref);
+    const int which = (int)(intptr_t)fn->m_cUserData;
+    float y = x;
+    if (which == 1) y = std::fabs(x);
+    else if (which == 2) y = std::floor(x);
+    else if (which == 3) y = std::sqrt(x);
+    else if (which == 4) y = std::sin(x);
+    else if (which == 5) y = std::cos(x);
+    a_thread->PushFloat(y);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathMin(gmThread* a_thread) {
+    a_thread->PushFloat(std::min(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathMax(gmThread* a_thread) {
+    a_thread->PushFloat(std::max(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathPow(gmThread* a_thread) {
+    const float base = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float exp = a_thread->ParamFloatOrInt(1, 1.0f);
+    a_thread->PushFloat(std::pow(base, exp));
+    return GM_OK;
+}
+
+bool varTruthy(const gmVariable& value) {
+    if (value.m_type == GM_INT) return value.m_value.m_int != 0;
+    if (value.m_type == GM_FLOAT) return value.m_value.m_float != 0.0f;
+    if (value.m_type == GM_NULL) return false;
+    return true;
+}
+
+void ensureSeqSlots() {
+    if (g_seqSteps < 1) g_seqSteps = 32;
+    if ((int)g_seqTrigs.size() < g_seqSteps) g_seqTrigs.resize((size_t)g_seqSteps);
+}
+
+gmTableObject* seqRoot(gmMachine* machine) {
+    gmVariable existing = machine->GetGlobals()->Get(machine, "__ss_seq");
+    if (existing.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(machine, existing.m_value.m_ref);
+    gmTableObject* table = machine->AllocTableObject();
+    machine->GetGlobals()->Set(machine, "__ss_seq", gmVariable(table));
+    return table;
+}
+
+int GM_CDECL gm_seqTagRemove(gmThread* a_thread) {
+    if (gmTableObject* self = thisTable(a_thread)) self->Set(a_thread->GetMachine(), "_hostSeqRemove", gmVariable(1));
+    return GM_OK;
+}
+
+void rememberSeqAction(gmMachine* machine, const gmVariable& action) {
+    if (action.m_type != GM_TABLE) return;
+    gmTableObject* root = seqRoot(machine);
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, action.m_value.m_ref);
+    if (table->Get(machine, "tagForRemoval").m_type != GM_FUNCTION) bindMethod(machine, table, "tagForRemoval", gm_seqTagRemove);
+    const int count = root->Count();
+    for (int i = 0; i < count; ++i) {
+        if (root->Get(i).m_value.m_ref == action.m_value.m_ref) return;
+    }
+    root->Set(machine, count, action);
+}
+
+void addSeqTrigger(gmMachine* machine, int step, const gmVariable& action, bool looped) {
+    if (action.m_type != GM_TABLE || step < 0) return;
+    ensureSeqSlots();
+    if (g_seqSteps > 0) step %= g_seqSteps;
+    rememberSeqAction(machine, action);
+    auto& slot = g_seqTrigs[(size_t)step];
+    for (auto& trig : slot) {
+        if (trig.action.m_value.m_ref == action.m_value.m_ref) {
+            trig.looped = looped;
+            return;
+        }
+    }
+    slot.push_back({action, looped});
+}
+
+int nextNoteStep(int beat) {
+    if (beat < 1) beat = 2;
+    ensureSeqSlots();
+    const int base = g_seqStep < 0 ? 0 : g_seqStep + 1;
+    const int mod = base % beat;
+    int next = mod == 0 ? base : base + (beat - mod);
+    if (g_seqSteps > 0) next %= g_seqSteps;
+    return next;
+}
+
+int GM_CDECL gm_getBPM(gmThread* a_thread) {
+    a_thread->PushFloat(g_bpm);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setBPM(gmThread* a_thread) {
+    g_bpm = a_thread->ParamFloatOrInt(0, 120.0f);
+    if (g_bpm < 1.0f) g_bpm = 120.0f;
+    g_seqMs = 62.5 * (120.0 / (double)g_bpm);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqStart(gmThread*) {
+    g_seqRunning = true;
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqIsPlaying(gmThread* a_thread) {
+    a_thread->PushInt(g_seqRunning ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqStop(gmThread*) {
+    g_seqRunning = false;
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqGoto(gmThread* a_thread) {
+    g_seqStep = (int)a_thread->ParamFloatOrInt(0, -1.0f);
+    g_seqAcc = 0;
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqMsPerStep(gmThread* a_thread) {
+    a_thread->PushFloat((float)g_seqMs);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqMsTillNext(gmThread* a_thread) {
+    double remain = g_seqMs - g_seqAcc;
+    if (remain < 0.0) remain = 0.0;
+    a_thread->PushFloat((float)remain);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqNumSteps(gmThread* a_thread) {
+    a_thread->PushInt(g_seqSteps > 0 ? g_seqSteps : 32);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqSetNumSteps(gmThread* a_thread) {
+    int n = (int)a_thread->ParamFloatOrInt(0, 32.0f);
+    if (n < 1) n = 32;
+    g_seqSteps = n;
+    g_seqTrigs.resize((size_t)n);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqClear(gmThread*) {
+    for (auto& slot : g_seqTrigs) slot.clear();
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqSetTrigger(gmThread* a_thread) {
+    const int step = (int)a_thread->ParamFloatOrInt(0, -1.0f);
+    const bool looped = a_thread->GetNumParams() < 3 || varTruthy(a_thread->Param(2));
+    addSeqTrigger(a_thread->GetMachine(), step, a_thread->Param(1), looped);
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqNextNote(gmThread* a_thread) {
+    a_thread->PushInt(nextNoteStep((int)a_thread->ParamFloatOrInt(0, 2.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_seqSetTriggerOnNext(gmThread* a_thread) {
+    const int step = nextNoteStep((int)a_thread->ParamFloatOrInt(0, 2.0f));
+    const bool looped = a_thread->GetNumParams() < 3 || varTruthy(a_thread->Param(2));
+    addSeqTrigger(a_thread->GetMachine(), step, a_thread->Param(1), looped);
+    return GM_OK;
+}
+
+bool failed(gmThread::State state);
+bool dumpLog(gmMachine& machine);
+void placeConfiguredBodies(gmMachine& machine);
+
+void stepSequencer(gmMachine& machine, float dtMs) {
+    placeConfiguredBodies(machine);
+    if (!g_seqRunning || !(dtMs > 0.0f)) return;
+    if (g_seqMs < 1.0) g_seqMs = 62.5;
+    ensureSeqSlots();
+    g_seqAcc += dtMs;
+    int guard = 0;
+    while (g_seqAcc >= g_seqMs && guard++ < 8) {
+        g_seqAcc -= g_seqMs;
+        g_seqStep = g_seqStep < 0 ? 0 : (g_seqStep + 1) % g_seqSteps;
+        if (g_seqStep < 0 || g_seqStep >= (int)g_seqTrigs.size()) continue;
+        const std::vector<SeqTrig> fired = g_seqTrigs[(size_t)g_seqStep];
+        for (const SeqTrig& trig : fired) {
+            if (trig.action.m_type != GM_TABLE) continue;
+            if (failed(callMethod(machine, trig.action, "execute", nullptr, 0, nullptr))) {
+                static int logged = 0;
+                if (logged++ < 4) dumpLog(machine);
+            }
+            auto* table = (gmTableObject*)GM_MOBJECT(&machine, trig.action.m_value.m_ref);
+            const gmVariable remove = table->Get(&machine, "_hostSeqRemove");
+            const bool drop = !trig.looped || (remove.m_type == GM_INT && remove.m_value.m_int);
+            if (!drop) continue;
+            auto& live = g_seqTrigs[(size_t)g_seqStep];
+            live.erase(std::remove_if(live.begin(), live.end(),
+                                      [&](const SeqTrig& item) { return item.action.m_value.m_ref == trig.action.m_value.m_ref; }),
+                       live.end());
+        }
+    }
+}
+
+int GM_CDECL gm_setIsLoading(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_setIsShouldUpdateEntities(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_isShouldUpdateEntities(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_gmsClean(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_gmsSetIsCheckingInfiniteLoop(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_gmsGetNumObjectsInGC(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_msSincePlay(gmThread* a_thread) {
+    a_thread->PushFloat((float)g_simMs);
+    return GM_OK;
+}
+
+gmTableObject* entityAllTable(gmMachine* machine) {
+    gmVariable rooted = machine->GetGlobals()->Get(machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return nullptr;
+    return (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref);
+}
+
+int entityAllCount(gmMachine* machine) {
+    gmTableObject* all = entityAllTable(machine);
+    return all ? all->Count() : 0;
+}
+
+bool entityBehaviorMatchesType(gmTableObject* behavior, gmMachine* machine, const char* type) {
+    if (!behavior || !type || !type[0]) return false;
+    gmVariable proc = behavior->Get(machine, "_hostProc");
+    if (proc.m_type == GM_STRING) {
+        const char* text = ((gmStringObject*)GM_MOBJECT(machine, proc.m_value.m_ref))->GetString();
+        if (text && !std::strcmp(text, type)) return true;
+    }
+    gmVariable cd = behavior->Get(machine, "configureData");
+    if (cd.m_type == GM_TABLE) {
+        auto* cdt = (gmTableObject*)GM_MOBJECT(machine, cd.m_value.m_ref);
+        gmVariable et = cdt->Get(machine, "entType");
+        if (et.m_type == GM_STRING) {
+            const char* text = ((gmStringObject*)GM_MOBJECT(machine, et.m_value.m_ref))->GetString();
+            if (text && !std::strcmp(text, type)) return true;
+        }
+    }
+    return false;
+}
+
+void collectEntitiesByType(gmMachine* machine, const char* type, std::vector<gmVariable>& out) {
+    out.clear();
+    gmTableObject* all = entityAllTable(machine);
+    if (!all || !type || !type[0]) return;
+    const int count = all->Count();
+    for (int i = 0; i < count; ++i) {
+        gmVariable value = all->Get(i);
+        if (value.m_type != GM_TABLE) continue;
+        auto* behavior = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        if (entityBehaviorMatchesType(behavior, machine, type)) out.push_back(value);
+    }
+}
+
+gmTableObject* iterItems(gmTableObject* self, gmMachine* machine) {
+    if (!self) return nullptr;
+    gmVariable items = self->Get(machine, "_hostItems");
+    if (items.m_type != GM_TABLE) return nullptr;
+    return (gmTableObject*)GM_MOBJECT(machine, items.m_value.m_ref);
+}
+
+int GM_CDECL gm_iterValid(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int valid = 0;
+    if (self) {
+        gmMachine* machine = a_thread->GetMachine();
+        gmTableObject* all = iterItems(self, machine);
+        if (!all) all = entityAllTable(machine);
+        const int idx = (int)fieldFloat(self, machine, "_hostIdx", 0.0f);
+        gmVariable filterVar = self->Get(machine, "_hostFilter");
+        const char* filter = nullptr;
+        if (filterVar.m_type == GM_STRING)
+            filter = ((gmStringObject*)GM_MOBJECT(machine, filterVar.m_value.m_ref))->GetString();
+        if (all && idx >= 0 && idx < all->Count()) {
+            if (!filter || !filter[0]) valid = 1;
+            else {
+                gmVariable value = all->Get(idx);
+                if (value.m_type == GM_TABLE) {
+                    auto* behavior = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+                    valid = entityBehaviorMatchesType(behavior, machine, filter) ? 1 : 0;
+                }
+            }
+        }
+    }
+    a_thread->PushInt(valid);
+    return GM_OK;
+}
+
+int GM_CDECL gm_iterNext(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) {
+        gmMachine* machine = a_thread->GetMachine();
+        int idx = (int)fieldFloat(self, machine, "_hostIdx", 0.0f);
+        if (iterItems(self, machine)) {
+            self->Set(machine, "_hostIdx", gmVariable(idx + 1));
+            return GM_OK;
+        }
+        gmVariable filterVar = self->Get(machine, "_hostFilter");
+        const char* filter = nullptr;
+        if (filterVar.m_type == GM_STRING)
+            filter = ((gmStringObject*)GM_MOBJECT(machine, filterVar.m_value.m_ref))->GetString();
+        gmTableObject* all = entityAllTable(machine);
+        if (all && filter && filter[0]) {
+            for (++idx; idx < all->Count(); ++idx) {
+                gmVariable value = all->Get(idx);
+                if (value.m_type != GM_TABLE) continue;
+                auto* behavior = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+                if (entityBehaviorMatchesType(behavior, machine, filter)) break;
+            }
+        } else
+            ++idx;
+        self->Set(machine, "_hostIdx", gmVariable(idx));
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_iterGet(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* all = iterItems(self, machine);
+    if (!all) all = entityAllTable(machine);
+    const int idx = (int)fieldFloat(self, machine, "_hostIdx", 0.0f);
+    if (all && idx >= 0 && idx < all->Count()) a_thread->Push(all->Get(idx));
+    return GM_OK;
+}
+
+int GM_CDECL gm_emptyIterator(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* it = machine->AllocTableObject();
+    it->Set(machine, "_hostIdx", gmVariable(0x7fffffff));
+    bindMethod(machine, it, "isValid", gm_iterValid);
+    bindMethod(machine, it, "goToNext", gm_iterNext);
+    bindMethod(machine, it, "get", gm_iterGet);
+    a_thread->PushTable(it);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getAllEntities(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* it = machine->AllocTableObject();
+    const char* filter = a_thread->GetNumParams() > 0 ? a_thread->ParamString(0, "") : "";
+    int startIdx = 0;
+    if (filter && filter[0]) {
+        it->Set(machine, "_hostFilter", gmVariable(machine->AllocStringObject(filter)));
+        gmTableObject* all = entityAllTable(machine);
+        if (all) {
+            for (; startIdx < all->Count(); ++startIdx) {
+                gmVariable value = all->Get(startIdx);
+                if (value.m_type != GM_TABLE) continue;
+                auto* behavior = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+                if (entityBehaviorMatchesType(behavior, machine, filter)) break;
+            }
+        }
+    }
+    it->Set(machine, "_hostIdx", gmVariable(startIdx));
+    bindMethod(machine, it, "isValid", gm_iterValid);
+    bindMethod(machine, it, "goToNext", gm_iterNext);
+    bindMethod(machine, it, "get", gm_iterGet);
+    a_thread->PushTable(it);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getRandomEntity(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    const char* type = a_thread->ParamString(0, "");
+    if (!type || !type[0]) return GM_OK;
+    std::vector<gmVariable> matches;
+    collectEntitiesByType(machine, type, matches);
+    if (matches.empty()) return GM_OK;
+    const size_t pick = matches.size() == 1 ? 0 : (size_t)(std::rand() % (int)matches.size());
+    a_thread->Push(matches[pick]);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getRandomPlayer(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    std::vector<gmVariable> matches;
+    collectEntitiesByType(machine, "Platformer_Player", matches);
+    if (!matches.empty()) {
+        a_thread->Push(matches[0]);
+        return GM_OK;
+    }
+    gmVariable rooted = machine->GetGlobals()->Get(machine, "__ss_procs");
+    if (rooted.m_type != GM_TABLE) return GM_OK;
+    auto* procs = (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref);
+    gmVariable found = procs->Get(machine, "Platformer_Player");
+    if (found.m_type == GM_TABLE) a_thread->Push(found);
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityCount(gmThread* a_thread) {
+    a_thread->PushInt(entityAllCount(a_thread->GetMachine()));
+    return GM_OK;
+}
+
+gmTableObject* behaviorForEntityShell(gmMachine* machine, gmTableObject* shell);
+
+int GM_CDECL gm_tagForDeletion(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    self->Set(machine, "_hostDelete", gmVariable(1));
+    gmVariable ent = self->Get(machine, "Entity");
+    if (ent.m_type == GM_TABLE) {
+        auto* shell = (gmTableObject*)GM_MOBJECT(machine, ent.m_value.m_ref);
+        shell->Set(machine, "_hostDelete", gmVariable(1));
+    }
+    if (gmTableObject* behavior = behaviorForEntityShell(machine, self)) {
+        if (behavior != self) behavior->Set(machine, "_hostDelete", gmVariable(1));
+    }
+    return GM_OK;
+}
+
+bool entityTaggedForDeletion(gmTableObject* table, gmMachine* machine) {
+    if (!table) return false;
+    auto flagged = [&](gmTableObject* t) {
+        if (!t) return false;
+        const gmVariable flag = t->Get(machine, "_hostDelete");
+        return (flag.m_type == GM_INT && flag.m_value.m_int) || (flag.m_type == GM_FLOAT && flag.m_value.m_float != 0.0f);
+    };
+    if (flagged(table)) return true;
+    gmVariable ent = table->Get(machine, "Entity");
+    if (ent.m_type == GM_TABLE && flagged((gmTableObject*)GM_MOBJECT(machine, ent.m_value.m_ref))) return true;
+    return false;
+}
+
+void reinsertMainPlayer(gmMachine* machine) {
+    gmVariable active = levelMain(machine);
+    if (active.m_type != GM_TABLE) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(machine, active.m_value.m_ref);
+    gmVariable player = main->Get(machine, "player");
+    if (player.m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, player.m_value.m_ref);
+    gmVariable behavior = player;
+    gmVariable linked = table->Get(machine, "_hostBehavior");
+    if (linked.m_type == GM_TABLE) behavior = linked;
+    gmVariable rooted = machine->GetGlobals()->Get(machine, "__ss_all");
+    gmTableObject* all = nullptr;
+    if (rooted.m_type == GM_TABLE) all = (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref);
+    else {
+        all = machine->AllocTableObject();
+        machine->GetGlobals()->Set(machine, "__ss_all", gmVariable(all));
+    }
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        if (all->Get(index).m_type == GM_TABLE && all->Get(index).m_value.m_ref == behavior.m_value.m_ref) return;
+    }
+    all->Set(machine, all->Count(), behavior);
+}
+
+int GM_CDECL gm_entityFlush(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    machine->GetGlobals()->Set(machine, "__ss_all", gmVariable(machine->AllocTableObject()));
+    reinsertMainPlayer(machine);
+    return GM_OK;
+}
+
+int GM_CDECL gm_deleteAllEntities(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    machine->GetGlobals()->Set(machine, "__ss_all", gmVariable(machine->AllocTableObject()));
+    return GM_OK;
+}
+
+int GM_CDECL gm_setALevelLoaded(gmThread*) { return GM_OK; }
+
+gmThread::State callFunction(gmMachine& machine, gmFunctionObject* func, const gmVariable& self, const gmVariable* args, int argCount, gmVariable* result);
+gmTableObject* behaviorForEntityShell(gmMachine* machine, gmTableObject* shell);
+bool failed(gmThread::State state);
+bool dumpLog(gmMachine& machine);
+int GM_CDECL gm_getPhysicsData(gmThread* a_thread);
+void installMethod(gmMachine* machine, gmTableObject* table, const char* name, gmCFunction fn);
+void bindEntityShell(gmMachine* machine, gmTableObject* entity, const char* typeName);
+void installEntityBehaviorMethods(gmMachine* machine, gmTableObject* behavior);
+void installProcessMethods(gmMachine& machine, const gmVariable& self);
+void ensureEntityInited(gmMachine& machine, gmTableObject* behavior);
+bool tableNumber(gmTableObject* table, gmMachine* machine, const char* key, float& out);
+bool levelStarted(gmMachine& machine, const gmVariable& active);
+void drawScriptedPlayers(gmMachine& machine, const gmVariable& active);
+
+gmVariable startProcess(gmMachine& machine, const std::string& name, bool replaceStack) {
+    gmVariable none;
+    none.Nullify();
+    gmVariable existing = machine.GetGlobals()->Get(&machine, name.c_str());
+    if (existing.m_type != GM_FUNCTION && g_vfs) {
+        std::string path = name;
+        for (char& c : path)
+            if (c == '_') c = '/';
+        path += ".gm";
+        const auto text = g_vfs->readText(path);
+        if (!text) {
+            machine.GetLog().LogEntry("ERROR: Could not load script %s", path.c_str());
+            return none;
+        }
+        if (machine.ExecuteString(text->c_str(), nullptr, true, path.c_str())) return none;
+        existing = machine.GetGlobals()->Get(&machine, name.c_str());
+    }
+    if (existing.m_type != GM_FUNCTION) {
+        machine.GetLog().LogEntry("unimplemented process %s", name.c_str());
+        return none;
+    }
+    auto* mainFn = (gmFunctionObject*)GM_MOBJECT(&machine, existing.m_value.m_ref);
+    gmTableObject* process = machine.AllocTableObject();
+    process->Set(&machine, "name", gmVariable(machine.AllocStringObject(name.c_str())));
+    bindEntityShell(&machine, process, name.c_str());
+    installMethod(&machine, process, "getPhysicsData", gm_getPhysicsData);
+    installProcessMethods(machine, gmVariable(process));
+    gmVariable arg(process);
+    gmVariable result;
+    result.Nullify();
+    if (callFunction(machine, mainFn, gmVariable(GM_NULL, 0), &arg, 1, &result) != gmThread::KILLED) return none;
+    if (result.m_type != GM_TABLE) result = arg;
+    gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_procs");
+    gmTableObject* procs = nullptr;
+    if (rooted.m_type == GM_TABLE) procs = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    else {
+        procs = machine.AllocTableObject();
+        machine.GetGlobals()->Set(&machine, "__ss_procs", gmVariable(procs));
+    }
+    procs->Set(&machine, name.c_str(), result);
+    process->Set(&machine, "__behavior", result);
+    if (result.m_type == GM_TABLE) {
+        auto* behavior = (gmTableObject*)GM_MOBJECT(&machine, result.m_value.m_ref);
+        behavior->Set(&machine, "_hostProc", gmVariable(machine.AllocStringObject(name.c_str())));
+    }
+    if (replaceStack) g_processStack.clear();
+    if (result.m_type == GM_TABLE) g_processStack.push_back(result);
+    installProcessMethods(machine, result);
+    if (result.m_type == GM_TABLE)
+        installMethod(&machine, (gmTableObject*)GM_MOBJECT(&machine, result.m_value.m_ref), "getPhysicsData", gm_getPhysicsData);
+    if (failed(callMethod(machine, result, "constructor", nullptr, 0, nullptr))) return none;
+    return result;
+}
+
+struct Aff {
+    float a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0, tz = 0;
+    void mul(float x, float y, float& ox, float& oy) const {
+        ox = a * x + b * y + tx;
+        oy = c * x + d * y + ty;
+    }
+    Aff applied(const Aff& o) const {
+        Aff r;
+        r.a = a * o.a + b * o.c;
+        r.b = a * o.b + b * o.d;
+        r.tx = a * o.tx + b * o.ty + tx;
+        r.c = c * o.a + d * o.c;
+        r.d = c * o.b + d * o.d;
+        r.ty = c * o.tx + d * o.ty + ty;
+        r.tz = tz + o.tz;
+        return r;
+    }
+};
+
+struct RecTri {
+    int tex = 0;
+    DrawVert v[3];
+    float left = -1, right = 1, bottom = -1, top = 1;
+    float z = 0;
+    float distLo = 0;
+    float distHi = 0;
+};
+
+struct DlState {
+    std::vector<Aff> mats{Aff{}};
+    std::vector<std::array<float, 4>> colors{{{1, 1, 1, 1}}};
+    // true: stencil-only draw, the shape must not paint. Checkpoints clear a
+    // large rect this way; drawing it is the solid placeholder block.
+    std::vector<char> colourMask{0};
+    std::vector<float> distLo{0};
+    std::vector<float> distHi{0};
+    float lineWidth = 0.01f;
+    std::vector<RecTri> tris;
+    bool consumed = false;
+    bool dirty = false;
+    bool staticCapture = false;
+};
+
+std::vector<DlState> g_drawLists;
+
+gmTableObject* videoList(gmMachine* machine);
+
+int drawListIndex(gmTableObject* table) {
+    if (!table || !g_machine) return 0;
+    const gmVariable idx = table->Get(g_machine, "_hostListIdx");
+    if (idx.m_type == GM_INT) return idx.m_value.m_int;
+    return 0;
+}
+
+void ensureVideoDrawList(gmMachine* machine) {
+    if (!machine) return;
+    gmTableObject* video = videoList(machine);
+    if (!video) return;
+    if (video->Get(machine, "_hostListIdx").m_type == GM_INT) return;
+    if (g_drawLists.empty()) g_drawLists.push_back(DlState{});
+    video->Set(machine, "_hostListIdx", gmVariable(0));
+}
+
+DlState& dlist(int idx) {
+    if (idx < 0) idx = 0;
+    if ((int)g_drawLists.size() <= idx) g_drawLists.resize((size_t)idx + 1);
+    return g_drawLists[(size_t)idx];
+}
+std::unordered_map<gmTableObject*, gmTableObject*> g_shapeList;
+std::unordered_set<gmTableObject*> g_deferredShapes;
+std::vector<float> g_buildXY;
+int g_buildType = 0;
+gmTableObject* g_buildList = nullptr;
+bool g_aspectView = false;
+float g_camX = 0, g_camY = 0, g_camZ = 0, g_viewScale = 1;
+int g_triCount = 0;
+
+int GM_CDECL gm_dlNop(gmThread*) { return GM_OK; }
+
+DlState& listOf(gmTableObject* table) { return dlist(drawListIndex(table)); }
+
+void viewRect(float& left, float& right, float& bottom, float& top);
+
+void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1, float y1, float u1, float v1, float x2,
+               float y2, float u2, float v2, gmTableObject* list) {
+    if (!g_draw || !list) return;
+    DlState& L = listOf(list);
+    if (!L.colourMask.empty() && L.colourMask.back()) return;
+    const Aff& m = L.mats.back();
+    const auto& c = L.colors.back();
+    auto pt = [&](float x, float y, float u, float v) {
+        DrawVert vert;
+        m.mul(x, y, vert.x, vert.y);
+        vert.r = c[0];
+        vert.g = c[1];
+        vert.b = c[2];
+        vert.a = c[3];
+        vert.u = u;
+        vert.v = v;
+        return vert;
+    };
+    RecTri rec;
+    rec.tex = tex;
+    rec.v[0] = pt(x0, y0, u0, v0);
+    rec.v[1] = pt(x1, y1, u1, v1);
+    rec.v[2] = pt(x2, y2, u2, v2);
+    viewRect(rec.left, rec.right, rec.bottom, rec.top);
+    rec.z = L.mats.back().tz;
+    if (!L.distLo.empty()) rec.distLo = L.distLo.back();
+    if (!L.distHi.empty()) rec.distHi = L.distHi.back();
+    dlist(li).tris.push_back(rec);
+    dlist(li).dirty = true;
+}
+
+void flushDeferredDrawLists() {
+    if (!g_draw) return;
+    std::vector<RecTri> ordered;
+    for (size_t i = 0; i < g_drawLists.size(); ++i) {
+        auto& list = g_drawLists[i];
+        // Static lists render only via drawStaticSurface (retail capture path).
+        if (list.staticCapture) {
+            list.consumed = false;
+            continue;
+        }
+        if (list.dirty && !list.consumed) {
+            ordered.insert(ordered.end(), list.tris.begin(), list.tris.end());
+            list.tris.clear();
+        }
+        list.dirty = false;
+        list.consumed = false;
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const RecTri& a, const RecTri& b) { return a.z < b.z; });
+    for (const auto& t : ordered)
+        g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi);
+    g_triCount += (int)ordered.size();
+}
+
+void viewRect(float& left, float& right, float& bottom, float& top) {
+    const float ar = 1280.0f / 720.0f;
+    float scale = g_viewScale < 0.05f ? 1.0f : g_viewScale;
+    float visW = 0, visH = 0;
+    if (g_aspectView) {
+        visH = 1.0f / scale;
+        visW = visH * ar;
+    } else {
+        const float sintheta = 0.44721359f;
+        const float z = std::fabs(g_camZ);
+        if (z > 1e-4f) {
+            visW = 4.0f * z * sintheta / scale;
+            visH = visW / ar;
+        } else {
+            visH = 16.0f / scale;
+            visW = visH * ar;
+        }
+    }
+    const float cx = g_aspectView ? 0.0f : g_camX;
+    const float cy = g_aspectView ? 0.0f : g_camY;
+    left = cx - visW * 0.5f;
+    right = cx + visW * 0.5f;
+    bottom = cy - visH * 0.5f;
+    top = cy + visH * 0.5f;
+}
+
+void emitTri(gmTableObject* list, float x0, float y0, float x1, float y1, float x2, float y2) {
+    submitTri(drawListIndex(list), 0, x0, y0, 0, 0, x1, y1, 0, 0, x2, y2, 0, 0, list);
+}
+
+void emitTexTri(gmTableObject* list, int texture, float x0, float y0, float u0, float v0, float x1, float y1, float u1,
+                float v1, float x2, float y2, float u2, float v2) {
+    submitTri(drawListIndex(list), texture, x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2, list);
+}
+
+void emitLine(gmTableObject* list, float x0, float y0, float x1, float y1) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float len = std::hypot(dx, dy);
+    if (len < 1e-6f || !list) return;
+    const float w = listOf(list).lineWidth * 0.5f;
+    const float nx = -dy / len * w, ny = dx / len * w;
+    emitTri(list, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny);
+    emitTri(list, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny);
+}
+
+void emitXY(gmTableObject* list, int type, const std::vector<float>& xy) {
+    if (type == 6) {
+        for (size_t i = 0; i + 7 < xy.size(); i += 8) {
+            emitTri(list, xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5]);
+            emitTri(list, xy[i], xy[i + 1], xy[i + 4], xy[i + 5], xy[i + 6], xy[i + 7]);
+        }
+    } else if (type == 0) {
+        for (size_t i = 0; i + 3 < xy.size(); i += 4) emitLine(list, xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
+    } else if (type == 1 || type == 2) {
+        for (size_t i = 0; i + 3 < xy.size(); i += 2) emitLine(list, xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
+        if (type == 2 && xy.size() >= 4) emitLine(list, xy[xy.size() - 2], xy[xy.size() - 1], xy[0], xy[1]);
+    } else if (type == 3) {
+        for (size_t i = 0; i + 5 < xy.size(); i += 6) emitTri(list, xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5]);
+    } else if (type == 4 && xy.size() >= 6) {
+        for (size_t i = 0; i + 5 < xy.size(); i += 2) emitTri(list, xy[i], xy[i + 1], xy[i + 2], xy[i + 3], xy[i + 4], xy[i + 5]);
+    } else if (xy.size() >= 6) {
+        for (size_t i = 2; i + 3 < xy.size(); i += 2)
+            emitTri(list, xy[0], xy[1], xy[i], xy[i + 1], xy[i + 2], xy[i + 3]);
+    }
+}
+
+void readPoints(gmMachine* machine, gmTableObject* shape, std::vector<float>& xy, int& type) {
+    type = 5;
+    gmVariable typeVar = shape->Get(machine, "type");
+    if (typeVar.m_type == GM_INT) type = typeVar.m_value.m_int;
+    else if (typeVar.m_type == GM_FLOAT) type = (int)typeVar.m_value.m_float;
+    gmVariable points = shape->Get(machine, "points");
+    if (points.m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, points.m_value.m_ref);
+    const int count = table->Count();
+    for (int i = 0; i < count; ++i) {
+        gmVariable entry = table->Get(i);
+        if (entry.m_type != GM_TABLE) continue;
+        auto* point = (gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref);
+        xy.push_back(fieldFloat(point, machine, "x", 0.0f));
+        xy.push_back(fieldFloat(point, machine, "y", 0.0f));
+    }
+}
+
+void paintList(gmThread* a_thread, gmTableObject* self, int colourIndex) {
+    if (!self) return;
+    gmMachine* machine = a_thread->GetMachine();
+    float r = 1, g = 1, b = 1, a = 1;
+    const int params = a_thread->GetNumParams();
+    if (params > colourIndex && a_thread->Param(colourIndex).m_type == GM_STRING) {
+        Colour named;
+        if (schemeColour(a_thread->ParamString(colourIndex, ""), named)) {
+            r = named.r;
+            g = named.g;
+            b = named.b;
+            a = named.a;
+        }
+        if (params > colourIndex + 1 && a_thread->Param(colourIndex + 1).m_type != GM_TABLE)
+            a = a_thread->ParamFloatOrInt(colourIndex + 1, 1.0f);
+    } else if (params > colourIndex && a_thread->Param(colourIndex).m_type == GM_TABLE) {
+        const Colour colour = colourOf(a_thread, colourIndex);
+        r = colour.r;
+        g = colour.g;
+        b = colour.b;
+        a = colour.a;
+    } else if (params >= colourIndex + 3) {
+        r = a_thread->ParamFloatOrInt(colourIndex, 1.0f);
+        g = a_thread->ParamFloatOrInt(colourIndex + 1, 1.0f);
+        b = a_thread->ParamFloatOrInt(colourIndex + 2, 1.0f);
+        a = a_thread->ParamFloatOrInt(colourIndex + 3, 1.0f);
+    }
+    auto& colour = listOf(self).colors.back();
+    colour = {r, g, b, a};
+    self->Set(machine, "r", gmVariable(r));
+    self->Set(machine, "g", gmVariable(g));
+    self->Set(machine, "b", gmVariable(b));
+    self->Set(machine, "a", gmVariable(a));
+}
+
+bool argXY(gmThread* a_thread, int index, float& x, float& y) {
+    if (a_thread->GetNumParams() <= index) return false;
+    if (a_thread->Param(index).m_type == GM_TABLE) {
+        auto* point = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), a_thread->Param(index).m_value.m_ref);
+        x = fieldFloat(point, a_thread->GetMachine(), "x", 0.0f);
+        y = fieldFloat(point, a_thread->GetMachine(), "y", 0.0f);
+        return true;
+    }
+    if (a_thread->GetNumParams() <= index + 1) return false;
+    x = a_thread->ParamFloatOrInt(index, 0.0f);
+    y = a_thread->ParamFloatOrInt(index + 1, 0.0f);
+    return true;
+}
+
+int GM_CDECL gm_shapePlot(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    float x = 0, y = 0;
+    if (!argXY(a_thread, 0, x, y)) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable points = self->Get(machine, "points");
+    gmTableObject* table = points.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, points.m_value.m_ref) : machine->AllocTableObject();
+    if (points.m_type != GM_TABLE) self->Set(machine, "points", gmVariable(table));
+    gmTableObject* point = machine->AllocTableObject();
+    point->Set(machine, "x", gmVariable(x));
+    point->Set(machine, "y", gmVariable(y));
+    table->Set(machine, table->Count(), gmVariable(point));
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeEnd(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self || g_deferredShapes.count(self)) return GM_OK;
+    auto owner = g_shapeList.find(self);
+    gmTableObject* list = owner == g_shapeList.end() ? g_buildList : owner->second;
+    if (!list) return GM_OK;
+    std::vector<float> xy;
+    int type = 5;
+    readPoints(a_thread->GetMachine(), self, xy, type);
+    emitXY(list, type, xy);
+    return GM_OK;
+}
+
+int GM_CDECL gm_videoShapeReset(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    self->Set(machine, "points", gmVariable(machine->AllocTableObject()));
+    return GM_OK;
+}
+
+void bindVideoShapeMethods(gmMachine* machine, gmTableObject* shape) {
+    bindMethod(machine, shape, "reset", gm_videoShapeReset);
+    bindMethod(machine, shape, "plotVertex", gm_shapePlot);
+    bindMethod(machine, shape, "endShape", gm_shapeEnd);
+    g_deferredShapes.insert(shape);
+}
+
+int GM_CDECL gm_videoBeginShape(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* shape = machine->AllocTableObject();
+    const int type = (int)a_thread->ParamFloatOrInt(0, 5.0f);
+    shape->Set(machine, "type", gmVariable(type));
+    shape->Set(machine, "points", gmVariable(machine->AllocTableObject()));
+    bindVideoShapeMethods(machine, shape);
+    a_thread->PushTable(shape);
+    return GM_OK;
+}
+
+int GM_CDECL gm_playerTestFn(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    if (a_thread->GetNumParams() > 0) {
+        self->Set(machine, "_hostTestFn", gmVariable((int)a_thread->ParamFloatOrInt(0, 0.0f)));
+        return GM_OK;
+    }
+    const gmVariable flag = self->Get(machine, "_hostTestFn");
+    // Unset: script owns draw/preDraw (retail engine testfn gate idle). Zero: testDraw after testfn(0).
+    if (flag.m_type == GM_NULL) {
+        a_thread->PushInt(1);
+        return GM_OK;
+    }
+    if (flag.m_type == GM_INT) {
+        a_thread->PushInt(flag.m_value.m_int ? 1 : 0);
+        return GM_OK;
+    }
+    if (flag.m_type == GM_FLOAT) {
+        a_thread->PushInt(flag.m_value.m_float != 0.0f ? 1 : 0);
+        return GM_OK;
+    }
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlSetColour(gmThread* a_thread) {
+    paintList(a_thread, thisTable(a_thread), 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setColourScheme(gmThread* a_thread) {
+    activateColourScheme((int)a_thread->ParamFloatOrInt(0, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_schemeSetColour(gmThread* a_thread) {
+    if (a_thread->GetNumParams() < 2) return GM_OK;
+    const gmVariable& listVar = a_thread->Param(a_thread->GetNumParams() - 1);
+    if (listVar.m_type != GM_TABLE) return GM_OK;
+    paintList(a_thread, (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), listVar.m_value.m_ref), 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_schemeSetInterpolated(gmThread* a_thread) {
+    if (a_thread->GetNumParams() < 4) return GM_OK;
+    const gmVariable& listVar = a_thread->Param(a_thread->GetNumParams() - 1);
+    if (listVar.m_type != GM_TABLE) return GM_OK;
+    float t = a_thread->ParamFloatOrInt(0, 0.0f);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    Colour from{};
+    Colour to{};
+    schemeColour(a_thread->ParamString(1, ""), from);
+    schemeColour(a_thread->ParamString(2, ""), to);
+    float alpha = 1.0f;
+    if (a_thread->GetNumParams() >= 5 && a_thread->Param(3).m_type != GM_TABLE)
+        alpha = a_thread->ParamFloatOrInt(3, 1.0f);
+    auto* self = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), listVar.m_value.m_ref);
+    listOf(self).colors.back() = {from.r + (to.r - from.r) * t, from.g + (to.g - from.g) * t, from.b + (to.b - from.b) * t, alpha};
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlClear(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self || !g_draw) return GM_OK;
+    const auto& c = listOf(self).colors.back();
+    g_draw->addClear(c[0], c[1], c[2], c[3]);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlDrawStatic(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self || !g_draw) return GM_OK;
+    const int li = drawListIndex(self);
+    float left = 0, right = 0, bottom = 0, top = 0;
+    viewRect(left, right, bottom, top);
+    DlState& dst = dlist(li);
+    for (size_t i = 0; i < g_drawLists.size(); ++i) {
+        if ((int)i == li) continue;
+        auto& src = g_drawLists[i];
+        if (!src.staticCapture || src.tris.empty()) continue;
+        if (li == 0) {
+            for (const auto& t : src.tris)
+                g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, left, right, bottom, top, t.distLo, t.distHi);
+            ++g_triCount;
+        } else {
+            for (auto t : src.tris) {
+                t.left = left;
+                t.right = right;
+                t.bottom = bottom;
+                t.top = top;
+                dst.tris.push_back(t);
+            }
+            dst.dirty = true;
+        }
+        src.consumed = true;
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self || a_thread->GetNumParams() < 1) return GM_OK;
+    const gmVariable& childVar = a_thread->Param(0);
+    if (childVar.m_type != GM_TABLE) return GM_OK;
+    auto* child = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), childVar.m_value.m_ref);
+    const int dstIdx = drawListIndex(self);
+    const int srcIdx = drawListIndex(child);
+    if (srcIdx < 0 || srcIdx >= (int)g_drawLists.size() || srcIdx == dstIdx) return GM_OK;
+    auto& src = g_drawLists[(size_t)srcIdx];
+    auto& dst = dlist(dstIdx);
+    src.consumed = true;
+    const Aff& m = dst.mats.back();
+    float left = 0, right = 0, bottom = 0, top = 0;
+    viewRect(left, right, bottom, top);
+    for (const auto& t : src.tris) {
+        RecTri o = t;
+        for (int k = 0; k < 3; ++k) m.mul(t.v[k].x, t.v[k].y, o.v[k].x, o.v[k].y);
+        o.left = left;
+        o.right = right;
+        o.bottom = bottom;
+        o.top = top;
+        if (dstIdx == 0) {
+            g_draw->addTriangles(o.tex, {o.v[0], o.v[1], o.v[2]}, left, right, bottom, top, o.distLo, o.distHi);
+            ++g_triCount;
+        } else {
+            dst.tris.push_back(o);
+            dst.dirty = true;
+        }
+    }
+    src.tris.clear();
+    src.dirty = false;
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlReset(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    const int idx = drawListIndex(self);
+    const bool capture = dlist(idx).staticCapture;
+    dlist(idx) = DlState{};
+    dlist(idx).staticCapture = capture;
+    gmMachine* machine = a_thread->GetMachine();
+    self->Set(machine, "r", gmVariable(1.0f));
+    self->Set(machine, "g", gmVariable(1.0f));
+    self->Set(machine, "b", gmVariable(1.0f));
+    self->Set(machine, "a", gmVariable(1.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlPushMatrix(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    auto& mats = listOf(self).mats;
+    mats.push_back(mats.back());
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlPopMatrix(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    auto& mats = listOf(self).mats;
+    if (mats.size() > 1) mats.pop_back();
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlTranslate(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    float x = 0, y = 0, z = 0;
+    const gmVariable& p0 = a_thread->Param(0);
+    if (p0.m_type == GM_TABLE) {
+        argXY(a_thread, 0, x, y);
+        z = a_thread->ParamFloatOrInt(1, 0.0f);
+    } else {
+        x = a_thread->ParamFloatOrInt(0, 0.0f);
+        y = a_thread->ParamFloatOrInt(1, 0.0f);
+        z = a_thread->ParamFloatOrInt(2, 0.0f);
+    }
+    Aff t;
+    t.tx = x;
+    t.ty = y;
+    t.tz = z;
+    auto& mats = listOf(self).mats;
+    mats.back() = mats.back().applied(t);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlScale(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    Aff s;
+    const float sx = a_thread->ParamFloatOrInt(0, 1.0f);
+    s.a = sx;
+    s.d = a_thread->ParamFloatOrInt(1, sx);
+    auto& mats = listOf(self).mats;
+    mats.back() = mats.back().applied(s);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlRotate(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    float angle = a_thread->ParamFloatOrInt(0, 0.0f);
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
+        float x = 0, y = 0;
+        argXY(a_thread, 0, x, y);
+        angle = std::atan2(y, x);
+    }
+    const float co = std::cos(angle), si = std::sin(angle);
+    Aff r;
+    r.a = co;
+    r.b = -si;
+    r.c = si;
+    r.d = co;
+    auto& mats = listOf(self).mats;
+    mats.back() = mats.back().applied(r);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlPushAttr(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    DlState& list = listOf(self);
+    list.colors.push_back(list.colors.back());
+    list.colourMask.push_back(list.colourMask.back());
+    list.distLo.push_back(list.distLo.back());
+    list.distHi.push_back(list.distHi.back());
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlPopAttr(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    DlState& list = listOf(self);
+    if (list.colors.size() > 1) list.colors.pop_back();
+    if (list.colourMask.size() > 1) list.colourMask.pop_back();
+    if (list.distLo.size() > 1) list.distLo.pop_back();
+    if (list.distHi.size() > 1) list.distHi.pop_back();
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlSetColourMask(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    DlState& list = listOf(self);
+    if (list.colourMask.empty()) list.colourMask.push_back(0);
+    list.colourMask.back() = a_thread->ParamFloatOrInt(0, 0.0f) != 0.0f ? 1 : 0;
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlSetOrderTransparent(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    auto& mats = listOf(self).mats;
+    if (!mats.empty()) mats.back().tz = a_thread->ParamFloatOrInt(0, 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlSetDistance(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    DlState& list = listOf(self);
+    if (list.distLo.empty()) list.distLo.push_back(0);
+    if (list.distHi.empty()) list.distHi.push_back(0);
+    list.distLo.back() = a_thread->ParamFloatOrInt(0, 0.0f);
+    list.distHi.back() = a_thread->ParamFloatOrInt(1, 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlDrawShape(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmTableObject* shape = a_thread->ParamTable(0);
+    if (!self || !shape) return GM_OK;
+    std::vector<float> xy;
+    int type = 5;
+    readPoints(a_thread->GetMachine(), shape, xy, type);
+    emitXY(self, type, xy);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlBeginShape(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* shape = machine->AllocTableObject();
+    const int type = (int)a_thread->ParamFloatOrInt(0, 5.0f);
+    shape->Set(machine, "type", gmVariable(type));
+    shape->Set(machine, "points", gmVariable(machine->AllocTableObject()));
+    bindMethod(machine, shape, "plotVertex", gm_shapePlot);
+    bindMethod(machine, shape, "endShape", gm_shapeEnd);
+    bindMethod(machine, shape, "reset", gm_videoShapeReset);
+    g_buildType = type;
+    g_buildXY.clear();
+    g_buildList = thisTable(a_thread);
+    g_shapeList[shape] = g_buildList;
+    a_thread->PushTable(shape);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlPlot(gmThread* a_thread) {
+    float x = 0, y = 0;
+    if (!argXY(a_thread, 0, x, y)) return GM_OK;
+    g_buildXY.push_back(x);
+    g_buildXY.push_back(y);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlEndShape(gmThread* a_thread) {
+    emitXY(thisTable(a_thread), g_buildType, g_buildXY);
+    g_buildXY.clear();
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlLineWidth(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) listOf(self).lineWidth = a_thread->ParamFloatOrInt(0, 0.01f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlWorldView(gmThread*) {
+    g_aspectView = false;
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlAspectView(gmThread*) {
+    g_aspectView = true;
+    return GM_OK;
+}
+
+int GM_CDECL gm_setCamera(gmThread* a_thread) {
+    g_camX = a_thread->ParamFloatOrInt(0, 0.0f);
+    g_camY = a_thread->ParamFloatOrInt(1, 0.0f);
+    if (a_thread->GetNumParams() > 2) g_camZ = a_thread->ParamFloatOrInt(2, 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_camX(gmThread* a_thread) {
+    a_thread->PushFloat(g_camX);
+    return GM_OK;
+}
+
+int GM_CDECL gm_camY(gmThread* a_thread) {
+    a_thread->PushFloat(g_camY);
+    return GM_OK;
+}
+
+int GM_CDECL gm_camZ(gmThread* a_thread) {
+    a_thread->PushFloat(g_camZ);
+    return GM_OK;
+}
+
+int GM_CDECL gm_videoPixelsW(gmThread* a_thread) {
+    a_thread->PushInt(1280);
+    return GM_OK;
+}
+
+int GM_CDECL gm_videoPixelsH(gmThread* a_thread) {
+    a_thread->PushInt(720);
+    return GM_OK;
+}
+
+int GM_CDECL gm_videoAspect(gmThread* a_thread) {
+    a_thread->PushFloat(1280.0f / 720.0f);
+    return GM_OK;
+}
+
+void emitQuad(gmTableObject* list, float x1, float y1, float x2, float y2);
+int textureId(const std::string& path);
+int GM_CDECL gm_setNormalFont(gmThread* a_thread);
+int GM_CDECL gm_dlSetOrderLast(gmThread* a_thread);
+int GM_CDECL gm_dlPrint(gmThread* a_thread);
+
+int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
+    gmTableObject* list = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    int handle = 0;
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
+        auto* animTable = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(0).m_value.m_ref);
+        if (HostAnim* anim = hostAnimFromTable(animTable, machine)) {
+            if (!anim->frames.empty()) handle = anim->frames[(size_t)(anim->cur % (int)anim->frames.size())];
+        } else {
+            gmVariable path = animTable->Get(machine, "path");
+            if (path.m_type == GM_STRING) {
+                const char* text = ((gmStringObject*)GM_MOBJECT(machine, path.m_value.m_ref))->GetString();
+                handle = textureId(text ? text : "");
+            }
+        }
+    }
+    if (handle > 0) {
+        emitTexTri(list, handle, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0);
+        emitTexTri(list, handle, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0);
+    } else emitQuad(list, 0.0f, 0.0f, 1.0f, 1.0f);
+    return GM_OK;
+}
+
+void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
+    listOf(table);
+    bindMethod(machine, table, "reset", gm_dlReset);
+    bindMethod(machine, table, "setFontRenderAttributes", gm_dlNop);
+    bindMethod(machine, table, "resetFontRenderAttributes", gm_dlNop);
+    bindMethod(machine, table, "pushAttributes", gm_dlPushAttr);
+    bindMethod(machine, table, "popAttributes", gm_dlPopAttr);
+    bindMethod(machine, table, "setColourMask", gm_dlSetColourMask);
+    bindMethod(machine, table, "setColorMask", gm_dlSetColourMask);
+    bindMethod(machine, table, "setOrderTransparent", gm_dlSetOrderTransparent);
+    bindMethod(machine, table, "setDistanceTextureRenderAttributes", gm_dlSetDistance);
+    bindMethod(machine, table, "setAttrDepthTest", gm_dlNop);
+    bindMethod(machine, table, "setAttrDepthWrite", gm_dlNop);
+    bindMethod(machine, table, "setAttrStencil", gm_dlNop);
+    bindMethod(machine, table, "setAttrAlphaBlend", gm_dlNop);
+    bindMethod(machine, table, "setAttrBlend", gm_dlNop);
+    bindMethod(machine, table, "pushMatrix", gm_dlPushMatrix);
+    bindMethod(machine, table, "popMatrix", gm_dlPopMatrix);
+    bindMethod(machine, table, "translate", gm_dlTranslate);
+    bindMethod(machine, table, "scale", gm_dlScale);
+    bindMethod(machine, table, "rotate", gm_dlRotate);
+    bindMethod(machine, table, "rotateZ", gm_dlRotate);
+    bindMethod(machine, table, "drawStaticSurface", gm_dlDrawStatic);
+    bindMethod(machine, table, "callDrawList", gm_dlCallDrawList);
+    bindMethod(machine, table, "setColour", gm_dlSetColour);
+    bindMethod(machine, table, "setColor", gm_dlSetColour);
+    bindMethod(machine, table, "clear", gm_dlClear);
+    bindMethod(machine, table, "clearDepthBuffer", gm_dlNop);
+    bindMethod(machine, table, "clearStencilBuffer", gm_dlNop);
+    bindMethod(machine, table, "setLineWidth", gm_dlLineWidth);
+    bindMethod(machine, table, "beginShape", gm_dlBeginShape);
+    bindMethod(machine, table, "plotVertex", gm_dlPlot);
+    bindMethod(machine, table, "endShape", gm_dlEndShape);
+    bindMethod(machine, table, "drawShape", gm_dlDrawShape);
+    bindMethod(machine, table, "draw", gm_dlDrawShape);
+    bindMethod(machine, table, "drawTexture", gm_dlDrawTexture);
+    bindMethod(machine, table, "drawAnimation", gm_dlDrawAnimation);
+    bindMethod(machine, table, "drawTextureByHandle", gm_dlDrawTexture);
+    bindMethod(machine, table, "setupWorldView", gm_dlWorldView);
+    bindMethod(machine, table, "setupOrthoView", gm_dlWorldView);
+    bindMethod(machine, table, "setupAspectRatioOrthoView", gm_dlAspectView);
+    bindMethod(machine, table, "setCameraPos", gm_setCamera);
+    bindMethod(machine, table, "getCameraPosX", gm_camX);
+    bindMethod(machine, table, "getCameraPosY", gm_camY);
+    bindMethod(machine, table, "getCameraPosZ", gm_camZ);
+    bindMethod(machine, table, "getScreenWidth", gm_videoPixelsW);
+    bindMethod(machine, table, "getScreenHeight", gm_videoPixelsH);
+    bindMethod(machine, table, "getAspectRatio", gm_videoAspect);
+    bindMethod(machine, table, "loadAnimation", gm_loadAnimation);
+    bindMethod(machine, table, "setNormalFont", gm_setNormalFont);
+    bindMethod(machine, table, "setHeavyFont", gm_setNormalFont);
+    bindMethod(machine, table, "setFont", gm_setNormalFont);
+    bindMethod(machine, table, "print", gm_dlPrint);
+    bindMethod(machine, table, "printUntranslated", gm_dlPrint);
+    bindMethod(machine, table, "setOrderLast", gm_dlSetOrderLast);
+    bindMethod(machine, table, "setIsShouldDrawEntities", gm_dlNop);
+    bindMethod(machine, table, "unloadTextureByHandle", gm_dlNop);
+    bindMethod(machine, table, "unloadTexture", gm_dlNop);
+}
+
+gmVariable makeDrawList(gmMachine* machine, bool staticCapture) {
+    ensureVideoDrawList(machine);
+    const int idx = (int)g_drawLists.size();
+    g_drawLists.push_back(DlState{});
+    g_drawLists.back().staticCapture = staticCapture;
+    gmTableObject* list = machine->AllocTableObject();
+    list->Set(machine, "_hostListIdx", gmVariable(idx));
+    list->Set(machine, "r", gmVariable(1.0f));
+    list->Set(machine, "g", gmVariable(1.0f));
+    list->Set(machine, "b", gmVariable(1.0f));
+    list->Set(machine, "a", gmVariable(1.0f));
+    bindDrawSurface(machine, list);
+    return gmVariable(list);
+}
+
+int GM_CDECL gm_createDrawList(gmThread* a_thread) {
+    a_thread->Push(makeDrawList(a_thread->GetMachine(), false));
+    return GM_OK;
+}
+
+int GM_CDECL gm_setupDrawList(gmThread* a_thread) {
+    a_thread->Push(makeDrawList(a_thread->GetMachine(), false));
+    return GM_OK;
+}
+
+int GM_CDECL gm_setupStaticDrawList(gmThread* a_thread) {
+    a_thread->Push(makeDrawList(a_thread->GetMachine(), true));
+    return GM_OK;
+}
+
+int GM_CDECL gm_isInited(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int ready = 0;
+    if (self) {
+        const gmVariable flag = self->Get(a_thread->GetMachine(), "_hostInited");
+        if (flag.m_type == GM_INT) ready = flag.m_value.m_int;
+        else if (flag.m_type == GM_FLOAT) ready = flag.m_value.m_float != 0.0f;
+    }
+    a_thread->PushInt(ready);
+    return GM_OK;
+}
+
+int GM_CDECL gm_screenWidth(gmThread* a_thread) {
+    a_thread->PushFloat(39.0365f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_screenHeight(gmThread* a_thread) {
+    a_thread->PushFloat(39.0365f * 9.0f / 16.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_numCellsX(gmThread* a_thread) {
+    a_thread->PushFloat(16.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_numCellsY(gmThread* a_thread) {
+    a_thread->PushFloat(9.0f);
+    return GM_OK;
+}
+
+int screenField(gmTableObject* self, gmMachine* machine, const char* key) {
+    if (!self) return 0;
+    const gmVariable value = self->Get(machine, key);
+    if (value.m_type == GM_INT) return value.m_value.m_int;
+    if (value.m_type == GM_FLOAT) return (int)value.m_value.m_float;
+    return 0;
+}
+
+void storeScreenField(gmThread* a_thread, const char* key) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return;
+    int value = 0;
+    if (a_thread->GetNumParams() > 0) {
+        const gmVariable& param = a_thread->Param(0);
+        if (param.m_type == GM_INT) value = param.m_value.m_int;
+        else if (param.m_type == GM_FLOAT) value = (int)param.m_value.m_float;
+    }
+    self->Set(a_thread->GetMachine(), key, gmVariable(value));
+}
+
+int GM_CDECL gm_getCurrentScreenX(gmThread* a_thread) {
+    a_thread->PushInt(screenField(thisTable(a_thread), a_thread->GetMachine(), "currentScreenX"));
+    return GM_OK;
+}
+
+int GM_CDECL gm_getCurrentScreenY(gmThread* a_thread) {
+    a_thread->PushInt(screenField(thisTable(a_thread), a_thread->GetMachine(), "currentScreenY"));
+    return GM_OK;
+}
+
+int GM_CDECL gm_setCurrentScreenX(gmThread* a_thread) {
+    storeScreenField(a_thread, "currentScreenX");
+    return GM_OK;
+}
+
+int GM_CDECL gm_setCurrentScreenY(gmThread* a_thread) {
+    storeScreenField(a_thread, "currentScreenY");
+    return GM_OK;
+}
+
+int GM_CDECL gm_getDescriptionBits(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushInt(self ? (int)fieldFloat(self, a_thread->GetMachine(), "descriptionBits", 0.0f) : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setDescriptionBits(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "descriptionBits", gmVariable((int)a_thread->ParamFloatOrInt(0, 0.0f)));
+    return GM_OK;
+}
+
+void entityScreenFromConfigure(gmTableObject* self, gmMachine* machine, int& cx, int& cy) {
+    cx = cy = 0;
+    if (!self) return;
+    gmVariable cd = self->Get(machine, "configureData");
+    if (cd.m_type != GM_TABLE) return;
+    auto* cdt = (gmTableObject*)GM_MOBJECT(machine, cd.m_value.m_ref);
+    const float px = fieldFloat(cdt, machine, "posX", 0.0f);
+    const float py = fieldFloat(cdt, machine, "posY", 0.0f);
+    cx = (int)std::floor(px / 39.0365f);
+    cy = (int)std::floor(py / (39.0365f * 9.0f / 16.0f));
+}
+
+int entityExtentField(gmTableObject* self, gmMachine* machine, const char* key) {
+    if (!self || !key) return 0;
+    gmVariable stored = self->Get(machine, key);
+    if (stored.m_type == GM_INT) return stored.m_value.m_int;
+    if (stored.m_type == GM_FLOAT) return (int)stored.m_value.m_float;
+    int cx = 0, cy = 0;
+    entityScreenFromConfigure(self, machine, cx, cy);
+    if (!std::strcmp(key, "minCX") || !std::strcmp(key, "maxCX")) {
+        self->Set(machine, "minCX", gmVariable(cx));
+        self->Set(machine, "maxCX", gmVariable(cx));
+        return cx;
+    }
+    if (!std::strcmp(key, "minCY") || !std::strcmp(key, "maxCY")) {
+        self->Set(machine, "minCY", gmVariable(cy));
+        self->Set(machine, "maxCY", gmVariable(cy));
+        return cy;
+    }
+    return 0;
+}
+
+int GM_CDECL gm_extent(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const gmVariable* fnVar = a_thread->GetFunction();
+    auto* fn = (gmFunctionObject*)GM_MOBJECT(machine, fnVar->m_value.m_ref);
+    const char* key = fn && fn->m_cUserData ? (const char*)fn->m_cUserData : "minCX";
+    a_thread->PushInt(entityExtentField(self, machine, key));
+    return GM_OK;
+}
+
+gmTableObject* behaviorForEntityShell(gmMachine* machine, gmTableObject* shell) {
+    if (!shell) return nullptr;
+    gmVariable linked = shell->Get(machine, "_hostBehavior");
+    if (linked.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(machine, linked.m_value.m_ref);
+    const gmVariable rooted = machine->GetGlobals()->Get(machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return shell;
+    auto* all = (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int i = 0; i < count; ++i) {
+        gmVariable value = all->Get(i);
+        if (value.m_type != GM_TABLE) continue;
+        auto* behavior = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        gmVariable ent = behavior->Get(machine, "Entity");
+        if (ent.m_type == GM_TABLE && (gmTableObject*)GM_MOBJECT(machine, ent.m_value.m_ref) == shell) return behavior;
+    }
+    return shell;
+}
+
+int GM_CDECL gm_entityCallBehavior(gmThread* a_thread) {
+    gmTableObject* shell = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const gmVariable* fnVar = a_thread->GetFunction();
+    auto* hostFn = (gmFunctionObject*)GM_MOBJECT(machine, fnVar->m_value.m_ref);
+    const char* method = hostFn && hostFn->m_cUserData ? (const char*)hostFn->m_cUserData : "";
+    if (!method[0]) return GM_OK;
+    gmTableObject* behavior = behaviorForEntityShell(machine, shell);
+    if (!behavior || behavior == shell) return GM_OK;
+    if (behavior->Get(machine, method).m_type != GM_FUNCTION) return GM_OK;
+    const int n = a_thread->GetNumParams();
+    gmVariable result;
+    result.Nullify();
+    gmThread::State state = gmThread::KILLED;
+    if (n <= 0) state = callMethod(*machine, gmVariable(behavior), method, nullptr, 0, &result);
+    else {
+        std::vector<gmVariable> args((size_t)n);
+        for (int i = 0; i < n; ++i) args[(size_t)i] = a_thread->Param(i);
+        state = callMethod(*machine, gmVariable(behavior), method, args.data(), n, &result);
+    }
+    if (state == gmThread::KILLED && result.m_type) a_thread->Push(result);
+    return GM_OK;
+}
+
+void bindShellBehaviorForwarder(gmMachine* machine, gmTableObject* shell, const char* method) {
+    if (shell->Get(machine, method).m_type == GM_FUNCTION) return;
+    gmFunctionObject* fn = machine->AllocFunctionObject(gm_entityCallBehavior);
+    fn->m_cUserData = (void*)method;
+    shell->Set(machine, method, gmVariable(fn));
+}
+
+void bindEntityShellBehaviorForwarders(gmMachine* machine, gmTableObject* shell) {
+    static const char* kForwarded[] = {"configure", "reset", "constructor", "update", "draw", "destructor", "postUpdate"};
+    for (const char* method : kForwarded) bindShellBehaviorForwarder(machine, shell, method);
+}
+
+int GM_CDECL gm_entityExtentShell(gmThread* a_thread) {
+    gmTableObject* shell = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const gmVariable* fnVar = a_thread->GetFunction();
+    auto* fn = (gmFunctionObject*)GM_MOBJECT(machine, fnVar->m_value.m_ref);
+    const char* key = fn && fn->m_cUserData ? (const char*)fn->m_cUserData : "minCX";
+    gmTableObject* self = behaviorForEntityShell(machine, shell);
+    a_thread->PushInt(entityExtentField(self, machine, key));
+    return GM_OK;
+}
+
+std::string entityInstanceTypeName(gmTableObject* self, gmMachine* machine) {
+    if (!self) return "entity";
+    gmVariable cd = self->Get(machine, "configureData");
+    if (cd.m_type == GM_TABLE) {
+        auto* cdt = (gmTableObject*)GM_MOBJECT(machine, cd.m_value.m_ref);
+        gmVariable et = cdt->Get(machine, "entType");
+        if (et.m_type == GM_STRING) {
+            const char* text = ((gmStringObject*)GM_MOBJECT(machine, et.m_value.m_ref))->GetString();
+            if (text && text[0]) return text;
+        }
+    }
+    gmVariable proc = self->Get(machine, "_hostProc");
+    if (proc.m_type == GM_STRING) {
+        const char* text = ((gmStringObject*)GM_MOBJECT(machine, proc.m_value.m_ref))->GetString();
+        if (text && text[0]) return text;
+    }
+    proc = self->Get(machine, "_hostEntType");
+    if (proc.m_type == GM_STRING) {
+        const char* text = ((gmStringObject*)GM_MOBJECT(machine, proc.m_value.m_ref))->GetString();
+        if (text && text[0]) return text;
+    }
+    proc = self->Get(machine, "name");
+    if (proc.m_type == GM_STRING) {
+        const char* text = ((gmStringObject*)GM_MOBJECT(machine, proc.m_value.m_ref))->GetString();
+        if (text && text[0]) return text;
+    }
+    return "entity";
+}
+
+int GM_CDECL gm_entityInstanceGetTypeName(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const std::string name = entityInstanceTypeName(self, a_thread->GetMachine());
+    a_thread->PushNewString(name.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityShellGetTypeName(gmThread* a_thread) {
+    gmTableObject* shell = thisTable(a_thread);
+    gmTableObject* self = behaviorForEntityShell(a_thread->GetMachine(), shell);
+    const std::string name = entityInstanceTypeName(self, a_thread->GetMachine());
+    a_thread->PushNewString(name.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityInstanceGetType(gmThread* a_thread) {
+    gmTableObject* shell = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = behaviorForEntityShell(machine, shell);
+    if (!self) self = shell;
+    const std::string name = entityInstanceTypeName(self, machine);
+    auto found = g_entityTypes.find(name);
+    if (found == g_entityTypes.end()) {
+        const int id = (int)g_entityTypeNames.size() + 1;
+        g_entityTypes[name] = id;
+        g_entityTypeNames.push_back(name);
+        a_thread->PushInt(id);
+        return GM_OK;
+    }
+    a_thread->PushInt(found->second);
+    return GM_OK;
+}
+
+int GM_CDECL gm_audibility(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = behaviorForEntityShell(machine, thisTable(a_thread));
+    if (!self) self = thisTable(a_thread);
+    float x = 0.0f, y = 0.0f;
+    bool have = false;
+    const char* bodies[] = {"pbnote", "mainpb"};
+    for (const char* key : bodies) {
+        gmVariable pb = self ? self->Get(machine, key) : gmVariable();
+        if (pb.m_type != GM_TABLE) continue;
+        auto* body = (gmTableObject*)GM_MOBJECT(machine, pb.m_value.m_ref);
+        x = fieldFloat(body, machine, "x", 0.0f);
+        y = fieldFloat(body, machine, "y", 0.0f);
+        have = true;
+        break;
+    }
+    if (!have) {
+        gmVariable cd = self ? self->Get(machine, "configureData") : gmVariable();
+        if (cd.m_type == GM_TABLE) {
+            auto* cdt = (gmTableObject*)GM_MOBJECT(machine, cd.m_value.m_ref);
+            x = fieldFloat(cdt, machine, "posX", 0.0f);
+            y = fieldFloat(cdt, machine, "posY", 0.0f);
+            have = true;
+        }
+    }
+    const float screenW = 39.0365f;
+    const float screenH = screenW * 9.0f / 16.0f;
+    const int sx = (int)std::floor(x / screenW);
+    const int sy = (int)std::floor(y / screenH);
+    int csx = 0, csy = 0;
+    const gmVariable mainVar = levelMain(machine);
+    if (mainVar.m_type == GM_TABLE) {
+        auto* main = (gmTableObject*)GM_MOBJECT(machine, mainVar.m_value.m_ref);
+        csx = screenField(main, machine, "currentScreenX");
+        csy = screenField(main, machine, "currentScreenY");
+    }
+    const int diff = std::abs(sx - csx) + std::abs(sy - csy);
+    int maxScreens = 0;
+    if (self) {
+        const gmVariable off = self->Get(machine, "numOffScreensAudible");
+        if (off.m_type == GM_INT) maxScreens = off.m_value.m_int;
+        else if (off.m_type == GM_FLOAT) maxScreens = (int)off.m_value.m_float;
+    }
+    float perc = 0.0f;
+    if (!have) perc = 0.0f;
+    else if (diff == 0) perc = 1.0f;
+    else if (maxScreens > 0 && diff <= maxScreens) perc = 1.0f - (float)diff / (float)(maxScreens + 1);
+    a_thread->PushFloat(perc);
+    return GM_OK;
+}
+
+int GM_CDECL gm_numOffScreensAudible(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    int n = 0;
+    if (self) {
+        gmVariable v = self->Get(machine, "numOffScreensAudible");
+        if (v.m_type == GM_INT) n = v.m_value.m_int;
+        else if (v.m_type == GM_FLOAT) n = (int)v.m_value.m_float;
+    }
+    a_thread->PushInt(n);
+    return GM_OK;
+}
+
+void storeScreenExtents(gmMachine* machine, gmTableObject* table, int minx, int maxx, int miny, int maxy) {
+    if (!table) return;
+    table->Set(machine, "minCX", gmVariable(minx));
+    table->Set(machine, "maxCX", gmVariable(maxx));
+    table->Set(machine, "minCY", gmVariable(miny));
+    table->Set(machine, "maxCY", gmVariable(maxy));
+}
+
+int screenOfX(float x) { return (int)std::floor(x / 39.0365f); }
+
+int screenOfY(float y) { return (int)std::floor(y / (39.0365f * 9.0f / 16.0f)); }
+
+void applyScreenExtents(gmThread* a_thread, int minx, int maxx, int miny, int maxy) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return;
+    gmMachine* machine = a_thread->GetMachine();
+    if (minx > maxx) std::swap(minx, maxx);
+    if (miny > maxy) std::swap(miny, maxy);
+    storeScreenExtents(machine, self, minx, maxx, miny, maxy);
+    gmTableObject* behavior = behaviorForEntityShell(machine, self);
+    if (behavior && behavior != self) storeScreenExtents(machine, behavior, minx, maxx, miny, maxy);
+}
+
+int GM_CDECL gm_recordScreenExtents(gmThread* a_thread) {
+    // World AABB: minx, miny, maxx, maxy. Screen indices are a different call.
+    if (a_thread->GetNumParams() >= 4) {
+        const float minx = a_thread->ParamFloatOrInt(0, 0.0f);
+        const float miny = a_thread->ParamFloatOrInt(1, 0.0f);
+        const float maxx = a_thread->ParamFloatOrInt(2, 0.0f);
+        const float maxy = a_thread->ParamFloatOrInt(3, 0.0f);
+        applyScreenExtents(a_thread, screenOfX(minx), screenOfX(maxx), screenOfY(miny), screenOfY(maxy));
+        return GM_OK;
+    }
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* behavior = behaviorForEntityShell(machine, self);
+    int cx = 0, cy = 0;
+    entityScreenFromConfigure(behavior ? behavior : self, machine, cx, cy);
+    applyScreenExtents(a_thread, cx, cx, cy, cy);
+    return GM_OK;
+}
+
+int GM_CDECL gm_initScreenExtents(gmThread* a_thread) {
+    // Saved level extents are already screen indices: minX, maxX, minY, maxY.
+    if (a_thread->GetNumParams() >= 4) {
+        applyScreenExtents(a_thread, (int)a_thread->ParamFloatOrInt(0, 0.0f), (int)a_thread->ParamFloatOrInt(1, 0.0f),
+                           (int)a_thread->ParamFloatOrInt(2, 0.0f), (int)a_thread->ParamFloatOrInt(3, 0.0f));
+        return GM_OK;
+    }
+    return gm_recordScreenExtents(a_thread);
+}
+
+int GM_CDECL gm_getScreenX(gmThread* a_thread) {
+    const float x = a_thread->ParamFloatOrInt(0, 0.0f);
+    a_thread->PushInt((int)std::floor(x / 39.0365f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_getScreenY(gmThread* a_thread) {
+    const float y = a_thread->ParamFloatOrInt(0, 0.0f);
+    a_thread->PushInt((int)std::floor(y / (39.0365f * 9.0f / 16.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_getObjectID(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    gmVariable id = self->Get(machine, "objectID");
+    if (id.m_type != GM_INT) {
+        static int nextId = 1;
+        id = gmVariable(nextId++);
+        self->Set(machine, "objectID", id);
+    }
+    a_thread->Push(id);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getType(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    gmVariable name = self ? self->Get(machine, "name") : gmVariable();
+    if (name.m_type != GM_STRING) name = gmVariable(machine->AllocStringObject("entity"));
+    a_thread->Push(name);
+    return GM_OK;
+}
+
+int GM_CDECL gm_occludeUpdates(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_osDescription(gmThread* a_thread) {
+    a_thread->PushNewString("PS3");
+    return GM_OK;
+}
+
+int GM_CDECL gm_clearTable(gmThread* a_thread) {
+    gmTableObject* table = a_thread->ParamTable(0);
+    if (!table) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    std::vector<gmVariable> keys;
+    gmTableIterator it;
+    for (gmTableNode* node = table->GetFirst(it); node; node = table->GetNext(it)) keys.push_back(node->m_key);
+    for (const gmVariable& key : keys) table->Set(machine, key, gmVariable());
+    return GM_OK;
+}
+
+int GM_CDECL gm_stubTable(gmThread* a_thread) {
+    a_thread->PushTable(a_thread->GetMachine()->AllocTableObject());
+    return GM_OK;
+}
+
+struct SampleFile {
+    int note = 60;
+    int vel = 1;
+    std::string path;
+};
+
+std::unordered_map<std::string, std::vector<SampleFile>> g_sampleDirs;
+
+int midiFromName(const std::string& name) {
+    if (name.empty()) return 60;
+    int semi = 0;
+    size_t i = 0;
+    switch (name[0]) {
+    case 'C': semi = 0; break;
+    case 'D': semi = 2; break;
+    case 'E': semi = 4; break;
+    case 'F': semi = 5; break;
+    case 'G': semi = 7; break;
+    case 'A': semi = 9; break;
+    case 'B': semi = 11; break;
+    default: return 60;
+    }
+    i = 1;
+    if (i < name.size() && (name[i] == 's' || name[i] == '#')) {
+        ++semi;
+        ++i;
+    }
+    int oct = 4;
+    int sign = 1;
+    if (i < name.size() && name[i] == '-') {
+        sign = -1;
+        ++i;
+    }
+    if (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+        oct = 0;
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+            oct = oct * 10 + (name[i] - '0');
+            ++i;
+        }
+        oct *= sign;
+    }
+    return (oct + 1) * 12 + semi;
+}
+
+const std::vector<SampleFile>& samplesIn(const std::string& dir) {
+    auto found = g_sampleDirs.find(dir);
+    if (found != g_sampleDirs.end()) return found->second;
+    std::vector<SampleFile> files;
+    if (g_vfs && !dir.empty()) {
+        const std::string prefix = dir.back() == '/' ? dir : dir + "/";
+        for (const std::string& path : g_vfs->list()) {
+            if (path.size() <= prefix.size() || path.compare(0, prefix.size(), prefix) != 0) continue;
+            const std::string file = path.substr(prefix.size());
+            if (file.find('/') != std::string::npos) continue;
+            const auto v = file.find('V');
+            const auto dot = file.find('.');
+            if (v == std::string::npos || dot == std::string::npos || v == 0) continue;
+            SampleFile sample;
+            sample.note = midiFromName(file.substr(0, v));
+            sample.vel = std::atoi(file.c_str() + v + 1);
+            if (sample.vel < 1) sample.vel = 1;
+            sample.path = path;
+            files.push_back(std::move(sample));
+        }
+    }
+    auto inserted = g_sampleDirs.emplace(dir, std::move(files));
+    return inserted.first->second;
+}
+
+int playSampleFile(const std::string& path, double note, float volume, float pan) {
+    if (path.empty()) return 0;
+    const std::string resolved = resolveAssetPath(path);
+    auto found = g_samples.find(resolved);
+    if (found == g_samples.end()) {
+        Sample decoded;
+        if (g_vfs) {
+            const auto bytes = g_vfs->read(resolved);
+            if (bytes) decoded = g_audio.decode(bytes->data(), bytes->size());
+        }
+        found = g_samples.emplace(resolved, std::move(decoded)).first;
+    }
+    if (found->second.mono.empty()) return 0;
+    // Checkpoint beeps are started muted and unmuted a step later. Play fx at full
+    // volume so the touch is audible even when that unmute step does not run.
+    if (volume <= 0.0f) {
+        if (resolved.find("/fx/") == std::string::npos) return 0;
+        volume = 1.0f;
+    }
+    if (note <= 0.0) note = 60.0;
+    return g_audio.play(found->second, note, volume, pan);
+}
+
+int GM_CDECL gm_setSampleDir(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self && a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_STRING)
+        self->Set(a_thread->GetMachine(), "dir", a_thread->Param(0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_getSampleInfo(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    gmTableObject* info = machine->AllocTableObject();
+    std::string dir;
+    if (self) {
+        gmVariable dirVar = self->Get(machine, "dir");
+        if (dirVar.m_type == GM_STRING)
+            dir = ((gmStringObject*)GM_MOBJECT(machine, dirVar.m_value.m_ref))->GetString();
+    }
+    const float requested = a_thread->ParamFloatOrInt(0, 60.0f);
+    const auto& files = samplesIn(dir);
+    const SampleFile* chosen = nullptr;
+    for (const auto& sample : files) {
+        if (sample.vel != 1) continue;
+        if (sample.note <= requested && (!chosen || sample.note > chosen->note)) chosen = &sample;
+    }
+    if (!chosen) {
+        for (const auto& sample : files) {
+            if (sample.vel != 1) continue;
+            if (!chosen || sample.note < chosen->note) chosen = &sample;
+        }
+    }
+    if (!chosen && !files.empty()) chosen = &files.front();
+    if (chosen) {
+        const float playback = requested - (float)(chosen->note - 60);
+        info->Set(machine, "sound", gmVariable(machine->AllocStringObject(chosen->path.c_str())));
+        info->Set(machine, "note", gmVariable(playback));
+    } else {
+        info->Set(machine, "sound", gmVariable(machine->AllocStringObject(dir.c_str())));
+        info->Set(machine, "note", gmVariable(requested > 0.0f ? requested : 60.0f));
+    }
+    a_thread->PushTable(info);
+    return GM_OK;
+}
+
+int GM_CDECL gm_instrument(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* instrument = machine->AllocTableObject();
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_STRING)
+        instrument->Set(machine, "dir", a_thread->Param(0));
+    bindMethod(machine, instrument, "setSampleDir", gm_setSampleDir);
+    bindMethod(machine, instrument, "getSampleInfo", gm_getSampleInfo);
+    a_thread->PushTable(instrument);
+    return GM_OK;
+}
+
+int GM_CDECL gm_envAppend(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable pts = self->Get(machine, "pts");
+    gmTableObject* points = pts.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, pts.m_value.m_ref) : machine->AllocTableObject();
+    if (pts.m_type != GM_TABLE) self->Set(machine, "pts", gmVariable(points));
+    gmTableObject* point = machine->AllocTableObject();
+    point->Set(machine, "t", gmVariable(a_thread->ParamFloatOrInt(0, 0.0f)));
+    point->Set(machine, "v", gmVariable(a_thread->ParamFloatOrInt(1, 0.0f)));
+    points->Set(machine, points->Count(), gmVariable(point));
+    return GM_OK;
+}
+
+int GM_CDECL gm_envSetTime(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "time", gmVariable(a_thread->ParamFloatOrInt(0, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_envGetValue(gmThread* a_thread) {
+    a_thread->PushFloat(1.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_envDone(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int done = 1;
+    if (self) {
+        gmMachine* machine = a_thread->GetMachine();
+        const float time = fieldFloat(self, machine, "time", 0.0f);
+        gmVariable pts = self->Get(machine, "pts");
+        if (pts.m_type == GM_TABLE) {
+            auto* points = (gmTableObject*)GM_MOBJECT(machine, pts.m_value.m_ref);
+            const int count = points->Count();
+            if (count > 0) {
+                gmVariable last = points->Get(count - 1);
+                float end = 0.0f;
+                if (last.m_type == GM_TABLE)
+                    end = fieldFloat((gmTableObject*)GM_MOBJECT(machine, last.m_value.m_ref), machine, "t", 0.0f);
+                done = time >= end ? 1 : 0;
+            }
+        }
+    }
+    a_thread->PushInt(done);
+    return GM_OK;
+}
+
+int GM_CDECL gm_envelope(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* env = machine->AllocTableObject();
+    env->Set(machine, "pts", gmVariable(machine->AllocTableObject()));
+    env->Set(machine, "time", gmVariable(0.0f));
+    bindMethod(machine, env, "appendPoint", gm_envAppend);
+    bindMethod(machine, env, "setTime", gm_envSetTime);
+    bindMethod(machine, env, "getValue", gm_envGetValue);
+    bindMethod(machine, env, "isDone", gm_envDone);
+    a_thread->PushTable(env);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyId(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+bool paramVec(gmThread* a_thread, int index, float& x, float& y) {
+    if (index >= a_thread->GetNumParams()) return false;
+    const gmVariable& value = a_thread->Param(index);
+    if (value.m_type == GM_TABLE) {
+        gmMachine* machine = a_thread->GetMachine();
+        auto* table = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        x = fieldFloat(table, machine, "x", 0.0f);
+        y = fieldFloat(table, machine, "y", 0.0f);
+        return true;
+    }
+    x = a_thread->ParamFloatOrInt(index, 0.0f);
+    y = a_thread->ParamFloatOrInt(index + 1, 0.0f);
+    return true;
+}
+
+float paramAngle(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
+        auto* vector = a_thread->ParamTable(0);
+        const float x = fieldFloat(vector, machine, "x", 1.0f);
+        const float y = fieldFloat(vector, machine, "y", 0.0f);
+        return std::hypot(x, y) > 1e-6f ? std::atan2(y, x) : x;
+    }
+    if (a_thread->GetNumParams() >= 2) return std::atan2(a_thread->ParamFloatOrInt(1, 0.0f), a_thread->ParamFloatOrInt(0, 1.0f));
+    return a_thread->ParamFloatOrInt(0, 0.0f);
+}
+
+int GM_CDECL gm_bodySetPos(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    float x = 0.0f, y = 0.0f;
+    paramVec(a_thread, 0, x, y);
+    gmMachine* machine = a_thread->GetMachine();
+    self->Set(machine, "x", gmVariable(x));
+    self->Set(machine, "y", gmVariable(y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyGetPos(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, x, y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodySetDir(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "ang", gmVariable(paramAngle(a_thread)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyGetDir(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const float ang = self ? fieldFloat(self, a_thread->GetMachine(), "ang", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(a_thread->GetMachine(), std::cos(ang), std::sin(ang)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyGetRadius(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "radius", 0.5f) : 0.5f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodySetCollidable(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "collidable", gmVariable(a_thread->ParamFloatOrInt(0, 1.0f) != 0.0f ? 1 : 0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyGetVel(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float vx = self ? fieldFloat(self, machine, "vx", 0.0f) : 0.0f;
+    const float vy = self ? fieldFloat(self, machine, "vy", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, vx, vy));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodySetVel(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    float x = 0.0f, y = 0.0f;
+    paramVec(a_thread, 0, x, y);
+    gmMachine* machine = a_thread->GetMachine();
+    self->Set(machine, "vx", gmVariable(x));
+    self->Set(machine, "vy", gmVariable(y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodySetSpeed(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    const float speed = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float ang = fieldFloat(self, machine, "ang", 0.0f);
+    self->Set(machine, "vx", gmVariable(std::cos(ang) * speed));
+    self->Set(machine, "vy", gmVariable(std::sin(ang) * speed));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyAppendShapes(gmThread* a_thread) {
+    gmTableObject* body = thisTable(a_thread);
+    gmTableObject* def = a_thread->ParamTable(0);
+    if (!body || !def) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    const float sensor = fieldFloat(def, machine, "sensor", 0.0f);
+    body->Set(machine, "sensor", gmVariable(sensor != 0.0f ? 1 : 0));
+    body->Set(machine, "mass", gmVariable(fieldFloat(def, machine, "mass", 1.0f)));
+    float reach = 0.25f;
+    gmVariable itemsVar = def->Get(machine, "items");
+    if (itemsVar.m_type == GM_TABLE) {
+        auto* items = (gmTableObject*)GM_MOBJECT(machine, itemsVar.m_value.m_ref);
+        const int count = items->Count();
+        for (int i = 0; i < count; ++i) {
+            gmVariable itemVar = items->Get(i);
+            if (itemVar.m_type != GM_TABLE) continue;
+            auto* item = (gmTableObject*)GM_MOBJECT(machine, itemVar.m_value.m_ref);
+            const float ox = fieldFloat(item, machine, "x", 0.0f);
+            const float oy = fieldFloat(item, machine, "y", 0.0f);
+            float r = fieldFloat(item, machine, "r", 0.0f);
+            if (r <= 0.0f) {
+                const float w = fieldFloat(item, machine, "w", 0.0f);
+                const float h = fieldFloat(item, machine, "h", 0.0f);
+                r = 0.5f * std::max(std::fabs(w), std::fabs(h));
+            }
+            if (r < 0.05f) r = 0.05f;
+            reach = std::max(reach, std::hypot(ox, oy) + r);
+        }
+    }
+    body->Set(machine, "radius", gmVariable(reach));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyNumShapes(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyShapeCenter(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, x, y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyIsSensor(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const int sensor = self && fieldFloat(self, a_thread->GetMachine(), "sensor", 0.0f) != 0.0f ? 1 : 0;
+    a_thread->PushInt(sensor);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyPointWithin(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+gmVariable makeBody(gmMachine* machine) {
+    gmTableObject* body = machine->AllocTableObject();
+    body->Set(machine, "x", gmVariable(0.0f));
+    body->Set(machine, "y", gmVariable(0.0f));
+    const char* nops[] = {"setCollisionCategory", "setMaxSpeed", "setVelocityDecayRate", "setMaxRotateSpeed",
+                          "setRotationDecayRate", "setRotateAcc", "setIsUsingContinuousPhysics", "setMass",
+                          "setCategoriesToCollideWith"};
+    for (const char* name : nops) bindMethod(machine, body, name, gm_dlNop);
+    bindMethod(machine, body, "getShapeObjectID", gm_bodyId);
+    bindMethod(machine, body, "getDir", gm_bodyGetDir);
+    bindMethod(machine, body, "setDir", gm_bodySetDir);
+    bindMethod(machine, body, "setPos", gm_bodySetPos);
+    bindMethod(machine, body, "getPos", gm_bodyGetPos);
+    bindMethod(machine, body, "getRadius", gm_bodyGetRadius);
+    bindMethod(machine, body, "getVel", gm_bodyGetVel);
+    bindMethod(machine, body, "setVel", gm_bodySetVel);
+    bindMethod(machine, body, "setIsCollidable", gm_bodySetCollidable);
+    bindMethod(machine, body, "setSpeed", gm_bodySetSpeed);
+    bindMethod(machine, body, "appendShapes", gm_bodyAppendShapes);
+    bindMethod(machine, body, "getNumShapes", gm_bodyNumShapes);
+    bindMethod(machine, body, "getShapeWorldCenterPos", gm_bodyShapeCenter);
+    bindMethod(machine, body, "isSensor", gm_bodyIsSensor);
+    bindMethod(machine, body, "isPointWithin", gm_bodyPointWithin);
+    return gmVariable(body);
+}
+
+int GM_CDECL gm_telescopeGetBody(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable body = self->Get(machine, "_hostBody");
+    if (body.m_type != GM_TABLE) {
+        body = makeBody(machine);
+        self->Set(machine, "_hostBody", body);
+    }
+    a_thread->Push(body);
+    return GM_OK;
+}
+
+int GM_CDECL gm_addTelescope(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* tele = machine->AllocTableObject();
+    const char* nops[] = {"setSegmentWidth", "setSegmentHeight", "setNumSegments", "setupPhysics", "setExtensionPerc",
+                          "setCollisionCategory", "setCategoriesToCollideWith", "setNumberOfSolidSegments", "setPosition"};
+    for (const char* name : nops) bindMethod(machine, tele, name, gm_dlNop);
+    bindMethod(machine, tele, "getBody", gm_telescopeGetBody);
+    if (gmTableObject* self = thisTable(a_thread)) {
+        gmVariable list = self->Get(machine, "telescopes");
+        gmTableObject* items = list.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, list.m_value.m_ref) : machine->AllocTableObject();
+        if (list.m_type != GM_TABLE) self->Set(machine, "telescopes", gmVariable(items));
+        items->Set(machine, items->Count(), gmVariable(tele));
+    }
+    a_thread->PushTable(tele);
+    return GM_OK;
+}
+
+int GM_CDECL gm_clearTelescopes(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "telescopes", gmVariable(a_thread->GetMachine()->AllocTableObject()));
+    return GM_OK;
+}
+
+gmTableObject* physicsBodyList(gmMachine* machine, gmTableObject* self) {
+    gmVariable list = self->Get(machine, "bodies");
+    if (list.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(machine, list.m_value.m_ref);
+    gmTableObject* created = machine->AllocTableObject();
+    self->Set(machine, "bodies", gmVariable(created));
+    return created;
+}
+
+int GM_CDECL gm_createBody(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    if (!self) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    gmTableObject* list = physicsBodyList(machine, self);
+    if (list->Count() == 0) {
+        gmVariable existing = self->Get(machine, "body");
+        if (existing.m_type == GM_TABLE) {
+            list->Set(machine, 0, existing);
+            a_thread->PushInt(0);
+            return GM_OK;
+        }
+    }
+    const int index = list->Count();
+    gmVariable body = makeBody(machine);
+    list->Set(machine, index, body);
+    if (index == 0) self->Set(machine, "body", body);
+    a_thread->PushInt(index);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getBody(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    if (!self) {
+        a_thread->Push(makeBody(machine));
+        return GM_OK;
+    }
+    gmTableObject* list = physicsBodyList(machine, self);
+    int index = a_thread->GetNumParams() > 0 ? (int)a_thread->ParamFloatOrInt(0, 0.0f) : 0;
+    if (index < 0) index = 0;
+    gmVariable body = list->Get(index);
+    if (body.m_type != GM_TABLE) {
+        if (index == 0) body = self->Get(machine, "body");
+        if (body.m_type != GM_TABLE) body = makeBody(machine);
+        list->Set(machine, index, body);
+        if (list->Get(0).m_type != GM_TABLE || index == 0) self->Set(machine, "body", list->Get(0));
+    }
+    a_thread->Push(body);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getAABB(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    float x = 0.0f, y = 0.0f, r = 32.0f;
+    if (self) {
+        gmVariable body = self->Get(machine, "body");
+        if (body.m_type == GM_TABLE) {
+            auto* bt = (gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref);
+            x = fieldFloat(bt, machine, "x", x);
+            y = fieldFloat(bt, machine, "y", y);
+            r = fieldFloat(bt, machine, "radius", r);
+        }
+    }
+    gmTableObject* box = machine->AllocTableObject();
+    box->Set(machine, "minx", gmVariable(x - r));
+    box->Set(machine, "miny", gmVariable(y - r));
+    box->Set(machine, "maxx", gmVariable(x + r));
+    box->Set(machine, "maxy", gmVariable(y + r));
+    a_thread->PushTable(box);
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsGetPos(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    float x = 0.0f, y = 0.0f;
+    if (self) {
+        gmVariable body = self->Get(machine, "body");
+        if (body.m_type == GM_TABLE) {
+            auto* table = (gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref);
+            x = fieldFloat(table, machine, "x", 0.0f);
+            y = fieldFloat(table, machine, "y", 0.0f);
+        }
+    }
+    a_thread->Push(makeVec(machine, x, y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsSetPos(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable body = self->Get(machine, "body");
+    if (body.m_type != GM_TABLE) {
+        body = makeBody(machine);
+        self->Set(machine, "body", body);
+    }
+    float x = 0.0f, y = 0.0f;
+    paramVec(a_thread, 0, x, y);
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref);
+    table->Set(machine, "x", gmVariable(x));
+    table->Set(machine, "y", gmVariable(y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsNumBodies(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int count = 0;
+    if (self) {
+        gmVariable list = self->Get(a_thread->GetMachine(), "bodies");
+        if (list.m_type == GM_TABLE) count = ((gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), list.m_value.m_ref))->Count();
+        else if (self->Get(a_thread->GetMachine(), "body").m_type == GM_TABLE) count = 1;
+    }
+    a_thread->PushInt(count);
+    return GM_OK;
+}
+
+gmTableObject* physicsBody(gmThread* a_thread);
+
+int GM_CDECL gm_physicsSetSpeed(gmThread* a_thread) {
+    gmTableObject* body = physicsBody(a_thread);
+    if (!body) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    const float speed = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float ang = fieldFloat(body, machine, "ang", 0.0f);
+    body->Set(machine, "vx", gmVariable(std::cos(ang) * speed));
+    body->Set(machine, "vy", gmVariable(std::sin(ang) * speed));
+    return GM_OK;
+}
+
+gmTableObject* physicsBody(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return nullptr;
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable body = self->Get(machine, "body");
+    if (body.m_type != GM_TABLE) {
+        body = makeBody(machine);
+        self->Set(machine, "body", body);
+    }
+    return (gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref);
+}
+
+int GM_CDECL gm_physicsGetVel(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* body = physicsBody(a_thread);
+    const float vx = body ? fieldFloat(body, machine, "vx", 0.0f) : 0.0f;
+    const float vy = body ? fieldFloat(body, machine, "vy", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, vx, vy));
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsSetVel(gmThread* a_thread) {
+    gmTableObject* body = physicsBody(a_thread);
+    if (!body) return GM_OK;
+    float x = 0.0f, y = 0.0f;
+    paramVec(a_thread, 0, x, y);
+    gmMachine* machine = a_thread->GetMachine();
+    body->Set(machine, "vx", gmVariable(x));
+    body->Set(machine, "vy", gmVariable(y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsSetCollisionGroup(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_entityNop(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_entityIsGround(gmThread* a_thread) {
+    gmTableObject* shell = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = behaviorForEntityShell(machine, shell);
+    if (!self) self = shell;
+    const std::string name = entityInstanceTypeName(self, machine);
+    const bool ground = name.find("Ground") != std::string::npos || name.find("Wall") != std::string::npos;
+    a_thread->PushInt(ground ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityIsOnCurrentScreen(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = behaviorForEntityShell(machine, thisTable(a_thread));
+    int cx = 0, cy = 0;
+    entityScreenFromConfigure(self, machine, cx, cy);
+    int sx = 0, sy = 0;
+    const gmVariable mainVar = levelMain(machine);
+    if (mainVar.m_type == GM_TABLE) {
+        auto* main = (gmTableObject*)GM_MOBJECT(machine, mainVar.m_value.m_ref);
+        sx = screenField(main, machine, "currentScreenX");
+        sy = screenField(main, machine, "currentScreenY");
+    }
+    a_thread->PushInt(cx == sx && cy == sy ? 1 : 0);
+    return GM_OK;
+}
+
+void ensureConfigureUid(gmMachine& machine, gmTableObject* cd) {
+    if (!cd) return;
+    gmVariable uid = cd->Get(&machine, "uid");
+    if (uid.m_type == GM_INT || uid.m_type == GM_FLOAT) return;
+    uid = cd->Get(&machine, "UID");
+    if (uid.m_type == GM_INT || uid.m_type == GM_FLOAT) {
+        cd->Set(&machine, "uid", uid);
+        return;
+    }
+    static int nextUid = 1;
+    cd->Set(&machine, "uid", gmVariable(nextUid++));
+}
+
+void syncEntityShellFromBehavior(gmMachine& machine, gmTableObject* behavior) {
+    if (!behavior) return;
+    gmVariable ent = behavior->Get(&machine, "Entity");
+    if (ent.m_type != GM_TABLE) return;
+    auto* shell = (gmTableObject*)GM_MOBJECT(&machine, ent.m_value.m_ref);
+    gmVariable cd = behavior->Get(&machine, "configureData");
+    if (cd.m_type == GM_TABLE) {
+        auto* cdt = (gmTableObject*)GM_MOBJECT(&machine, cd.m_value.m_ref);
+        ensureConfigureUid(machine, cdt);
+        shell->Set(&machine, "configureData", cd);
+    }
+    gmVariable pd = behavior->Get(&machine, "PhysicsData");
+    if (pd.m_type == GM_TABLE) shell->Set(&machine, "PhysicsData", pd);
+}
+
+void patchAllEntityConfigureData(gmMachine& machine) {
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int i = 0; i < count; ++i) {
+        gmVariable value = all->Get(i);
+        if (value.m_type != GM_TABLE) continue;
+        auto* behavior = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        syncEntityShellFromBehavior(machine, behavior);
+    }
+}
+
+gmTableObject* activeMainTable(gmMachine& machine, const gmVariable& active) {
+    gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_active");
+    if (rooted.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    if (active.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    return nullptr;
+}
+
+void ensureLoadingScreenVec(gmMachine& machine, gmTableObject* loading, const char* key, float x, float y) {
+    gmVariable existing = loading->Get(&machine, key);
+    gmTableObject* vec = nullptr;
+    if (existing.m_type == GM_TABLE) vec = (gmTableObject*)GM_MOBJECT(&machine, existing.m_value.m_ref);
+    if (!vec) {
+        vec = machine.AllocTableObject();
+        loading->Set(&machine, key, gmVariable(vec));
+    }
+    auto ensureAxis = [&](const char* axis, const char* alt, float fallback) {
+        if (vec->Get(&machine, axis).m_type != GM_NULL) return;
+        gmVariable fromAlt = vec->Get(&machine, alt);
+        if (fromAlt.m_type == GM_FLOAT || fromAlt.m_type == GM_INT)
+            vec->Set(&machine, axis, fromAlt);
+        else
+            vec->Set(&machine, axis, gmVariable(fallback));
+    };
+    ensureAxis("x", "w", x);
+    ensureAxis("y", "h", y);
+}
+
+gmTableObject* ensureLoadingTexture(gmMachine* machine, gmTableObject* loading, const char* path, float w, float h) {
+    gmVariable existing = loading->Get(machine, "texture");
+    gmTableObject* tex = existing.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, existing.m_value.m_ref) : nullptr;
+    if (!tex) {
+        tex = machine->AllocTableObject();
+        loading->Set(machine, "texture", gmVariable(tex));
+    }
+    if (path && path[0]) tex->Set(machine, "path", gmVariable(machine->AllocStringObject(path)));
+    tex->Set(machine, "w", gmVariable(w));
+    tex->Set(machine, "h", gmVariable(h));
+    tex->Set(machine, "handle", gmVariable((int)fieldFloat(tex, machine, "handle", 0.0f)));
+    if (tex->Get(machine, "isValid").m_type != GM_FUNCTION) bindMethod(machine, tex, "isValid", gm_textureIsValid);
+    if (tex->Get(machine, "getDimensions").m_type != GM_FUNCTION) bindMethod(machine, tex, "getDimensions", gm_getDimensions);
+    return tex;
+}
+
+bool isLoadingScreenTable(gmMachine* machine, gmTableObject* table) {
+    if (!table) return false;
+    if (table->Get(machine, "texturePath").m_type == GM_STRING) return true;
+    if (table->Get(machine, "tooltip").m_type == GM_STRING) return true;
+    return false;
+}
+
+void healLoadingScreenTable(gmMachine& machine, gmTableObject* loading) {
+    if (!loading) return;
+    float texW = 512.0f, texH = 256.0f;
+    const char* texPath = nullptr;
+    gmVariable pathVar = loading->Get(&machine, "texturePath");
+    if (pathVar.m_type == GM_STRING) {
+        texPath = ((gmStringObject*)GM_MOBJECT(&machine, pathVar.m_value.m_ref))->GetString();
+        const TexRec rec = ensureTexture(texPath ? texPath : "");
+        texW = (float)rec.w;
+        texH = (float)rec.h;
+        ensureLoadingTexture(&machine, loading, texPath, texW, texH);
+        gmVariable texVar = loading->Get(&machine, "texture");
+        if (texVar.m_type == GM_TABLE) {
+            auto* tex = (gmTableObject*)GM_MOBJECT(&machine, texVar.m_value.m_ref);
+            if (rec.id > 0) tex->Set(&machine, "handle", gmVariable(rec.id));
+        }
+    } else {
+        ensureLoadingTexture(&machine, loading, nullptr, texW, texH);
+    }
+    const float aspect = 16.0f / 9.0f;
+    const float screenW = 1280.0f;
+    const float screenH = 720.0f;
+    ensureLoadingScreenVec(machine, loading, "textureDimensions", texW / screenW * aspect, texH / screenH);
+    ensureLoadingScreenVec(machine, loading, "barDimensions", 400.0f / screenW * aspect, 32.0f / screenH);
+    if (loading->Get(&machine, "bgcolour").m_type == GM_NULL)
+        loading->Set(&machine, "bgcolour", makeColour(&machine, {0.04f, 0.045f, 0.07f, 1.0f}));
+    if (loading->Get(&machine, "barTexture").m_type == GM_NULL) {
+        gmTableObject* tex = machine.AllocTableObject();
+        tex->Set(&machine, "handle", gmVariable(0));
+        loading->Set(&machine, "barTexture", gmVariable(tex));
+    }
+}
+
+void patchMainLoadingScreen(gmMachine& machine, const gmVariable& active) {
+    gmTableObject* main = activeMainTable(machine, active);
+    if (!main) return;
+    gmVariable ls = main->Get(&machine, "loadingScreen");
+    if (ls.m_type == GM_TABLE) healLoadingScreenTable(machine, (gmTableObject*)GM_MOBJECT(&machine, ls.m_value.m_ref));
+}
+
+bool mainStartLevelFlag(gmMachine& machine, gmTableObject* main) {
+    gmVariable started = main->Get(&machine, "startLevel");
+    if (started.m_type == GM_INT) return started.m_value.m_int != 0;
+    if (started.m_type == GM_FLOAT) return started.m_value.m_float != 0.0f;
+    return false;
+}
+
+void hostDismissLoadingOverlay(gmMachine& machine, const gmVariable& active) {
+    if (g_autoLevel.empty()) return;
+    gmTableObject* main = activeMainTable(machine, active);
+    if (!main || mainStartLevelFlag(machine, main)) return;
+
+    // setupData exists while entities are still being created from cdList.
+    // finalizeLoad clears setupData; calling it here skips that work and spawn lookup fails.
+    if (main->Get(&machine, "setupData").m_type == GM_TABLE) {
+        main->Set(&machine, "_hostSawSetupData", gmVariable(1));
+        return;
+    }
+    if (main->Get(&machine, "_hostSawSetupData").m_type != GM_INT) return;
+    if (main->Get(&machine, "_hostAcceptArmed").m_type == GM_INT) return;
+
+    gmVariable ls = main->Get(&machine, "loadingScreen");
+    if (ls.m_type != GM_TABLE) {
+        gmTableObject* loading = machine.AllocTableObject();
+        main->Set(&machine, "loadingScreen", gmVariable(loading));
+        ls = gmVariable(loading);
+    }
+    healLoadingScreenTable(machine, (gmTableObject*)GM_MOBJECT(&machine, ls.m_value.m_ref));
+    main->Set(&machine, "waitingForAcceptButtonClearToAcceptLoad", gmVariable(0));
+    main->Set(&machine, "acceptedLoadFinished", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "DONT_PRESS_X", gmVariable(0));
+    main->Set(&machine, "_hostAcceptArmed", gmVariable(1));
+    std::fprintf(stderr, "host: level entities ready (%d), accepting load\n", entityAllCount(&machine));
+}
+
+void patchLevelConfigureList(gmMachine& machine, const gmVariable& active) {
+    if (active.m_type != GM_TABLE) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    gmVariable sd = main->Get(&machine, "setupData");
+    if (sd.m_type != GM_TABLE) return;
+    auto* setup = (gmTableObject*)GM_MOBJECT(&machine, sd.m_value.m_ref);
+    gmVariable cdList = setup->Get(&machine, "cdList");
+    if (cdList.m_type != GM_TABLE) return;
+    auto* list = (gmTableObject*)GM_MOBJECT(&machine, cdList.m_value.m_ref);
+    const int count = list->Count();
+    for (int i = 0; i < count; ++i) {
+        gmVariable entry = list->Get(i);
+        if (entry.m_type != GM_TABLE) continue;
+        ensureConfigureUid(machine, (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref));
+    }
+}
+
+int GM_CDECL gm_oneShapeValid(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const int idx = self ? (int)fieldFloat(self, a_thread->GetMachine(), "_hostIdx", 0.0f) : 1;
+    a_thread->PushInt(idx == 0 ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_oneShapeNext(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "_hostIdx", gmVariable(1));
+    return GM_OK;
+}
+
+int GM_CDECL gm_oneShapeGet(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_contactShapeCount(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_contactMyShape(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_contactNormal(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float nx = self ? fieldFloat(self, machine, "_nx", 0.0f) : 0.0f;
+    const float ny = self ? fieldFloat(self, machine, "_ny", 1.0f) : 1.0f;
+    a_thread->Push(makeVec(machine, nx, ny));
+    return GM_OK;
+}
+
+int GM_CDECL gm_contactPos(gmThread* a_thread);
+
+int GM_CDECL gm_shapeCollisionInfo(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* info = machine->AllocTableObject();
+    info->Set(machine, "_nx", gmVariable(self ? fieldFloat(self, machine, "_nx", 0.0f) : 0.0f));
+    info->Set(machine, "_ny", gmVariable(self ? fieldFloat(self, machine, "_ny", 1.0f) : 1.0f));
+    info->Set(machine, "_cx", gmVariable(self ? fieldFloat(self, machine, "_cx", 0.0f) : 0.0f));
+    info->Set(machine, "_cy", gmVariable(self ? fieldFloat(self, machine, "_cy", 0.0f) : 0.0f));
+    bindMethod(machine, info, "getNumOfMyShapesColliding", gm_contactShapeCount);
+    bindMethod(machine, info, "getMyContactShapeID", gm_contactMyShape);
+    bindMethod(machine, info, "getContactNormal", gm_contactNormal);
+    bindMethod(machine, info, "getContactPos", gm_contactPos);
+    bindMethod(machine, info, "getNumContacts", gm_contactShapeCount);
+    a_thread->PushTable(info);
+    return GM_OK;
+}
+
+int GM_CDECL gm_collidingShapeList(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* it = machine->AllocTableObject();
+    it->Set(machine, "_hostIdx", gmVariable(0));
+    bindMethod(machine, it, "isValid", gm_oneShapeValid);
+    bindMethod(machine, it, "goToNext", gm_oneShapeNext);
+    bindMethod(machine, it, "get", gm_oneShapeGet);
+    a_thread->PushTable(it);
+    return GM_OK;
+}
+
+int GM_CDECL gm_contactPos(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float x = self ? fieldFloat(self, machine, "_cx", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "_cy", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, x, y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyNo(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyGetEntity(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) {
+        a_thread->PushNull();
+        return GM_OK;
+    }
+    gmVariable ent = self->Get(a_thread->GetMachine(), "_hostEntity");
+    if (ent.m_type == GM_TABLE) a_thread->Push(ent);
+    else a_thread->PushNull();
+    return GM_OK;
+}
+
+gmTableObject* contactGroundBody(gmMachine* machine) {
+    if (g_playerContacts.empty() || !g_playerContacts[0].ground) return nullptr;
+    gmTableObject* ground = g_playerContacts[0].ground;
+    gmVariable phys = ground->Get(machine, "PhysicsData");
+    gmTableObject* physics = phys.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, phys.m_value.m_ref) : nullptr;
+    gmVariable bodyVar = physics ? physics->Get(machine, "body") : gmVariable();
+    if (bodyVar.m_type != GM_TABLE) {
+        bodyVar = makeBody(machine);
+        if (physics) physics->Set(machine, "body", bodyVar);
+    }
+    auto* body = (gmTableObject*)GM_MOBJECT(machine, bodyVar.m_value.m_ref);
+    body->Set(machine, "_hostEntity", gmVariable(ground));
+    bindMethod(machine, body, "getObjectID", gm_getObjectID);
+    bindMethod(machine, body, "doesRotationResponse", gm_bodyNo);
+    bindMethod(machine, body, "getRotateVel", gm_bodyNo);
+    bindMethod(machine, body, "getEntity", gm_bodyGetEntity);
+    gmVariable id = body->Get(machine, "objectID");
+    if (id.m_type != GM_INT) {
+        static int nextBodyId = 1;
+        id = gmVariable(nextBodyId++);
+        body->Set(machine, "objectID", id);
+    }
+    g_bodiesById[id.m_value.m_int] = body;
+    return body;
+}
+
+bool probeEntityContact(gmMachine* machine, gmTableObject* physics, gmTableObject* other, float& nx, float& ny, float& cx, float& cy);
+int collectTouchingGrounds(gmMachine* machine, gmTableObject* physics, gmTableObject* items);
+
+int GM_CDECL gm_isBodyColliding(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const int hit = self && fieldFloat(self, a_thread->GetMachine(), "_hit", 0.0f) != 0.0f ? 1 : 0;
+    a_thread->PushInt(hit);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getCollisionInfo(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    const gmVariable& other = a_thread->Param(0);
+    float nx = 0.0f, ny = 1.0f, cx = 0.0f, cy = 0.0f;
+    bool hit = false;
+    gmTableObject* otherTable = other.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, other.m_value.m_ref) : nullptr;
+    gmTableObject* owner = nullptr;
+    if (self) {
+        gmVariable ownerVar = self->Get(machine, "_hostOwner");
+        if (ownerVar.m_type == GM_TABLE) owner = (gmTableObject*)GM_MOBJECT(machine, ownerVar.m_value.m_ref);
+    }
+    if (otherTable) {
+        for (const PlayerContact& contact : g_playerContacts) {
+            const bool otherIsGround = contact.ground == otherTable;
+            const bool ownerIsGround = owner && contact.ground == owner;
+            if (!otherIsGround && !ownerIsGround) continue;
+            nx = contact.nx;
+            ny = contact.ny;
+            cx = contact.cx;
+            cy = contact.cy;
+            hit = true;
+            break;
+        }
+    }
+    if (!hit && self && otherTable && probeEntityContact(machine, self, otherTable, nx, ny, cx, cy)) hit = true;
+    gmTableObject* info = machine->AllocTableObject();
+    info->Set(machine, "_nx", gmVariable(nx));
+    info->Set(machine, "_ny", gmVariable(ny));
+    info->Set(machine, "_cx", gmVariable(cx));
+    info->Set(machine, "_cy", gmVariable(cy));
+    info->Set(machine, "_hit", gmVariable(hit ? 1 : 0));
+    bindMethod(machine, info, "getCollidingShapeIDList", gm_collidingShapeList);
+    bindMethod(machine, info, "getShapeCollisionInfo", gm_shapeCollisionInfo);
+    bindMethod(machine, info, "isBodyColliding", gm_isBodyColliding);
+    bindMethod(machine, info, "isAllSensors", gm_bodyNo);
+    a_thread->PushTable(info);
+    return GM_OK;
+}
+
+int GM_CDECL gm_collidingEntities(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return gm_emptyIterator(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* items = machine->AllocTableObject();
+    int count = 0;
+    if (self == g_playerPhysics) {
+        for (const PlayerContact& contact : g_playerContacts) {
+            if (!contact.ground) continue;
+            items->Set(machine, count++, gmVariable(contact.ground));
+        }
+    } else {
+        count = collectTouchingGrounds(machine, self, items);
+    }
+    if (count == 0) return gm_emptyIterator(a_thread);
+    gmTableObject* it = machine->AllocTableObject();
+    it->Set(machine, "_hostItems", gmVariable(items));
+    it->Set(machine, "_hostIdx", gmVariable(0));
+    bindMethod(machine, it, "isValid", gm_iterValid);
+    bindMethod(machine, it, "goToNext", gm_iterNext);
+    bindMethod(machine, it, "get", gm_iterGet);
+    a_thread->PushTable(it);
+    return GM_OK;
+}
+
+int GM_CDECL gm_isShapeSensor(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityFromShape(gmThread* a_thread) {
+    if (!g_playerContacts.empty() && g_playerContacts[0].ground) a_thread->PushTable(g_playerContacts[0].ground);
+    else a_thread->PushNull();
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyFromShape(gmThread* a_thread) {
+    gmTableObject* body = contactGroundBody(a_thread->GetMachine());
+    if (body) a_thread->PushTable(body);
+    else a_thread->PushNull();
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyById(gmThread* a_thread) {
+    const int id = (int)a_thread->ParamFloatOrInt(0, -1);
+    auto found = g_bodiesById.find(id);
+    if (found != g_bodiesById.end() && found->second) a_thread->PushTable(found->second);
+    else a_thread->PushNull();
+    return GM_OK;
+}
+
+void bindPhysics(gmMachine* machine, gmTableObject* physics) {
+    bindMethod(machine, physics, "createBody", gm_createBody);
+    bindMethod(machine, physics, "getBody", gm_getBody);
+    bindMethod(machine, physics, "getAABB", gm_getAABB);
+    bindMethod(machine, physics, "getPos", gm_physicsGetPos);
+    bindMethod(machine, physics, "setPos", gm_physicsSetPos);
+    bindMethod(machine, physics, "setSpeed", gm_physicsSetSpeed);
+    bindMethod(machine, physics, "getVel", gm_physicsGetVel);
+    bindMethod(machine, physics, "setVel", gm_physicsSetVel);
+    bindMethod(machine, physics, "getNumBodies", gm_physicsNumBodies);
+    bindMethod(machine, physics, "getCollidingEntities", gm_collidingEntities);
+    bindMethod(machine, physics, "getCollisionInfo", gm_getCollisionInfo);
+    bindMethod(machine, physics, "setCollisionGroup", gm_physicsSetCollisionGroup);
+}
+
+int raycastWorld(gmThread* a_thread);
+
+int GM_CDECL gm_raycastOne(gmThread* a_thread) {
+    return raycastWorld(a_thread);
+}
+
+int GM_CDECL gm_getPhysicsData(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    if (self) {
+        gmTableObject* behavior = behaviorForEntityShell(machine, self);
+        if (behavior && behavior != self) self = behavior;
+    }
+    if (self) {
+        gmVariable existing = self->Get(machine, "PhysicsData");
+        if (existing.m_type == GM_TABLE) {
+            auto* physics = (gmTableObject*)GM_MOBJECT(machine, existing.m_value.m_ref);
+            bindPhysics(machine, physics);
+            if (physics->Get(machine, "_hostOwner").m_type != GM_TABLE) physics->Set(machine, "_hostOwner", gmVariable(self));
+            a_thread->Push(existing);
+            return GM_OK;
+        }
+    }
+    gmTableObject* physics = machine->AllocTableObject();
+    bindPhysics(machine, physics);
+    if (self) physics->Set(machine, "_hostOwner", gmVariable(self));
+    gmVariable value(physics);
+    if (self) self->Set(machine, "PhysicsData", value);
+    a_thread->Push(value);
+    return GM_OK;
+}
+
+int GM_CDECL gm_createEntity(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    const char* type = a_thread->ParamString(0, "");
+    if (!type || !type[0]) return GM_OK;
+    gmVariable fnVar = machine->GetGlobals()->Get(machine, type);
+    if (fnVar.m_type != GM_FUNCTION && g_vfs) {
+        std::string path = type;
+        for (char& c : path)
+            if (c == '_') c = '/';
+        path += ".gm";
+        if (const auto text = g_vfs->readText(path)) machine->ExecuteString(text->c_str(), nullptr, true, path.c_str());
+        fnVar = machine->GetGlobals()->Get(machine, type);
+    }
+    gmTableObject* entity = machine->AllocTableObject();
+    entity->Set(machine, "name", gmVariable(machine->AllocStringObject(type)));
+    bindEntityShell(machine, entity, type);
+    gmVariable shell(entity);
+    gmVariable behavior;
+    behavior.Nullify();
+    if (fnVar.m_type == GM_FUNCTION) {
+        auto* fn = (gmFunctionObject*)GM_MOBJECT(machine, fnVar.m_value.m_ref);
+        // Retail entity scripts use the same calling convention as processes: null self, entity table arg.
+        if (callFunction(*machine, fn, gmVariable(GM_NULL, 0), &shell, 1, &behavior) != gmThread::KILLED) {
+            a_thread->PushNull();
+            return GM_OK;
+        }
+    }
+    if (behavior.m_type != GM_TABLE) behavior = shell;
+    if (behavior.m_type == GM_TABLE) {
+        auto* bt = (gmTableObject*)GM_MOBJECT(machine, behavior.m_value.m_ref);
+        if (bt->Get(machine, "Entity").m_type != GM_TABLE) bt->Set(machine, "Entity", shell);
+        installEntityBehaviorMethods(machine, bt);
+        bt->Set(machine, "_hostProc", gmVariable(machine->AllocStringObject(type)));
+        bt->Set(machine, "_hostEnabled", gmVariable(1));
+        gmVariable rootedAll = machine->GetGlobals()->Get(machine, "__ss_all");
+        gmTableObject* all = nullptr;
+        if (rootedAll.m_type == GM_TABLE) all = (gmTableObject*)GM_MOBJECT(machine, rootedAll.m_value.m_ref);
+        else {
+            all = machine->AllocTableObject();
+            machine->GetGlobals()->Set(machine, "__ss_all", gmVariable(all));
+        }
+        all->Set(machine, all->Count(), behavior);
+        {
+            const gmVariable mainProc = levelMain(machine);
+            if (mainProc.m_type == GM_TABLE) {
+                bt->Set(machine, "gameProcess", mainProc);
+                entity->Set(machine, "gameProcess", mainProc);
+            }
+        }
+        installProcessMethods(*machine, behavior);
+        callMethod(*machine, behavior, "constructor", nullptr, 0, nullptr);
+        bt->Set(machine, "_hostCtorRan", gmVariable(1));
+        ensureEntityInited(*machine, bt);
+        syncEntityShellFromBehavior(*machine, bt);
+        entity->Set(machine, "_hostBehavior", behavior);
+        bindEntityShellBehaviorForwarders(machine, entity);
+        if (type && std::strstr(type, "Platformer_Player")) entity->Set(machine, "_hostInvisible", gmVariable(1));
+    }
+    a_thread->PushTable(entity);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setEnabled(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) self->Set(a_thread->GetMachine(), "_hostEnabled", gmVariable(a_thread->ParamFloatOrInt(0, 1.0f) != 0.0f ? 1 : 0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_isEnabled(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int on = 0;
+    if (self) {
+        const gmVariable flag = self->Get(a_thread->GetMachine(), "_hostEnabled");
+        if (flag.m_type == GM_INT) on = flag.m_value.m_int;
+        else if (flag.m_type == GM_FLOAT) on = flag.m_value.m_float != 0.0f;
+    }
+    a_thread->PushInt(on);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setIsInvisible(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self)
+        self->Set(a_thread->GetMachine(), "_hostInvisible", gmVariable(a_thread->ParamFloatOrInt(0, 0.0f) != 0.0f ? 1 : 0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_isInvisible(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int invisible = 0;
+    if (self) {
+        const gmVariable flag = self->Get(a_thread->GetMachine(), "_hostInvisible");
+        if (flag.m_type == GM_INT) invisible = flag.m_value.m_int;
+        else if (flag.m_type == GM_FLOAT) invisible = flag.m_value.m_float != 0.0f;
+    }
+    a_thread->PushInt(invisible);
+    return GM_OK;
+}
+
+int GM_CDECL gm_entityCppRebirth(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_entityIsPlayer(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int player = 0;
+    if (self) {
+        gmMachine* machine = a_thread->GetMachine();
+        gmVariable type = self->Get(machine, "_hostEntType");
+        if (type.m_type != GM_STRING) type = self->Get(machine, "name");
+        if (type.m_type == GM_STRING) {
+            const char* text = ((gmStringObject*)GM_MOBJECT(machine, type.m_value.m_ref))->GetString();
+            if (text) {
+                if (!std::strcmp(text, "Platformer_Player")) player = 1;
+                else {
+                    const size_t len = std::strlen(text);
+                    if (len > 7 && !std::strcmp(text + len - 7, "_Player")) player = 1;
+                }
+            }
+        }
+    }
+    a_thread->PushInt(player);
+    return GM_OK;
+}
+
+void installExtentGetters(gmMachine* machine, gmTableObject* table, gmCFunction fn) {
+    const char* fields[] = {"minCX", "maxCX", "minCY", "maxCY"};
+    const char* getters[] = {"getMinCX", "getMaxCX", "getMinCY", "getMaxCY"};
+    for (int i = 0; i < 4; ++i) {
+        if (table->Get(machine, getters[i]).m_type == GM_FUNCTION) continue;
+        gmFunctionObject* extentFn = machine->AllocFunctionObject(fn);
+        extentFn->m_cUserData = (void*)fields[i];
+        table->Set(machine, getters[i], gmVariable(extentFn));
+    }
+}
+
+float audibilityOf(gmMachine* machine, gmTableObject* self) {
+    if (!self) return 1.0f;
+    gmVariable result;
+    result.Nullify();
+    if (failed(callMethod(*machine, gmVariable(self), "getAudibilityPerc", nullptr, 0, &result))) return 1.0f;
+    if (result.m_type == GM_FLOAT) return result.m_value.m_float;
+    if (result.m_type == GM_INT) return (float)result.m_value.m_int;
+    return 1.0f;
+}
+
+int GM_CDECL gm_playSoundWithMixer(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    std::string path;
+    for (int i = 0; i < a_thread->GetNumParams(); ++i) {
+        if (a_thread->Param(i).m_type != GM_STRING) continue;
+        path = a_thread->ParamString(i, "");
+        if (!path.empty()) break;
+    }
+    double note = 60.0;
+    if (a_thread->GetNumParams() > 2) note = a_thread->ParamFloatOrInt(2, 60.0f);
+    const bool muted = a_thread->GetNumParams() > 3 && varTruthy(a_thread->Param(3));
+    float vol = a_thread->GetNumParams() > 4 ? a_thread->ParamFloatOrInt(4, 1.0f) : 1.0f;
+    const float aud = audibilityOf(a_thread->GetMachine(), self);
+    if (muted || aud <= 0.0f) vol = 0.0f;
+    else vol *= aud;
+    a_thread->PushInt(playSampleFile(path, note, vol, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_playInstrumentWithMixer(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    if (a_thread->GetNumParams() < 3 || a_thread->Param(1).m_type != GM_TABLE) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    const float requested = a_thread->ParamFloatOrInt(2, 60.0f);
+    float vol = a_thread->ParamFloatOrInt(3, 1.0f);
+    const bool muted = a_thread->GetNumParams() > 4 && varTruthy(a_thread->Param(4));
+    if (a_thread->GetNumParams() > 5) vol *= a_thread->ParamFloatOrInt(5, 1.0f);
+    const float aud = audibilityOf(machine, self);
+    if (aud <= 0.0f) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    gmVariable noteArg(requested);
+    gmVariable info;
+    info.Nullify();
+    gmVariable inst(a_thread->Param(1));
+    if (failed(callMethod(*machine, inst, "getSampleInfo", &noteArg, 1, &info)) || info.m_type != GM_TABLE) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, info.m_value.m_ref);
+    gmVariable sound = table->Get(machine, "sound");
+    std::string path;
+    if (sound.m_type == GM_STRING) path = ((gmStringObject*)GM_MOBJECT(machine, sound.m_value.m_ref))->GetString();
+    float playback = requested;
+    gmVariable pitched = table->Get(machine, "note");
+    if (pitched.m_type == GM_FLOAT) playback = pitched.m_value.m_float;
+    else if (pitched.m_type == GM_INT) playback = (float)pitched.m_value.m_int;
+    if (muted) vol = 0.0f;
+    else vol *= aud;
+    a_thread->PushInt(playSampleFile(path, playback, vol, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioPlay(gmThread* a_thread) {
+    const char* path = a_thread->ParamString(0, "");
+    double note = a_thread->GetNumParams() > 1 ? a_thread->ParamFloatOrInt(1, 60.0f) : 60.0;
+    float pan = 0.0f;
+    float vol = 1.0f;
+    if (a_thread->GetNumParams() >= 5) {
+        pan = a_thread->ParamFloatOrInt(3, 0.0f);
+        vol = a_thread->ParamFloatOrInt(4, 1.0f);
+    } else if (a_thread->GetNumParams() == 3) {
+        vol = a_thread->ParamFloatOrInt(2, 1.0f);
+    }
+    a_thread->PushInt(playSampleFile(path ? path : "", note, vol, pan));
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioLoad(gmThread* a_thread) {
+    const char* path = a_thread->ParamString(0, "");
+    const int voice = playSampleFile(path ? path : "", 60.0, 0.0f, 0.0f);
+    (void)voice;
+    const std::string resolved = resolveAssetPath(path ? path : "");
+    auto found = g_samples.find(resolved);
+    a_thread->PushInt(found != g_samples.end() && !found->second.mono.empty() ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioVoiceValid(gmThread* a_thread) {
+    a_thread->PushInt(g_audio.alive((int)a_thread->ParamFloatOrInt(0, 0.0f)) ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioStop(gmThread* a_thread) {
+    g_audio.stop((int)a_thread->ParamFloatOrInt(0, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioStopAll(gmThread*) {
+    g_audio.stopAll();
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioGetMaster(gmThread* a_thread) {
+    a_thread->PushFloat(g_masterVolume);
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioSoundLength(gmThread* a_thread) {
+    const char* path = a_thread->ParamString(0, "");
+    const std::string resolved = resolveAssetPath(path ? path : "");
+    auto found = g_samples.find(resolved);
+    if (found == g_samples.end()) {
+        Sample decoded;
+        if (g_vfs) {
+            const auto bytes = g_vfs->read(resolved);
+            if (bytes) decoded = g_audio.decode(bytes->data(), bytes->size());
+        }
+        found = g_samples.emplace(resolved, std::move(decoded)).first;
+    }
+    const Sample& sample = found->second;
+    const float ms = sample.rate > 0 ? (float)sample.mono.size() * 1000.0f / (float)sample.rate : 0.0f;
+    a_thread->PushFloat(ms);
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioSetVolume(gmThread* a_thread) {
+    g_audio.setVolume((int)a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 1.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioSetPosition(gmThread*) { return GM_OK; }
+
+int GM_CDECL gm_audioSetLoopCount(gmThread* a_thread) {
+    const int count = (int)a_thread->ParamFloatOrInt(1, 0.0f);
+    g_audio.setLoop((int)a_thread->ParamFloatOrInt(0, 0.0f), count > 1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_audioSetSpeed(gmThread* a_thread) {
+    const float ratio = a_thread->ParamFloatOrInt(1, 1.0f);
+    if (ratio > 0.01f) {
+        const double note = 60.0 + 12.0 * std::log(ratio) / std::log(2.0);
+        g_audio.setPitch((int)a_thread->ParamFloatOrInt(0, 0.0f), note);
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_mixerMaxVol(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "maxVol", 1.0f) : 1.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mixerMinVol(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "minVol", 1.0f) : 1.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mixerMaxPan(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "maxPan", 0.0f) : 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mixerMinPan(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "minPan", 0.0f) : 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_mixerGateSteps(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "gateSteps", 0.0f) : 0.0f);
+    return GM_OK;
+}
+
+void bindMixerChannel(gmMachine* machine, gmTableObject* channel) {
+    bindMethod(machine, channel, "getMaxVol", gm_mixerMaxVol);
+    bindMethod(machine, channel, "getMinVol", gm_mixerMinVol);
+    bindMethod(machine, channel, "getMaxPan", gm_mixerMaxPan);
+    bindMethod(machine, channel, "getMinPan", gm_mixerMinPan);
+    bindMethod(machine, channel, "getGateSteps", gm_mixerGateSteps);
+    bindMethod(machine, channel, "getGateStepsRand", gm_mixerGateSteps);
+}
+
+int GM_CDECL gm_getMixerParams(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    const int id = (int)a_thread->ParamFloatOrInt(0, 0.0f);
+    gmVariable rooted = machine->GetGlobals()->Get(machine, "Platformer_Mixer_MixerData");
+    gmTableObject* all = rooted.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref) : machine->AllocTableObject();
+    if (rooted.m_type != GM_TABLE) machine->GetGlobals()->Set(machine, "Platformer_Mixer_MixerData", gmVariable(all));
+    const char* ename = "entity";
+    if (self) {
+        gmVariable named = self->Get(machine, "mixerName");
+        if (named.m_type != GM_STRING) named = self->Get(machine, "_hostProc");
+        if (named.m_type == GM_STRING) ename = ((gmStringObject*)GM_MOBJECT(machine, named.m_value.m_ref))->GetString();
+    }
+    gmVariable bucketVar = all->Get(machine, ename);
+    gmTableObject* bucket = bucketVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, bucketVar.m_value.m_ref) : machine->AllocTableObject();
+    if (bucketVar.m_type != GM_TABLE) all->Set(machine, ename, gmVariable(bucket));
+    gmVariable channelVar = bucket->Get(id);
+    gmTableObject* channel = channelVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, channelVar.m_value.m_ref) : nullptr;
+    if (!channel) {
+        channel = machine->AllocTableObject();
+        channel->Set(machine, "name", gmVariable(id));
+        channel->Set(machine, "minVol", gmVariable(1.0f));
+        channel->Set(machine, "maxVol", gmVariable(1.0f));
+        channel->Set(machine, "minPan", gmVariable(0.0f));
+        channel->Set(machine, "maxPan", gmVariable(0.0f));
+        channel->Set(machine, "gateSteps", gmVariable(0.0f));
+        channel->Set(machine, "gateStepsRand", gmVariable(0.0f));
+        bucket->Set(machine, id, gmVariable(channel));
+    }
+    if (channel->Get(machine, "getMaxVol").m_type != GM_FUNCTION) bindMixerChannel(machine, channel);
+    a_thread->PushTable(channel);
+    return GM_OK;
+}
+
+int GM_CDECL gm_notifyEvent(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable main = levelMain(machine);
+    if (main.m_type != GM_TABLE) return GM_OK;
+    const int count = a_thread->GetNumParams();
+    std::vector<gmVariable> args((size_t)count);
+    for (int i = 0; i < count; ++i) args[(size_t)i] = a_thread->Param(i);
+    if (failed(callMethod(*machine, main, "notifyEvent", args.empty() ? nullptr : args.data(), count, nullptr))) dumpLog(*machine);
+    return GM_OK;
+}
+
+void installEntityBehaviorMethods(gmMachine* machine, gmTableObject* behavior) {
+    if (!behavior) return;
+    installMethod(machine, behavior, "getPhysicsData", gm_getPhysicsData);
+    installMethod(machine, behavior, "getMixerParams", gm_getMixerParams);
+    installMethod(machine, behavior, "playSoundWithMixer", gm_playSoundWithMixer);
+    installMethod(machine, behavior, "playInstrumentWithMixer", gm_playInstrumentWithMixer);
+    installExtentGetters(machine, behavior, gm_extent);
+    installMethod(machine, behavior, "getNumOffScreensAudible", gm_numOffScreensAudible);
+    installMethod(machine, behavior, "getAudibilityPerc", gm_audibility);
+    installMethod(machine, behavior, "recordScreenExtents", gm_recordScreenExtents);
+    installMethod(machine, behavior, "initializeScreenExtents", gm_initScreenExtents);
+    installMethod(machine, behavior, "getTypeName", gm_entityInstanceGetTypeName);
+    installMethod(machine, behavior, "getType", gm_entityInstanceGetType);
+    installMethod(machine, behavior, "getObjectID", gm_getObjectID);
+    installMethod(machine, behavior, "addTelescope", gm_addTelescope);
+    installMethod(machine, behavior, "clearTelescopes", gm_clearTelescopes);
+    installMethod(machine, behavior, "tagForDeletion", gm_tagForDeletion);
+}
+
+void bindEntityShell(gmMachine* machine, gmTableObject* entity, const char* typeName) {
+    if (typeName && typeName[0]) entity->Set(machine, "_hostEntType", gmVariable(machine->AllocStringObject(typeName)));
+    installMethod(machine, entity, "getPhysicsData", gm_getPhysicsData);
+    installMethod(machine, entity, "loadAnimation", gm_loadAnimation);
+    installExtentGetters(machine, entity, gm_entityExtentShell);
+    installMethod(machine, entity, "getNumOffScreensAudible", gm_numOffScreensAudible);
+    installMethod(machine, entity, "getTypeName", gm_entityShellGetTypeName);
+    installMethod(machine, entity, "getType", gm_entityInstanceGetType);
+    installMethod(machine, entity, "getObjectID", gm_getObjectID);
+    installMethod(machine, entity, "isGround", gm_entityIsGround);
+    installMethod(machine, entity, "isOnCurrentScreen", gm_entityIsOnCurrentScreen);
+    installMethod(machine, entity, "onEnable", gm_entityNop);
+    installMethod(machine, entity, "onDisable", gm_entityNop);
+    installMethod(machine, entity, "setUIDData", gm_entityNop);
+    installMethod(machine, entity, "setIsInvisible", gm_setIsInvisible);
+    installMethod(machine, entity, "isInvisible", gm_isInvisible);
+    installMethod(machine, entity, "setIsAutoRemove", gm_dlNop);
+    installMethod(machine, entity, "setIsAutoRemoveStranded", gm_dlNop);
+    installMethod(machine, entity, "isPlayer", gm_entityIsPlayer);
+    installMethod(machine, entity, "cppRebirth", gm_entityCppRebirth);
+    installMethod(machine, entity, "addTelescope", gm_addTelescope);
+    installMethod(machine, entity, "clearTelescopes", gm_clearTelescopes);
+    installMethod(machine, entity, "tagForDeletion", gm_tagForDeletion);
+}
+
+void installMethod(gmMachine* machine, gmTableObject* table, const char* name, gmCFunction fn) {
+    if (table->Get(machine, name).m_type == GM_FUNCTION) return;
+    bindMethod(machine, table, name, fn);
+}
+
+void installProcessMethods(gmMachine& machine, const gmVariable& self) {
+    if (self.m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, self.m_value.m_ref);
+    installMethod(&machine, table, "setupPreDrawList", gm_setupDrawList);
+    installMethod(&machine, table, "setupPostDrawList", gm_setupDrawList);
+    installMethod(&machine, table, "setupDrawList", gm_setupDrawList);
+    installMethod(&machine, table, "setupStaticDrawList", gm_setupStaticDrawList);
+    installMethod(&machine, table, "initRenderStuff", gm_dlNop);
+    installMethod(&machine, table, "killRenderStuff", gm_dlNop);
+    installMethod(&machine, table, "loadAnimation", gm_loadAnimation);
+    installMethod(&machine, table, "setIsUpdatesEntities", gm_dlNop);
+    installMethod(&machine, table, "setFileArea", gm_dlNop);
+    installMethod(&machine, table, "stopFades", gm_dlNop);
+    installMethod(&machine, table, "terminate", gm_dlNop);
+    installMethod(&machine, table, "isInited", gm_isInited);
+    installMethod(&machine, table, "getScreenWidth", gm_screenWidth);
+    installMethod(&machine, table, "getScreenHeight", gm_screenHeight);
+    installMethod(&machine, table, "getNumCellsX", gm_numCellsX);
+    installMethod(&machine, table, "getNumCellsY", gm_numCellsY);
+    installMethod(&machine, table, "getCurrentScreenX", gm_getCurrentScreenX);
+    installMethod(&machine, table, "getCurrentScreenY", gm_getCurrentScreenY);
+    installMethod(&machine, table, "setCurrentScreenX", gm_setCurrentScreenX);
+    installMethod(&machine, table, "setCurrentScreenY", gm_setCurrentScreenY);
+    installMethod(&machine, table, "getDescriptionBits", gm_getDescriptionBits);
+    installMethod(&machine, table, "setDescriptionBits", gm_setDescriptionBits);
+    installMethod(&machine, table, "getScreenX", gm_getScreenX);
+    installMethod(&machine, table, "getScreenY", gm_getScreenY);
+    installMethod(&machine, table, "getObjectID", gm_getObjectID);
+    installMethod(&machine, table, "getType", gm_getType);
+    installMethod(&machine, table, "getTypeName", gm_getType);
+    installMethod(&machine, table, "setIsEnabled", gm_setEnabled);
+    installMethod(&machine, table, "isEnabled", gm_isEnabled);
+    const char* extents[] = {"minCX", "maxCX", "minCY", "maxCY"};
+    const char* getters[] = {"getMinCX", "getMaxCX", "getMinCY", "getMaxCY"};
+    for (int i = 0; i < 4; ++i) {
+        if (table->Get(&machine, getters[i]).m_type == GM_FUNCTION) continue;
+        gmFunctionObject* fn = machine.AllocFunctionObject(gm_extent);
+        fn->m_cUserData = (void*)extents[i];
+        table->Set(&machine, getters[i], gmVariable(fn));
+    }
+    if (table->Get(&machine, "testDraw").m_type == GM_FUNCTION) installMethod(&machine, table, "testfn", gm_playerTestFn);
+}
+
+int GM_CDECL gm_runProcess(gmThread* a_thread) {
+    gmVariable started = startProcess(*a_thread->GetMachine(), a_thread->ParamString(0, ""), false);
+    if (started.m_type == GM_TABLE) a_thread->Push(started);
+    return GM_OK;
+}
+
+int GM_CDECL gm_startNewProcessList(gmThread* a_thread) {
+    gmVariable started = startProcess(*a_thread->GetMachine(), a_thread->ParamString(0, ""), true);
+    if (started.m_type == GM_TABLE) a_thread->Push(started);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getProcessByIndex(gmThread* a_thread) {
+    const int i = (int)a_thread->ParamFloatOrInt(0, 0.0f);
+    if (i >= 0 && i < (int)g_processStack.size()) a_thread->Push(g_processStack[(size_t)i]);
+    return GM_OK;
+}
+
+int GM_CDECL gm_isProcessRunning(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    const char* name = a_thread->ParamString(0, "");
+    int running = 0;
+    if (name && name[0]) {
+        const gmVariable rooted = machine->GetGlobals()->Get(machine, "__ss_procs");
+        if (rooted.m_type == GM_TABLE) {
+            auto* procs = (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref);
+            if (procs->Get(machine, name).m_type == GM_TABLE) running = 1;
+        }
+    }
+    a_thread->PushInt(running);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getEntityUpdateProcess(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable active = machine->GetGlobals()->Get(machine, "__ss_active");
+    if (active.m_type == GM_NULL) active = machine->GetGlobals()->Get(machine, "__ss_boot");
+    if (active.m_type != GM_NULL) a_thread->Push(active);
+    return GM_OK;
+}
+
+int GM_CDECL gm_getProcess(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    if (a_thread->GetNumParams() > 0 && a_thread->ParamType(0) != GM_STRING) {
+        const int id = (int)a_thread->ParamFloatOrInt(0, -1.0f);
+        auto matches = [&](const gmVariable& value) {
+            if (value.m_type != GM_TABLE) return false;
+            auto* table = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+            const gmVariable oid = table->Get(machine, "objectID");
+            return oid.m_type == GM_INT && oid.m_value.m_int == id;
+        };
+        for (const gmVariable& value : g_processStack) {
+            if (!matches(value)) continue;
+            a_thread->Push(value);
+            return GM_OK;
+        }
+        const char* roots[] = {"__ss_active", "__ss_boot"};
+        for (const char* key : roots) {
+            const gmVariable value = machine->GetGlobals()->Get(machine, key);
+            if (!matches(value)) continue;
+            a_thread->Push(value);
+            return GM_OK;
+        }
+    }
+    gmVariable rooted = machine->GetGlobals()->Get(machine, "__ss_procs");
+    if (rooted.m_type != GM_TABLE) return GM_OK;
+    auto* procs = (gmTableObject*)GM_MOBJECT(machine, rooted.m_value.m_ref);
+    gmVariable found = procs->Get(machine, a_thread->ParamString(0, ""));
+    if (found.m_type != GM_NULL) a_thread->Push(found);
+    return GM_OK;
+}
+
+int GM_CDECL gm_loadXml(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    const char* path = a_thread->ParamString(0, "");
+    if (!g_vfs) {
+        a_thread->PushTable(machine->AllocTableObject());
+        return GM_OK;
+    }
+    const auto text = g_vfs->readText(path);
+    if (!text) {
+        machine->GetLog().LogEntry("missing xml %s", path);
+        a_thread->PushTable(machine->AllocTableObject());
+        return GM_OK;
+    }
+    XmlP parser{*text, 0};
+    a_thread->PushTable(parseXmlChildren(machine, parser));
+    return GM_OK;
+}
+
+gmTableObject* thisTable(gmThread* a_thread) {
+    const gmVariable* self = a_thread->GetThis();
+    if (!self || self->m_type != GM_TABLE) return nullptr;
+    return (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), self->m_value.m_ref);
+}
+
+gmTableObject* itemsTable(gmThread* a_thread, gmTableObject* self) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable items = self->Get(machine, "items");
+    if (items.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(machine, items.m_value.m_ref);
+    gmTableObject* created = machine->AllocTableObject();
+    self->Set(machine, "items", gmVariable(created));
+    return created;
+}
+
+void appendItem(gmThread* a_thread, gmTableObject* self, gmTableObject* item) {
+    gmTableObject* items = itemsTable(a_thread, self);
+    items->Set(a_thread->GetMachine(), items->Count(), gmVariable(item));
+}
+
+void bindMethod(gmMachine* machine, gmTableObject* table, const char* name, gmCFunction fn) {
+    gmFunctionObject* func = machine->AllocFunctionObject(fn);
+    table->Set(machine, name, gmVariable(func));
+}
+
+int GM_CDECL gm_shapeReset(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    self->Set(machine, "items", gmVariable(machine->AllocTableObject()));
+    self->Set(machine, "sensor", gmVariable(0));
+    self->Set(machine, "mass", gmVariable(1.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeAddCircle(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* item = machine->AllocTableObject();
+    item->Set(machine, "box", gmVariable(0));
+    item->Set(machine, "r", gmVariable(a_thread->ParamFloatOrInt(0, 0.0f)));
+    item->Set(machine, "x", gmVariable(a_thread->ParamFloatOrInt(1, 0.0f)));
+    item->Set(machine, "y", gmVariable(a_thread->ParamFloatOrInt(2, 0.0f)));
+    appendItem(a_thread, self, item);
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeAddBox(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* item = machine->AllocTableObject();
+    item->Set(machine, "box", gmVariable(1));
+    item->Set(machine, "w", gmVariable(a_thread->ParamFloatOrInt(0, 0.0f)));
+    item->Set(machine, "h", gmVariable(a_thread->ParamFloatOrInt(1, 0.0f)));
+    item->Set(machine, "x", gmVariable(a_thread->ParamFloatOrInt(2, 0.0f)));
+    item->Set(machine, "y", gmVariable(a_thread->ParamFloatOrInt(3, 0.0f)));
+    item->Set(machine, "rot", gmVariable(a_thread->ParamFloatOrInt(4, 0.0f)));
+    appendItem(a_thread, self, item);
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeAddPolygon(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmTableObject* points = a_thread->ParamTable(0);
+    if (!self || !points) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* item = machine->AllocTableObject();
+    item->Set(machine, "poly", gmVariable(points));
+    item->Set(machine, "count", gmVariable((int)a_thread->ParamFloatOrInt(1, 0.0f)));
+    appendItem(a_thread, self, item);
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeSetIsSensor(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    const int flag = a_thread->ParamFloatOrInt(0, 0.0f) != 0.0f ? 1 : 0;
+    self->Set(a_thread->GetMachine(), "sensor", gmVariable(flag));
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeSetMass(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    self->Set(a_thread->GetMachine(), "mass", gmVariable(a_thread->ParamFloatOrInt(0, 1.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeSetCollisionCategory(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    self->Set(a_thread->GetMachine(), "category", gmVariable((int)a_thread->ParamFloatOrInt(0, 1.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_shapeDef(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* table = machine->AllocTableObject();
+    table->Set(machine, "items", gmVariable(machine->AllocTableObject()));
+    table->Set(machine, "sensor", gmVariable(0));
+    table->Set(machine, "mass", gmVariable(1.0f));
+    table->Set(machine, "category", gmVariable(1));
+    bindMethod(machine, table, "reset", gm_shapeReset);
+    bindMethod(machine, table, "addCircle", gm_shapeAddCircle);
+    bindMethod(machine, table, "addBox", gm_shapeAddBox);
+    bindMethod(machine, table, "addPolygon", gm_shapeAddPolygon);
+    bindMethod(machine, table, "setIsSensor", gm_shapeSetIsSensor);
+    bindMethod(machine, table, "setMass", gm_shapeSetMass);
+    bindMethod(machine, table, "setCollisionCategory", gm_shapeSetCollisionCategory);
+    a_thread->PushTable(table);
+    return GM_OK;
+}
+
+float fieldFloat(gmTableObject* table, gmMachine* machine, const char* key, float fallback) {
+    gmVariable value = table->Get(machine, key);
+    if (value.m_type == GM_FLOAT) return value.m_value.m_float;
+    if (value.m_type == GM_INT) return (float)value.m_value.m_int;
+    return fallback;
+}
+
+void setFloatField(gmTableObject* table, gmMachine* machine, const char* key, float value) {
+    table->Set(machine, key, gmVariable(value));
+}
+
+int GM_CDECL gm_vecNormalized(gmThread* a_thread);
+int GM_CDECL gm_vecLeftNormal(gmThread* a_thread);
+int GM_CDECL gm_vecRightNormal(gmThread* a_thread);
+int GM_CDECL gm_vecToPoint(gmThread* a_thread);
+int GM_CDECL gm_vecToPointNormalized(gmThread* a_thread);
+int GM_CDECL gm_vecLength(gmThread* a_thread);
+int GM_CDECL gm_vecDistance(gmThread* a_thread);
+int GM_CDECL gm_vecProject(gmThread* a_thread);
+
+gmVariable makeVecLite(gmMachine* machine, float x, float y) {
+    gmTableObject* vector = machine->AllocTableObject();
+    vector->Set(machine, "x", gmVariable(x));
+    vector->Set(machine, "y", gmVariable(y));
+    return gmVariable(vector);
+}
+
+gmVariable makeVec(gmMachine* machine, float x, float y) {
+    gmTableObject* vector = machine->AllocTableObject();
+    setFloatField(vector, machine, "x", x);
+    setFloatField(vector, machine, "y", y);
+    bindMethod(machine, vector, "getNormalized", gm_vecNormalized);
+    bindMethod(machine, vector, "getLeftNormal", gm_vecLeftNormal);
+    bindMethod(machine, vector, "getRightNormal", gm_vecRightNormal);
+    bindMethod(machine, vector, "getVectorToPoint", gm_vecToPoint);
+    bindMethod(machine, vector, "getVectorToPointNormalized", gm_vecToPointNormalized);
+    bindMethod(machine, vector, "length", gm_vecLength);
+    bindMethod(machine, vector, "distance", gm_vecDistance);
+    bindMethod(machine, vector, "scalarProjectOnto", gm_vecProject);
+    return gmVariable(vector);
+}
+
+int GM_CDECL gm_vecProject(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    float sx = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    float sy = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    float ox = 0.0f, oy = 0.0f;
+    paramVec(a_thread, 0, ox, oy);
+    const float olen = std::hypot(ox, oy);
+    const float along = olen > 1.0e-6f ? (sx * ox + sy * oy) / olen : 0.0f;
+    a_thread->PushFloat(along);
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecNormalized(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    const float len = std::hypot(x, y);
+    if (len > 1e-8f) {
+        x /= len;
+        y /= len;
+    }
+    a_thread->Push(makeVec(machine, x, y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecLeftNormal(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, -y, x));
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecRightNormal(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, y, -x));
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecToPoint(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    float ox = 0, oy = 0;
+    paramVec(a_thread, 0, ox, oy);
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->Push(makeVec(machine, ox - x, oy - y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecToPointNormalized(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    float ox = 0, oy = 0;
+    paramVec(a_thread, 0, ox, oy);
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    float dx = ox - x, dy = oy - y;
+    const float len = std::hypot(dx, dy);
+    if (len > 1e-8f) {
+        dx /= len;
+        dy /= len;
+    } else {
+        dx = dy = 0;
+    }
+    a_thread->Push(makeVec(machine, dx, dy));
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecLength(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->PushFloat(std::hypot(x, y));
+    return GM_OK;
+}
+
+int GM_CDECL gm_vecDistance(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmMachine* machine = a_thread->GetMachine();
+    float ox = 0.0f, oy = 0.0f;
+    paramVec(a_thread, 0, ox, oy);
+    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    a_thread->PushFloat(std::hypot(ox - x, oy - y));
+    return GM_OK;
+}
+
+float expDecay(float rate, float dt) {
+    float x = -rate * dt;
+    if (x < -40.0f) x = -40.0f;
+    return std::exp(x);
+}
+
+int GM_CDECL gm_expDecay(gmThread* a_thread) {
+    a_thread->PushFloat(expDecay(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_expDecayRev(gmThread* a_thread) {
+    a_thread->PushFloat(1.0f - expDecay(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_inRange(gmThread* a_thread) {
+    float value = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float lo = a_thread->ParamFloatOrInt(1, 0.0f);
+    const float hi = a_thread->ParamFloatOrInt(2, 0.0f);
+    if (value < lo) value = lo;
+    if (value > hi) value = hi;
+    a_thread->PushFloat(value);
+    return GM_OK;
+}
+
+int GM_CDECL gm_percentageInRange(gmThread* a_thread) {
+    const float value = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float lo = a_thread->ParamFloatOrInt(1, 0.0f);
+    const float hi = a_thread->ParamFloatOrInt(2, 1.0f);
+    const float span = hi - lo;
+    a_thread->PushFloat(std::fabs(span) < 1.0e-8f ? 0.0f : (value - lo) / span);
+    return GM_OK;
+}
+
+int GM_CDECL gm_angleRad(gmThread* a_thread) {
+    float x = 1.0f, y = 0.0f;
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
+        gmTableObject* vector = a_thread->ParamTable(0);
+        gmMachine* machine = a_thread->GetMachine();
+        x = fieldFloat(vector, machine, "x", 1.0f);
+        y = fieldFloat(vector, machine, "y", 0.0f);
+    }
+    a_thread->PushFloat(std::atan2(y, x));
+    return GM_OK;
+}
+
+int GM_CDECL gm_signedAngleDistance(gmThread* a_thread) {
+    const float from = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float to = a_thread->ParamFloatOrInt(1, 0.0f);
+    float delta = std::fmod(to - from, 6.2831853f);
+    if (delta > 3.14159265f) delta -= 6.2831853f;
+    if (delta < -3.14159265f) delta += 6.2831853f;
+    a_thread->PushFloat(delta);
+    return GM_OK;
+}
+
+int GM_CDECL gm_closestPointOnLine(gmThread* a_thread) {
+    float ox = 0.0f, oy = 0.0f, dx = 1.0f, dy = 0.0f, px = 0.0f, py = 0.0f;
+    paramVec(a_thread, 0, ox, oy);
+    if (a_thread->GetNumParams() > 1) paramVec(a_thread, 1, dx, dy);
+    if (a_thread->GetNumParams() > 2) paramVec(a_thread, 2, px, py);
+    const float dd = dx * dx + dy * dy;
+    const float t = dd == 0.0f ? 0.0f : ((px - ox) * dx + (py - oy) * dy) / dd;
+    a_thread->Push(makeVec(a_thread->GetMachine(), ox + dx * t, oy + dy * t));
+    return GM_OK;
+}
+
+int GM_CDECL gm_radiansBetween(gmThread* a_thread) {
+    float ax = 1.0f, ay = 0.0f, bx = 1.0f, by = 0.0f;
+    paramVec(a_thread, 0, ax, ay);
+    if (a_thread->GetNumParams() > 1) paramVec(a_thread, 1, bx, by);
+    const float la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+    if (la < 1e-6f || lb < 1e-6f) {
+        a_thread->PushFloat(0.0f);
+        return GM_OK;
+    }
+    float c = (ax * bx + ay * by) / (la * lb);
+    if (c < -1.0f) c = -1.0f;
+    if (c > 1.0f) c = 1.0f;
+    a_thread->PushFloat(std::acos(c));
+    return GM_OK;
+}
+
+int GM_CDECL gm_rotateVec(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    float x = 0.0f, y = 0.0f;
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
+        gmTableObject* vector = a_thread->ParamTable(0);
+        x = fieldFloat(vector, machine, "x", 0.0f);
+        y = fieldFloat(vector, machine, "y", 0.0f);
+    }
+    const float angle = a_thread->ParamFloatOrInt(1, 0.0f);
+    const float co = std::cos(angle), si = std::sin(angle);
+    a_thread->Push(makeVec(machine, x * co - y * si, x * si + y * co));
+    return GM_OK;
+}
+
+bool asNum(const gmVariable& value, float& out) {
+    if (value.m_type == GM_FLOAT) {
+        out = value.m_value.m_float;
+        return true;
+    }
+    if (value.m_type == GM_INT) {
+        out = (float)value.m_value.m_int;
+        return true;
+    }
+    return false;
+}
+
+gmVariable walkDirFromContact(gmMachine* machine) {
+    float nx = 0.0f;
+    float ny = 1.0f;
+    if (!g_playerContacts.empty()) {
+        nx = g_playerContacts[0].nx;
+        ny = g_playerContacts[0].ny;
+    }
+    float x = -ny;
+    float y = nx;
+    const float len = std::hypot(x, y);
+    if (len > 1.0e-5f) {
+        x /= len;
+        y /= len;
+    }
+    return makeVec(machine, x, y);
+}
+
+bool vecXY(gmMachine* machine, const gmVariable& value, float& x, float& y) {
+    if (value.m_type != GM_TABLE) return false;
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+    return asNum(table->Get(machine, "x"), x) && asNum(table->Get(machine, "y"), y);
+}
+
+void GM_CDECL opTableGetDot(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, ops[0].m_value.m_ref);
+    gmVariable found = table->Get(ops[1]);
+    if (found.m_type == GM_NULL && ops[1].m_type == GM_STRING) {
+        const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
+        if (key) found = table->Get(machine, key);
+    }
+    if (found.m_type == GM_NULL) {
+        gmVariable behavior = table->Get(machine, "__behavior");
+        if (behavior.m_type == GM_TABLE) {
+            auto* other = (gmTableObject*)GM_MOBJECT(machine, behavior.m_value.m_ref);
+            found = other->Get(ops[1]);
+            if (found.m_type == GM_NULL && ops[1].m_type == GM_STRING) {
+                const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
+                if (key) found = other->Get(machine, key);
+            }
+        }
+    }
+    if (found.m_type == GM_NULL) {
+        gmTableObject* behavior = behaviorForEntityShell(machine, table);
+        if (behavior && behavior != table) {
+            found = behavior->Get(ops[1]);
+            if (found.m_type == GM_NULL && ops[1].m_type == GM_STRING) {
+                const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
+                if (key) found = behavior->Get(machine, key);
+            }
+        }
+    }
+    if (ops[1].m_type == GM_STRING) {
+        const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
+        if (key && found.m_type == GM_TABLE && !std::strcmp(key, "loadingScreen"))
+            healLoadingScreenTable(*machine, (gmTableObject*)GM_MOBJECT(machine, found.m_value.m_ref));
+        if (key && isLoadingScreenTable(machine, table)) {
+            if (found.m_type == GM_NULL && (!std::strcmp(key, "texture") || !std::strcmp(key, "textureDimensions") ||
+                                            !std::strcmp(key, "barDimensions"))) {
+                healLoadingScreenTable(*machine, table);
+                found = table->Get(machine, key);
+            }
+            if (found.m_type == GM_NULL &&
+                (!std::strcmp(key, "textureDimensions") || !std::strcmp(key, "barDimensions"))) {
+                float w = 512.0f, h = 256.0f;
+                if (!std::strcmp(key, "barDimensions")) {
+                    w = 400.0f;
+                    h = 32.0f;
+                }
+                const float aspect = 16.0f / 9.0f;
+                found = makeVecLite(machine, w / 1280.0f * aspect, h / 720.0f);
+                table->Set(machine, key, found);
+            } else if (found.m_type == GM_NULL && (!std::strcmp(key, "x") || !std::strcmp(key, "y"))) {
+                gmVariable alt = table->Get(machine, key[0] == 'x' ? "w" : "h");
+                if (alt.m_type == GM_FLOAT || alt.m_type == GM_INT) found = alt;
+            }
+        }
+    }
+    if (found.m_type == GM_NULL && ops[1].m_type == GM_STRING) {
+        const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
+        if (key && !std::strcmp(key, "gameProcess")) {
+            const gmVariable main = levelMain(machine);
+            if (main.m_type == GM_TABLE && (gmTableObject*)GM_MOBJECT(machine, main.m_value.m_ref) != table) found = main;
+        }
+    }
+    if (found.m_type == GM_STRING && ops[1].m_type == GM_STRING) {
+        const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
+        // Sticky walk direction has to be a vector. A string here aborts the hang update.
+        if (key && !std::strcmp(key, "bestWalkDir")) {
+            found = walkDirFromContact(machine);
+            table->Set(machine, key, found);
+        }
+    }
+    ops[0] = found;
+}
+
+void GM_CDECL opTableSetDot(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    if (ops[0].m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, ops[0].m_value.m_ref);
+    gmVariable value = ops[1];
+    if (value.m_type == GM_STRING && ops[2].m_type == GM_STRING) {
+        const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[2].m_value.m_ref))->GetString();
+        if (key && !std::strcmp(key, "bestWalkDir")) value = walkDirFromContact(machine);
+    }
+    table->Set(machine, ops[2], value);
+    gmTableObject* behavior = behaviorForEntityShell(machine, table);
+    if (!behavior || behavior == table) return;
+    gmVariable existing = behavior->Get(ops[2]);
+    if (existing.m_type == GM_FUNCTION) return;
+    behavior->Set(machine, ops[2], value);
+}
+
+void GM_CDECL opTableAdd(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    float ax, ay, bx, by;
+    if (!vecXY(machine, ops[0], ax, ay) || !vecXY(machine, ops[1], bx, by)) {
+        ops[0].Nullify();
+        return;
+    }
+    ops[0] = makeVec(machine, ax + bx, ay + by);
+}
+
+void GM_CDECL opTableSub(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    float ax, ay, bx, by;
+    if (!vecXY(machine, ops[0], ax, ay) || !vecXY(machine, ops[1], bx, by)) {
+        ops[0].Nullify();
+        return;
+    }
+    ops[0] = makeVec(machine, ax - bx, ay - by);
+}
+
+void GM_CDECL opTableMul(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    float x, y, scale;
+    if (vecXY(machine, ops[0], x, y) && asNum(ops[1], scale)) ops[0] = makeVec(machine, x * scale, y * scale);
+    else if (asNum(ops[0], scale) && vecXY(machine, ops[1], x, y)) ops[0] = makeVec(machine, x * scale, y * scale);
+    else ops[0].Nullify();
+}
+
+void GM_CDECL opStringMul(gmThread* a_thread, gmVariable* ops) {
+    // A hang walk direction can arrive as a string. Scaling it must not abort the update.
+    gmMachine* machine = a_thread->GetMachine();
+    float scale = 0.0f;
+    if (ops[0].m_type == GM_STRING) asNum(ops[1], scale);
+    else asNum(ops[0], scale);
+    (void)scale;
+    ops[0] = makeVec(machine, 0.0f, 0.0f);
+}
+
+void GM_CDECL opTableDiv(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    float x, y, scale;
+    if (!vecXY(machine, ops[0], x, y) || !asNum(ops[1], scale) || scale == 0.0f) {
+        ops[0].Nullify();
+        return;
+    }
+    ops[0] = makeVec(machine, x / scale, y / scale);
+}
+
+void GM_CDECL opTableNeg(gmThread* a_thread, gmVariable* ops) {
+    gmMachine* machine = a_thread->GetMachine();
+    float x, y;
+    if (!vecXY(machine, ops[0], x, y)) {
+        ops[0].Nullify();
+        return;
+    }
+    ops[0] = makeVec(machine, -x, -y);
+}
+
+bool pickNum(gmTableObject* table, gmMachine* machine, const char* key, float& out) {
+    return table && asNum(table->Get(machine, key), out);
+}
+
+void ensureGlobalVertexBuffers(gmMachine& machine) {
+    const char* names[] = {"g_GroundResizeNoRotate_tmpVerts", "g_TriangleGround_tmpVerts"};
+    for (const char* name : names) {
+        gmVariable existing = machine.GetGlobals()->Get(&machine, name);
+        if (existing.m_type != GM_TABLE)
+            machine.GetGlobals()->Set(&machine, name, gmVariable(machine.AllocTableObject()));
+    }
+}
+
+int fillVerts(gmThread* a_thread, bool triangle) {
+    gmMachine* machine = a_thread->GetMachine();
+    if (a_thread->GetNumParams() < 2 || a_thread->ParamType(0) != GM_TABLE || a_thread->ParamType(1) != GM_TABLE) return GM_OK;
+    gmTableObject* dest = a_thread->ParamTable(0);
+    gmTableObject* body = a_thread->ParamTable(1);
+    if (!dest || !body) return GM_OK;
+    if (((gmObject*)dest)->GetType() != GM_TABLE || ((gmObject*)body)->GetType() != GM_TABLE) return GM_OK;
+    gmVariable cdVar = body->Get(machine, "configureData");
+    gmTableObject* cd = cdVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, cdVar.m_value.m_ref) : nullptr;
+    auto pick = [&](const char* key, float& out) {
+        return pickNum(body, machine, key, out) || pickNum(cd, machine, key, out);
+    };
+    float ax, ay, bx, by, cx, cy, dx = 0.0f, dy = 0.0f;
+    if (!pick("ax", ax) || !pick("ay", ay) || !pick("bx", bx) || !pick("by", by) || !pick("cx", cx) || !pick("cy", cy))
+        return GM_OK;
+    const bool hasD = !triangle && pick("dx", dx) && pick("dy", dy);
+    float px = 0.0f, py = 0.0f;
+    pickNum(cd, machine, "posX", px);
+    pickNum(cd, machine, "posY", py);
+    std::vector<std::pair<float, float>> pts = {{px + ax, py + ay}, {px + bx, py + by}, {px + cx, py + cy}};
+    if (hasD) pts.push_back({px + dx, py + dy});
+    const float dist = a_thread->ParamFloatOrInt(2, 0.0f);
+    if (std::fabs(dist) > 1e-8f && pts.size() >= 3) {
+        auto unit = [](float x, float y) {
+            const float len = std::hypot(x, y);
+            if (len < 1e-8f) return std::pair<float, float>{0.0f, 0.0f};
+            return std::pair<float, float>{x / len, y / len};
+        };
+        std::vector<std::pair<float, float>> inset;
+        const int n = (int)pts.size();
+        for (int i = 0; i < n; ++i) {
+            auto prev = pts[(i + n - 1) % n];
+            auto next = pts[(i + 1) % n];
+            auto cur = pts[i];
+            auto tn = unit(next.first - cur.first, next.second - cur.second);
+            auto tp = unit(prev.first - cur.first, prev.second - cur.second);
+            inset.push_back({cur.first + (tn.first + tp.first) * dist, cur.second + (tn.second + tp.second) * dist});
+        }
+        pts.swap(inset);
+    }
+    const int prevCount = dest->Count();
+    for (size_t i = 0; i < pts.size(); ++i)
+        dest->Set(machine, (int)i, makeVecLite(machine, pts[i].first, pts[i].second));
+    for (int i = (int)pts.size(); i < prevCount; ++i) dest->Set(machine, i, gmVariable());
+    return GM_OK;
+}
+
+int GM_CDECL gm_fillVerts(gmThread* a_thread) { return fillVerts(a_thread, false); }
+
+int GM_CDECL gm_fillTriVerts(gmThread* a_thread) { return fillVerts(a_thread, true); }
+
+int GM_CDECL gm_vector2D(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    float x = 0.0f;
+    float y = 0.0f;
+    if (a_thread->GetNumParams() == 1 && a_thread->ParamType(0) == GM_TABLE) {
+        gmTableObject* table = a_thread->ParamTable(0);
+        x = fieldFloat(table, machine, "x", 0.0f);
+        y = fieldFloat(table, machine, "y", 0.0f);
+    } else if (a_thread->GetNumParams() == 1) {
+        const float angle = a_thread->ParamFloatOrInt(0, 0.0f);
+        x = std::cos(angle);
+        y = std::sin(angle);
+    } else {
+        x = a_thread->ParamFloatOrInt(0, 0.0f);
+        y = a_thread->ParamFloatOrInt(1, 0.0f);
+    }
+    a_thread->Push(makeVec(machine, x, y));
+    return GM_OK;
+}
+
+gmTableObject* videoList(gmMachine* machine) {
+    gmVariable video = machine->GetGlobals()->Get(machine, "Video");
+    if (video.m_type != GM_TABLE) return nullptr;
+    return (gmTableObject*)GM_MOBJECT(machine, video.m_value.m_ref);
+}
+
+void emitQuad(gmTableObject* list, float x1, float y1, float x2, float y2) {
+    emitTri(list, x1, y1, x2, y1, x2, y2);
+    emitTri(list, x1, y1, x2, y2, x1, y2);
+}
+
+int GM_CDECL gm_isNull(gmThread* a_thread) {
+    int null = 1;
+    if (a_thread->GetNumParams() > 0) null = a_thread->Param(0).m_type == GM_NULL ? 1 : 0;
+    a_thread->PushInt(null);
+    return GM_OK;
+}
+
+int GM_CDECL gm_printInfo(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* info = machine->AllocTableObject();
+    info->Set(machine, "left", gmVariable(0.0f));
+    info->Set(machine, "right", gmVariable(4.0f));
+    info->Set(machine, "top", gmVariable(0.0f));
+    info->Set(machine, "bottom", gmVariable(0.0f));
+    info->Set(machine, "shouldDraw", gmVariable(1));
+    a_thread->PushTable(info);
+    return GM_OK;
+}
+
+struct HostGlyph {
+    float w = 0.4f;
+    float h = 0.8f;
+    float adv = 0.5f;
+    float bx = 0;
+    float yo = 0;
+    float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+};
+
+struct HostFont {
+    int tex = 0;
+    int imgW = 1;
+    int imgH = 1;
+    float pixels = 64;
+    std::unordered_map<int, HostGlyph> glyphs;
+};
+
+HostFont g_font;
+bool g_fontLoaded = false;
+
+void loadHostFontTtf(const std::string& path) {
+    if (!g_vfs || !g_draw || !g_draw->ready()) return;
+    const auto bytes = g_vfs->read(path);
+    if (!bytes) return;
+    FT_Library library = nullptr;
+    if (FT_Init_FreeType(&library)) return;
+    FT_Face face = nullptr;
+    if (FT_New_Memory_Face(library, bytes->data(), (FT_Long)bytes->size(), 0, &face)) {
+        FT_Done_FreeType(library);
+        return;
+    }
+    const int px = 64;
+    const int atlas = 1024;
+    FT_Set_Pixel_Sizes(face, 0, px);
+    std::vector<uint8_t> rgba((size_t)atlas * atlas * 4, 0);
+    int penX = 2, penY = 2, rowH = 0;
+    g_font.glyphs.clear();
+    g_font.pixels = (float)px;
+    g_font.imgW = atlas;
+    g_font.imgH = atlas;
+    for (int code = 32; code < 127; ++code) {
+        if (FT_Load_Char(face, code, FT_LOAD_RENDER)) continue;
+        FT_GlyphSlot slot = face->glyph;
+        const int w = (int)slot->bitmap.width;
+        const int h = (int)slot->bitmap.rows;
+        if (penX + w + 2 > atlas) {
+            penX = 2;
+            penY += rowH + 2;
+            rowH = 0;
+        }
+        if (penY + h + 2 > atlas) break;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const uint8_t a = slot->bitmap.buffer[y * slot->bitmap.pitch + x];
+                const size_t di = (size_t)((penY + y) * atlas + (penX + x)) * 4;
+                rgba[di] = rgba[di + 1] = rgba[di + 2] = 255;
+                rgba[di + 3] = a;
+            }
+        }
+        HostGlyph g;
+        g.u0 = penX / (float)atlas;
+        g.v0 = penY / (float)atlas;
+        g.u1 = (penX + w) / (float)atlas;
+        g.v1 = (penY + h) / (float)atlas;
+        g.w = w / (float)px;
+        g.h = h / (float)px;
+        g.adv = (slot->advance.x / 64.f) / px;
+        g.bx = slot->bitmap_left / (float)px;
+        g.yo = (slot->bitmap_top - h) / (float)px;
+        g_font.glyphs[code] = g;
+        penX += w + 2;
+        rowH = std::max(rowH, h);
+    }
+    g_font.tex = g_draw->upload(rgba.data(), atlas, atlas);
+    FT_Done_Face(face);
+    FT_Done_FreeType(library);
+}
+
+void ensureHostFont() {
+    if (g_fontLoaded) return;
+    g_fontLoaded = true;
+    loadHostFontTtf("courierFont.ttf");
+}
+
+int GM_CDECL gm_setNormalFont(gmThread*) {
+    ensureHostFont();
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlSetOrderLast(gmThread*) { return GM_OK; }
+
+float glyphAdvance(unsigned char ch, float size) {
+    const auto it = g_font.glyphs.find((int)ch);
+    if (it == g_font.glyphs.end()) return 0.0f;
+    return it->second.adv * size;
+}
+
+int iconTexture(const std::string& name) {
+    static std::unordered_map<std::string, int> cache;
+    const auto found = cache.find(name);
+    if (found != cache.end()) return found->second;
+    const int id = textureId("Platformer/extFont/" + name + ".png");
+    cache[name] = id;
+    return id;
+}
+
+bool iconTokenAt(const std::string& text, size_t i, std::string& name, size_t& end) {
+    if (i >= text.size() || text[i] != '{') return false;
+    const size_t close = text.find('}', i + 1);
+    if (close == std::string::npos || close - i > 16) return false;
+    name = text.substr(i + 1, close - i - 1);
+    if (name.empty()) return false;
+    for (char c : name)
+        if (c < 'A' || (c > 'Z' && c < 'a') || c > 'z') return false;
+    if (iconTexture(name) <= 0) return false;
+    end = close + 1;
+    return true;
+}
+
+float lineWidth(const std::string& line, float size) {
+    float w = 0;
+    for (size_t i = 0; i < line.size();) {
+        std::string name;
+        size_t end = 0;
+        if (iconTokenAt(line, i, name, end)) {
+            w += size;
+            i = end;
+            continue;
+        }
+        w += glyphAdvance((unsigned char)line[i], size);
+        ++i;
+    }
+    return w;
+}
+
+int GM_CDECL gm_dlPrint(gmThread* a_thread) {
+    gmTableObject* list = thisTable(a_thread);
+    if (!list) return GM_OK;
+    ensureHostFont();
+    const int params = a_thread->GetNumParams();
+    bool boxed = params >= 5 && a_thread->Param(4).m_type == GM_STRING;
+    float left = 0, right = 0, boxBottom = 0, boxTop = 0, x = 0, y = 0;
+    std::string text;
+    float size = 0.04f;
+    int align = 0;
+    if (boxed) {
+        left = a_thread->ParamFloatOrInt(0, 0.0f);
+        right = a_thread->ParamFloatOrInt(1, 0.0f);
+        boxBottom = a_thread->ParamFloatOrInt(2, 0.0f);
+        boxTop = a_thread->ParamFloatOrInt(3, 0.0f);
+        text = a_thread->ParamString(4, "");
+        if (params > 5 && a_thread->Param(5).m_type != GM_TABLE) size = a_thread->ParamFloatOrInt(5, 0.04f);
+        if (params > 6 && a_thread->Param(6).m_type != GM_TABLE) align = (int)a_thread->ParamFloatOrInt(6, 0);
+    } else {
+        x = a_thread->ParamFloatOrInt(0, 0.0f);
+        y = a_thread->ParamFloatOrInt(1, 0.0f);
+        size_t ti = 2;
+        while (ti < (size_t)params && a_thread->Param((int)ti).m_type != GM_STRING) ++ti;
+        if (ti < (size_t)params) text = a_thread->ParamString((int)ti, "");
+        if (ti + 1 < (size_t)params && a_thread->Param((int)ti + 1).m_type != GM_TABLE)
+            size = a_thread->ParamFloatOrInt((int)ti + 1, 0.04f);
+        if (ti + 2 < (size_t)params && a_thread->Param((int)ti + 2).m_type != GM_TABLE)
+            align = (int)a_thread->ParamFloatOrInt((int)ti + 2, 0);
+    }
+    expandPlatformTokens(text);
+    gmTableObject* info = nullptr;
+    if (params > 0 && a_thread->Param(params - 1).m_type == GM_TABLE)
+        info = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), a_thread->Param(params - 1).m_value.m_ref);
+    bool drawText = true;
+    if (info) {
+        gmVariable sd = info->Get(a_thread->GetMachine(), "shouldDraw");
+        if (sd.m_type == GM_INT && !sd.m_value.m_int) drawText = false;
+        if (sd.m_type == GM_FLOAT && sd.m_value.m_float == 0.0f) drawText = false;
+    }
+    std::vector<std::string> lines;
+    const float maxW = boxed ? right - left : 0.0f;
+    auto pushWrapped = [&](const std::string& para) {
+        if (maxW <= size || para.empty()) {
+            lines.push_back(para);
+            return;
+        }
+        std::string cur;
+        float w = 0;
+        auto flush = [&] {
+            lines.push_back(cur);
+            cur.clear();
+            w = 0;
+        };
+        size_t i = 0;
+        while (i < para.size()) {
+            size_t j = para.find(' ', i);
+            if (j == std::string::npos) j = para.size();
+            const std::string word = para.substr(i, j - i);
+            const float ww = lineWidth(word, size);
+            if (!cur.empty() && w + ww > maxW) flush();
+            cur += word;
+            w += ww;
+            if (j < para.size()) {
+                cur.push_back(' ');
+                w += glyphAdvance(' ', size);
+                i = j + 1;
+            } else
+                i = j;
+        }
+        if (!cur.empty() || lines.empty()) lines.push_back(cur);
+    };
+    for (size_t at = 0; at <= text.size();) {
+        const size_t br = text.find("^^", at);
+        if (br == std::string::npos) {
+            pushWrapped(text.substr(at));
+            break;
+        }
+        pushWrapped(text.substr(at, br - at));
+        at = br + 2;
+    }
+    if (lines.empty()) lines.push_back("");
+    const int nlines = (int)lines.size();
+    float widest = 0;
+    for (auto& ln : lines) widest = std::max(widest, lineWidth(ln, size));
+    const float blockTop = boxed ? (boxTop == 0 && boxBottom == 0 ? nlines * size : boxTop) : y + size;
+    const float anchor = boxed ? (left + right) * 0.5f : x;
+    float pen0 = boxed ? left : x;
+    if (!boxed && align == 1) pen0 = x - widest * 0.5f;
+    if (!boxed && align == 2) pen0 = x - widest;
+    if (info) {
+        gmMachine* machine = a_thread->GetMachine();
+        info->Set(machine, "left", gmVariable(pen0));
+        info->Set(machine, "right", gmVariable(pen0 + widest));
+        info->Set(machine, "bottom", gmVariable(blockTop - nlines * size));
+        info->Set(machine, "top", gmVariable(blockTop));
+        info->Set(machine, "numLines", gmVariable(nlines));
+    }
+    if (!drawText || g_font.tex <= 0) {
+        a_thread->PushFloat(size);
+        return GM_OK;
+    }
+    if (!text.empty()) ++g_textPrints;
+    for (int li = 0; li < nlines; ++li) {
+        const float baseline = boxed ? blockTop - (li + 1) * size : y - li * size;
+        const float lineW = lineWidth(lines[(size_t)li], size);
+        float pen = boxed ? (align == 1 ? anchor - lineW * 0.5f : align == 2 ? right - lineW : left) : pen0;
+        if (!boxed && align == 1) pen = x - lineW * 0.5f;
+        if (!boxed && align == 2) pen = x - lineW;
+        const std::string& line = lines[(size_t)li];
+        for (size_t i = 0; i < line.size();) {
+            std::string name;
+            size_t end = 0;
+            if (iconTokenAt(line, i, name, end)) {
+                const int icon = iconTexture(name);
+                emitTexTri(list, icon, pen, baseline, 0, 1, pen + size, baseline, 1, 1, pen + size, baseline + size, 1, 0);
+                emitTexTri(list, icon, pen, baseline, 0, 1, pen + size, baseline + size, 1, 0, pen, baseline + size, 0, 0);
+                pen += size;
+                i = end;
+                continue;
+            }
+            const unsigned char ch = (unsigned char)line[i++];
+            const auto it = g_font.glyphs.find((int)ch);
+            if (it == g_font.glyphs.end()) continue;
+            const HostGlyph& g = it->second;
+            const float gx = pen + g.bx * size;
+            const float gy = baseline + g.yo * size;
+            const float gw = g.w * size;
+            const float gh = g.h * size;
+            emitTexTri(list, g_font.tex, gx, gy, g.u0, g.v1, gx + gw, gy, g.u1, g.v1, gx + gw, gy + gh, g.u1, g.v0);
+            emitTexTri(list, g_font.tex, gx, gy, g.u0, g.v1, gx + gw, gy + gh, g.u1, g.v0, gx, gy + gh, g.u0, g.v0);
+            pen += g.adv * size;
+        }
+    }
+    a_thread->PushFloat(size);
+    return GM_OK;
+}
+
+gmVariable rectShape(gmMachine* machine, float x1, float y1, float x2, float y2, int type) {
+    gmTableObject* shape = machine->AllocTableObject();
+    gmTableObject* points = machine->AllocTableObject();
+    const float xs[4] = {x1, x2, x2, x1};
+    const float ys[4] = {y1, y1, y2, y2};
+    for (int i = 0; i < 4; ++i) {
+        gmTableObject* point = machine->AllocTableObject();
+        point->Set(machine, "x", gmVariable(xs[i]));
+        point->Set(machine, "y", gmVariable(ys[i]));
+        points->Set(machine, i, gmVariable(point));
+    }
+    shape->Set(machine, "type", gmVariable(type));
+    shape->Set(machine, "points", gmVariable(points));
+    return gmVariable(shape);
+}
+
+int GM_CDECL gm_drawRect(gmThread* a_thread) {
+    a_thread->Push(rectShape(a_thread->GetMachine(), a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f),
+                             a_thread->ParamFloatOrInt(2, 0.0f), a_thread->ParamFloatOrInt(3, 0.0f), 2));
+    return GM_OK;
+}
+
+int GM_CDECL gm_drawFilledRect(gmThread* a_thread) {
+    emitQuad(videoList(a_thread->GetMachine()), a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f),
+             a_thread->ParamFloatOrInt(2, 0.0f), a_thread->ParamFloatOrInt(3, 0.0f));
+    return GM_OK;
+}
+
+gmVariable roundedShape(gmMachine* machine, float x, float y, float w, float h, float curve, int quality, bool filled) {
+    if (quality < 8) quality = 32;
+    if (curve <= 0.0f) curve = 1.0f;
+    gmTableObject* points = machine->AllocTableObject();
+    int index = 0;
+    if (filled) {
+        gmTableObject* center = machine->AllocTableObject();
+        center->Set(machine, "x", gmVariable(x));
+        center->Set(machine, "y", gmVariable(y));
+        points->Set(machine, index++, gmVariable(center));
+    }
+    const float hw = w * 0.5f, hh = h * 0.5f;
+    for (int i = 0; i < quality; ++i) {
+        const float ang = 6.283185307179586f * (float)i / (float)quality;
+        auto powered = [&](float v) { return std::copysign(std::pow(std::fabs(v), curve), v); };
+        gmTableObject* point = machine->AllocTableObject();
+        point->Set(machine, "x", gmVariable(x + powered(std::cos(ang)) * hw));
+        point->Set(machine, "y", gmVariable(y + powered(std::sin(ang)) * hh));
+        points->Set(machine, index++, gmVariable(point));
+    }
+    gmTableObject* shape = machine->AllocTableObject();
+    shape->Set(machine, "points", gmVariable(points));
+    shape->Set(machine, "type", gmVariable(filled ? 5 : 2));
+    return gmVariable(shape);
+}
+
+int GM_CDECL gm_drawFilledRoundRect(gmThread* a_thread) {
+    const float curve = a_thread->ParamFloatOrInt(6, 0.07f);
+    const int quality = (int)a_thread->ParamFloatOrInt(7, 32.0f);
+    a_thread->Push(roundedShape(a_thread->GetMachine(), a_thread->ParamFloatOrInt(1, 0.0f), a_thread->ParamFloatOrInt(2, 0.0f),
+                                a_thread->ParamFloatOrInt(4, 1.0f), a_thread->ParamFloatOrInt(5, 1.0f), curve, quality, true));
+    return GM_OK;
+}
+
+int GM_CDECL gm_drawRoundRect(gmThread* a_thread) {
+    const float curve = a_thread->ParamFloatOrInt(6, 0.07f);
+    const int quality = (int)a_thread->ParamFloatOrInt(7, 32.0f);
+    a_thread->Push(roundedShape(a_thread->GetMachine(), a_thread->ParamFloatOrInt(1, 0.0f), a_thread->ParamFloatOrInt(2, 0.0f),
+                                a_thread->ParamFloatOrInt(4, 1.0f), a_thread->ParamFloatOrInt(5, 1.0f), curve, quality, false));
+    return GM_OK;
+}
+
+int GM_CDECL gm_drawFilledRectCentered(gmThread* a_thread) {
+    const float x = a_thread->ParamFloatOrInt(0, 0.0f);
+    const float y = a_thread->ParamFloatOrInt(1, 0.0f);
+    const float w = a_thread->ParamFloatOrInt(3, 0.0f);
+    const float h = a_thread->ParamFloatOrInt(4, 0.0f);
+    emitQuad(videoList(a_thread->GetMachine()), x - w * 0.5f, y - h * 0.5f, x + w * 0.5f, y + h * 0.5f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_drawFilledPolygon(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* shape = machine->AllocTableObject();
+    gmTableObject* points = machine->AllocTableObject();
+    gmTableObject* verts = a_thread->ParamTable(0);
+    const int count = (int)a_thread->ParamFloatOrInt(1, 0.0f);
+    if (verts) {
+        for (int i = 0; i < count; ++i) {
+            gmVariable entry = verts->Get(i);
+            if (entry.m_type != GM_TABLE) continue;
+            auto* point = (gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref);
+            gmTableObject* copy = machine->AllocTableObject();
+            setFloatField(copy, machine, "x", fieldFloat(point, machine, "x", 0.0f));
+            setFloatField(copy, machine, "y", fieldFloat(point, machine, "y", 0.0f));
+            points->Set(machine, points->Count(), gmVariable(copy));
+        }
+    }
+    shape->Set(machine, "points", gmVariable(points));
+    shape->Set(machine, "type", gmVariable(5));
+    a_thread->PushTable(shape);
+    return GM_OK;
+}
+
+int GM_CDECL gm_drawFilledCircle(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    float radius = a_thread->ParamFloatOrInt(3, a_thread->ParamFloatOrInt(2, 1.0f));
+    if (radius < 0.05f) radius = 0.05f;
+    int segments = 16;
+    if (a_thread->GetNumParams() > 4) segments = (int)a_thread->ParamFloatOrInt(4, 16.0f);
+    if (segments < 3) segments = 3;
+    gmTableObject* points = machine->AllocTableObject();
+    gmTableObject* center = machine->AllocTableObject();
+    center->Set(machine, "x", gmVariable(0.0f));
+    center->Set(machine, "y", gmVariable(0.0f));
+    points->Set(machine, 0, gmVariable(center));
+    for (int i = 0; i <= segments; ++i) {
+        const float angle = (float)i / (float)segments * 6.2831853f;
+        gmTableObject* point = machine->AllocTableObject();
+        point->Set(machine, "x", gmVariable(std::cos(angle) * radius));
+        point->Set(machine, "y", gmVariable(std::sin(angle) * radius));
+        points->Set(machine, i + 1, gmVariable(point));
+    }
+    gmTableObject* shape = machine->AllocTableObject();
+    shape->Set(machine, "points", gmVariable(points));
+    shape->Set(machine, "type", gmVariable(5));
+    bindVideoShapeMethods(machine, shape);
+    a_thread->PushTable(shape);
+    return GM_OK;
+}
+
+int GM_CDECL gm_drawFilledDonut(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    const float radius = a_thread->ParamFloatOrInt(3, 0.6f);
+    const float thick = a_thread->ParamFloatOrInt(5, 0.2f);
+    float inner = radius - thick * 0.5f;
+    if (inner < 0.02f) inner = 0.02f;
+    const float outer = radius + thick * 0.5f;
+    const int segments = 16;
+    gmTableObject* points = machine->AllocTableObject();
+    int slot = 0;
+    for (int i = 0; i < segments; ++i) {
+        const float a0 = (float)i / (float)segments * 6.2831853f;
+        const float a1 = (float)(i + 1) / (float)segments * 6.2831853f;
+        const float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
+        const float ring[12] = {c0 * inner, s0 * inner, c0 * outer, s0 * outer, c1 * outer, s1 * outer,
+                                 c0 * inner, s0 * inner, c1 * outer, s1 * outer, c1 * inner, s1 * inner};
+        for (int point = 0; point < 6; ++point) {
+            gmTableObject* vertex = machine->AllocTableObject();
+            vertex->Set(machine, "x", gmVariable(ring[point * 2]));
+            vertex->Set(machine, "y", gmVariable(ring[point * 2 + 1]));
+            points->Set(machine, slot++, gmVariable(vertex));
+        }
+    }
+    gmTableObject* shape = machine->AllocTableObject();
+    shape->Set(machine, "points", gmVariable(points));
+    shape->Set(machine, "type", gmVariable(3));
+    bindVideoShapeMethods(machine, shape);
+    a_thread->PushTable(shape);
+    return GM_OK;
+}
+
+int GM_CDECL gm_textureIsValid(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+void pngSize(const char* path, int& w, int& h);
+
+bool loadPng(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& w, int& h) {
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&image, data, size)) return false;
+    image.format = PNG_FORMAT_RGBA;
+    rgba.resize(PNG_IMAGE_SIZE(image));
+    if (!png_image_finish_read(&image, nullptr, rgba.data(), 0, nullptr)) {
+        png_image_free(&image);
+        return false;
+    }
+    w = (int)image.width;
+    h = (int)image.height;
+    return w > 0 && h > 0;
+}
+
+std::unordered_map<std::string, TexRec> g_textures;
+
+TexRec ensureTexture(const std::string& path) {
+    const std::string resolved = resolveAssetPath(path);
+    auto found = g_textures.find(resolved);
+    if (found != g_textures.end() && (found->second.id > 0 || !g_draw || !g_draw->ready())) return found->second;
+    TexRec rec;
+    pngSize(resolved.c_str(), rec.w, rec.h);
+    if (g_vfs && g_draw && g_draw->ready()) {
+        const auto bytes = g_vfs->read(resolved);
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (bytes && loadPng(bytes->data(), bytes->size(), rgba, w, h)) {
+            rec.w = w;
+            rec.h = h;
+            rec.id = g_draw->upload(rgba.data(), w, h);
+        }
+    }
+    if (rec.id > 0 || !g_draw || !g_draw->ready()) g_textures[resolved] = rec;
+    return rec;
+}
+
+int textureId(const std::string& path) { return ensureTexture(path).id; }
+
+int GM_CDECL gm_videoLoadTexture(gmThread* a_thread) {
+    const char* path = a_thread->ParamString(0, "");
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* info = nullptr;
+    for (int i = a_thread->GetNumParams() - 1; i >= 0; --i) {
+        if (a_thread->Param(i).m_type != GM_TABLE) continue;
+        info = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(i).m_value.m_ref);
+        break;
+    }
+    int w = 0, h = 0, bpp = 32;
+    if (g_vfs && path && path[0]) {
+        const auto bytes = g_vfs->read(path);
+        if (bytes && bytes->size() >= 26 && (*bytes)[0] == 0x89) {
+            const uint8_t* p = bytes->data();
+            w = (p[16] << 24) | (p[17] << 16) | (p[18] << 8) | p[19];
+            h = (p[20] << 24) | (p[21] << 16) | (p[22] << 8) | p[23];
+            if (p[25] == 2) bpp = 24;
+            else if (p[25] == 0 || p[25] == 3) bpp = 8;
+        }
+    }
+    if (info) {
+        info->Set(machine, "width", gmVariable(w));
+        info->Set(machine, "height", gmVariable(h));
+        info->Set(machine, "bpp", gmVariable(bpp));
+    }
+    textureId(path ? path : "");
+    return GM_OK;
+}
+
+void pngSize(const char* path, int& w, int& h) {
+    w = 128;
+    h = 128;
+    if (!g_vfs || !path) return;
+    const auto bytes = g_vfs->read(path);
+    if (!bytes || bytes->size() < 24) return;
+    const uint8_t* p = bytes->data();
+    if (p[0] != 0x89 || p[1] != 'P' || p[2] != 'N' || p[3] != 'G') return;
+    w = (p[16] << 24) | (p[17] << 16) | (p[18] << 8) | p[19];
+    h = (p[20] << 24) | (p[21] << 16) | (p[22] << 8) | p[23];
+    if (w <= 0 || h <= 0) {
+        w = 128;
+        h = 128;
+    }
+}
+
+int GM_CDECL gm_getDimensions(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    float w = self ? fieldFloat(self, machine, "w", 0.0f) : 0.0f;
+    float h = self ? fieldFloat(self, machine, "h", 0.0f) : 0.0f;
+    if (w <= 0.0f || h <= 0.0f) {
+        int iw = 128, ih = 128;
+        if (self) {
+            gmVariable path = self->Get(machine, "path");
+            if (path.m_type == GM_STRING) pngSize(((gmStringObject*)GM_MOBJECT(machine, path.m_value.m_ref))->GetString(), iw, ih);
+        }
+        w = (float)iw;
+        h = (float)ih;
+    }
+    a_thread->Push(makeVec(machine, w, h));
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlDrawTexture(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    std::vector<float> nums;
+    int handle = 0;
+    bool wantedTex = false;
+    for (int i = 0; i < a_thread->GetNumParams(); ++i) {
+        const gmVariable& value = a_thread->Param(i);
+        if (value.m_type == GM_INT || value.m_type == GM_FLOAT) nums.push_back(a_thread->ParamFloatOrInt(i, 0.0f));
+        else if (value.m_type == GM_STRING && handle <= 0) {
+            const char* path = a_thread->ParamString(i, "");
+            handle = textureId(path ? path : "");
+            wantedTex = true;
+        } else if (value.m_type == GM_TABLE) {
+            auto* texture = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+            gmVariable path = texture->Get(machine, "path");
+            const bool hasPath = path.m_type == GM_STRING;
+            const bool hasHandle = texture->Get(machine, "handle").m_type == GM_INT || texture->Get(machine, "handle").m_type == GM_FLOAT;
+            // drawTextureByHandle also receives the quad shape. That table has no
+            // texture fields; treating it as the texture clears the real handle
+            // and the note draws as a solid quad.
+            if (!hasPath && !hasHandle) continue;
+            wantedTex = true;
+            handle = (int)fieldFloat(texture, machine, "handle", 0.0f);
+            if (handle <= 0 && hasPath) {
+                TexRec rec = ensureTexture(((gmStringObject*)GM_MOBJECT(machine, path.m_value.m_ref))->GetString());
+                handle = rec.id;
+                texture->Set(machine, "handle", gmVariable(handle));
+            }
+        }
+    }
+    if (wantedTex && handle <= 0) return GM_OK;
+    float xy[8];
+    if (nums.size() >= 8) {
+        for (int i = 0; i < 8; ++i) xy[i] = nums[(size_t)i];
+    } else if (nums.size() >= 4) {
+        const float x = nums[0], y = nums[1], w = nums[2], h = nums[3];
+        float q[8] = {x, y, x + w, y, x + w, y + h, x, y + h};
+        for (int i = 0; i < 8; ++i) xy[i] = q[i];
+    } else return GM_OK;
+    const float uv[8] = {0, 1, 1, 1, 1, 0, 0, 0};
+    emitTexTri(self, handle, xy[0], xy[1], uv[0], uv[1], xy[2], xy[3], uv[2], uv[3], xy[4], xy[5], uv[4], uv[5]);
+    emitTexTri(self, handle, xy[0], xy[1], uv[0], uv[1], xy[4], xy[5], uv[4], uv[5], xy[6], xy[7], uv[6], uv[7]);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animNop(gmThread* a_thread) {
+    (void)a_thread;
+    return GM_OK;
+}
+
+int GM_CDECL gm_animSetPlayTime(gmThread* a_thread) {
+    if (HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine()))
+        anim->playMs = a_thread->ParamFloatOrInt(0, 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animPlay(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine())) {
+        anim->playing = true;
+        anim->once = false;
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_animPlayOnce(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine())) {
+        anim->playing = true;
+        anim->once = true;
+        const int n = (int)anim->frames.size();
+        if (anim->reversed) {
+            anim->acc = animDuration(*anim);
+            anim->cur = n > 0 ? n - 1 : 0;
+        } else {
+            anim->acc = 0;
+            anim->cur = 0;
+        }
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_animPause(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine())) anim->playing = false;
+    return GM_OK;
+}
+
+int GM_CDECL gm_animIsPlaying(gmThread* a_thread) {
+    HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine());
+    a_thread->PushInt(anim && anim->playing ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animSetPlayPosition(gmThread* a_thread) {
+    HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine());
+    if (!anim) return GM_OK;
+    double pos = a_thread->ParamFloatOrInt(0, 0.0f);
+    const double dur = animDuration(*anim);
+    if (pos < 0.0) pos = 0.0;
+    if (pos > dur) pos = dur;
+    anim->acc = pos;
+    placeAnimFrame(*anim);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animGetPlayPosition(gmThread* a_thread) {
+    HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine());
+    a_thread->PushFloat(anim ? (float)anim->acc : 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animSetReversed(gmThread* a_thread) {
+    if (HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine()))
+        anim->reversed = a_thread->ParamFloatOrInt(0, 0.0f) != 0.0f;
+    return GM_OK;
+}
+
+int GM_CDECL gm_animCurrentFrame(gmThread* a_thread) {
+    HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine());
+    a_thread->PushInt(anim ? anim->cur : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animSetCurrentFrame(gmThread* a_thread) {
+    HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine());
+    if (!anim || anim->frames.empty()) return GM_OK;
+    int frame = (int)a_thread->ParamFloatOrInt(0, 0.0f);
+    if (frame < 0) frame = 0;
+    if (frame >= (int)anim->frames.size()) frame = (int)anim->frames.size() - 1;
+    anim->cur = frame;
+    const double dur = animDuration(*anim);
+    anim->acc = dur * ((double)frame / (double)anim->frames.size());
+    return GM_OK;
+}
+
+int GM_CDECL gm_animIsDone(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    int done = 1;
+    if (HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine())) {
+        const int n = (int)anim->frames.size();
+        if (anim->playing) done = 0;
+        else if (n < 2) done = 1;
+        else if (anim->reversed) done = anim->cur <= 0 ? 1 : 0;
+        else done = anim->cur + 1 >= n ? 1 : 0;
+    }
+    a_thread->PushInt(done);
+    return GM_OK;
+}
+
+int GM_CDECL gm_animWidth(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine());
+    a_thread->PushInt(anim ? anim->srcW : (self ? (int)fieldFloat(self, a_thread->GetMachine(), "w", 128.0f) : 128));
+    return GM_OK;
+}
+
+int GM_CDECL gm_animHeight(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine());
+    a_thread->PushInt(anim ? anim->srcH : (self ? (int)fieldFloat(self, a_thread->GetMachine(), "h", 128.0f) : 128));
+    return GM_OK;
+}
+
+void bindHostAnimMethods(gmMachine* machine, gmTableObject* anim) {
+    bindMethod(machine, anim, "finishLoad", gm_animNop);
+    bindMethod(machine, anim, "playOnceHide", gm_animPlayOnce);
+    bindMethod(machine, anim, "play", gm_animPlay);
+    bindMethod(machine, anim, "playOnce", gm_animPlayOnce);
+    bindMethod(machine, anim, "pause", gm_animPause);
+    bindMethod(machine, anim, "stop", gm_animPause);
+    bindMethod(machine, anim, "setPlayTime", gm_animSetPlayTime);
+    bindMethod(machine, anim, "setPlayPosition", gm_animSetPlayPosition);
+    bindMethod(machine, anim, "getPlayPosition", gm_animGetPlayPosition);
+    bindMethod(machine, anim, "setIsReversed", gm_animSetReversed);
+    bindMethod(machine, anim, "isPlaying", gm_animIsPlaying);
+    bindMethod(machine, anim, "getCurrentFrame", gm_animCurrentFrame);
+    bindMethod(machine, anim, "setCurrentFrame", gm_animSetCurrentFrame);
+    bindMethod(machine, anim, "isDone", gm_animIsDone);
+    bindMethod(machine, anim, "getSourcePixelWidth", gm_animWidth);
+    bindMethod(machine, anim, "getSourcePixelHeight", gm_animHeight);
+}
+
+int GM_CDECL gm_loadAnimation(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    std::string path = a_thread->ParamString(0, "");
+    if (path.rfind("Platformer/", 0) == 0 && g_vfs) {
+        const std::string ps3 = "PS3_Platformer/" + path.substr(std::string("Platformer/").size());
+        if (g_vfs->exists(ps3)) path = ps3;
+    }
+    path = resolveAssetPath(path);
+
+    HostAnim loaded;
+    indexedDefaultPalette(loaded.pal);
+    loaded.path = path;
+    const auto cached = g_animCache.find(path);
+    if (cached != g_animCache.end() && cached->second >= 0 && cached->second < (int)g_hostAnims.size()) {
+        const HostAnim& src = g_hostAnims[(size_t)cached->second];
+        loaded.frames = src.frames;
+        loaded.frameW = src.frameW;
+        loaded.frameH = src.frameH;
+        loaded.index = src.index;
+        loaded.srcW = src.srcW;
+        loaded.srcH = src.srcH;
+        loaded.indexed = src.indexed;
+        std::memcpy(loaded.pal, src.pal, sizeof(loaded.pal));
+    } else if (g_vfs) {
+        const auto bytes = g_vfs->read(path);
+        if (bytes) {
+            const FsaFile file = parseFsa(bytes->data(), bytes->size());
+            for (auto& frame : file.frames) {
+                loaded.rgbaCache.push_back(std::move(frame.rgba));
+                int handle = 0;
+                if (g_draw && g_draw->ready() && !loaded.rgbaCache.back().empty())
+                    handle = g_draw->upload(loaded.rgbaCache.back().data(), frame.width, frame.height);
+                loaded.frames.push_back(handle);
+                loaded.index.push_back(std::move(frame.index));
+                loaded.frameW.push_back(frame.width);
+                loaded.frameH.push_back(frame.height);
+                if (!loaded.index.back().empty()) loaded.indexed = true;
+                if (frame.width > 1) loaded.srcW = spriteDisplayW(frame.width);
+                if (frame.height > 1) loaded.srcH = spriteDisplayH(frame.height);
+            }
+        } else
+            machine->GetLog().LogEntry("missing animation %s", path.c_str());
+        g_animCache[path] = (int)g_hostAnims.size();
+    }
+
+    const int id = (int)g_hostAnims.size();
+    g_hostAnims.push_back(std::move(loaded));
+    HostAnim& hostAnim = g_hostAnims.back();
+
+    gmTableObject* anim = machine->AllocTableObject();
+    anim->Set(machine, "_hostAnim", gmVariable(id));
+    anim->Set(machine, "path", gmVariable(machine->AllocStringObject(path.c_str())));
+    anim->Set(machine, "w", gmVariable((float)hostAnim.srcW));
+    anim->Set(machine, "h", gmVariable((float)hostAnim.srcH));
+    bindHostAnimMethods(machine, anim);
+    a_thread->PushTable(anim);
+    return GM_OK;
+}
+
+void applyAnimationScheme(gmThread* a_thread, int animIndex, int fillIndex, int outIndex) {
+    if (animIndex < 0 || fillIndex < 0 || outIndex < 0) return;
+    gmTableObject* animTable = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), a_thread->Param(animIndex).m_value.m_ref);
+    HostAnim* anim = hostAnimFromTable(animTable, a_thread->GetMachine());
+    if (!anim) return;
+    Colour fill{};
+    Colour outline{};
+    if (!schemeColour(a_thread->ParamString(fillIndex, ""), fill)) fill = {1, 1, 1, 1};
+    if (!schemeColour(a_thread->ParamString(outIndex, ""), outline)) outline = {0.1f, 0.1f, 0.12f, 1};
+    schemePalette(anim->pal, fill.r, fill.g, fill.b, outline.r, outline.g, outline.b);
+    if (anim->indexed) recolorHostAnim(*anim);
+}
+
+int GM_CDECL gm_setAnimationPaletteColour(gmThread* a_thread) {
+    if (a_thread->GetNumParams() < 3) return GM_OK;
+    applyAnimationScheme(a_thread, 0, 2, 1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_setGeneratedPaletteColour(gmThread* a_thread) {
+    if (a_thread->GetNumParams() < 3) return GM_OK;
+    applyAnimationScheme(a_thread, 0, 1, 2);
+    return GM_OK;
+}
+
+int GM_CDECL gm_videoUnloadTextureByHandle(gmThread* a_thread) {
+    if (a_thread->GetNumParams() < 1) return GM_OK;
+    const gmVariable& value = a_thread->Param(0);
+    if (value.m_type == GM_TABLE) {
+        auto* tex = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), value.m_value.m_ref);
+        (void)fieldFloat(tex, a_thread->GetMachine(), "handle", 0.0f);
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_getTexture(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* texture = machine->AllocTableObject();
+    const char* path = a_thread->ParamString(0, "");
+    const std::string resolved = resolveAssetPath(path ? path : "");
+    const TexRec rec = ensureTexture(resolved);
+    path = resolved.c_str();
+    texture->Set(machine, "path", gmVariable(machine->AllocStringObject(path ? path : "")));
+    texture->Set(machine, "w", gmVariable((float)rec.w));
+    texture->Set(machine, "h", gmVariable((float)rec.h));
+    texture->Set(machine, "handle", gmVariable(rec.id));
+    bindMethod(machine, texture, "isValid", gm_textureIsValid);
+    bindMethod(machine, texture, "getDimensions", gm_getDimensions);
+    a_thread->PushTable(texture);
+    return GM_OK;
+}
+
+void ensureVideoLibrary(gmMachine& machine) {
+    gmTableObject* video = videoList(&machine);
+    if (!video) {
+        video = machine.AllocTableObject();
+        machine.GetGlobals()->Set(&machine, "Video", gmVariable(video));
+    }
+    auto bindVideoFn = [&](const char* name, gmCFunction fn) {
+        if (video->Get(&machine, name).m_type != GM_FUNCTION) bindMethod(&machine, video, name, fn);
+    };
+    bindVideoFn("getTexture", gm_getTexture);
+    bindVideoFn("loadTexture", gm_videoLoadTexture);
+    bindVideoFn("unloadTextureByHandle", gm_videoUnloadTextureByHandle);
+    bindVideoFn("unloadTexture", gm_videoUnloadTextureByHandle);
+    bindVideoFn("createDrawList", gm_createDrawList);
+    bindVideoFn("createDynamicDrawList", gm_createDrawList);
+    bindVideoFn("loadAnimation", gm_loadAnimation);
+    bindVideoFn("beginShape", gm_videoBeginShape);
+    bindDrawSurface(&machine, video);
+    ensureVideoDrawList(&machine);
+}
+
+int GM_CDECL gm_processCount(gmThread* a_thread) {
+    a_thread->PushInt((int)g_processStack.size());
+    return GM_OK;
+}
+
+int GM_CDECL gm_setIsInputEnabled(gmThread* a_thread) {
+    g_inputEnabled = a_thread->ParamFloatOrInt(0, 1.0f) != 0.0f;
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoSetRate(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) setFloatField(self, a_thread->GetMachine(), "rate", a_thread->ParamFloatOrInt(0, 700.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoUpdate(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    const float rate = fieldFloat(self, machine, "rate", 700.0f);
+    float phase = fieldFloat(self, machine, "phase", 0.0f) + a_thread->ParamFloatOrInt(0, 0.0f);
+    if (rate > 0.0f) {
+        phase = std::fmod(phase, rate);
+        if (phase < 0.0f) phase += rate;
+    }
+    const float t = rate > 0.0f ? phase / rate : 0.0f;
+    const float value = t < 0.5f ? t * 2.0f : (1.0f - t) * 2.0f;
+    setFloatField(self, machine, "phase", phase);
+    setFloatField(self, machine, "value", value);
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoGetValue(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "value", 0.0f) : 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_triangleLfo(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* lfo = machine->AllocTableObject();
+    setFloatField(lfo, machine, "rate", 700.0f);
+    setFloatField(lfo, machine, "phase", 0.0f);
+    setFloatField(lfo, machine, "value", 0.0f);
+    bindMethod(machine, lfo, "setRate", gm_lfoSetRate);
+    bindMethod(machine, lfo, "update", gm_lfoUpdate);
+    bindMethod(machine, lfo, "getValue", gm_lfoGetValue);
+    a_thread->PushTable(lfo);
+    return GM_OK;
+}
+
+int GM_CDECL gm_randInt(gmThread* a_thread) {
+    int lo = (int)a_thread->ParamFloatOrInt(0, 0.0f);
+    int hi = (int)a_thread->ParamFloatOrInt(1, (float)lo);
+    if (hi < lo) std::swap(lo, hi);
+    const int span = hi - lo + 1;
+    a_thread->PushInt(lo + (span > 1 ? std::rand() % span : 0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_randReal(gmThread* a_thread) {
+    float lo = a_thread->ParamFloatOrInt(0, 0.0f);
+    float hi = a_thread->ParamFloatOrInt(1, 1.0f);
+    if (hi < lo) std::swap(lo, hi);
+    const float t = lo + (hi - lo) * (std::rand() / (float)RAND_MAX);
+    a_thread->PushFloat(t);
+    return GM_OK;
+}
+
+int GM_CDECL gm_randDir(gmThread* a_thread) {
+    const float ang = (std::rand() / (float)RAND_MAX) * 6.283185307179586f;
+    a_thread->Push(makeVec(a_thread->GetMachine(), std::cos(ang), std::sin(ang)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_randBool(gmThread* a_thread) {
+    a_thread->PushInt(std::rand() & 1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_randSign(gmThread* a_thread) {
+    a_thread->PushInt(std::rand() & 1 ? 1 : -1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_randAngle(gmThread* a_thread) {
+    const float ang = (std::rand() / (float)RAND_MAX) * 6.283185307179586f;
+    a_thread->PushFloat(ang);
+    return GM_OK;
+}
+
+void advancePulse(gmTableObject* self, gmMachine* machine, float ms) {
+    if (fieldFloat(self, machine, "running", 0.0f) == 0.0f) return;
+    const float birth = fieldFloat(self, machine, "birth", 31.0f);
+    const float sustain = fieldFloat(self, machine, "sustain", 0.0f);
+    const float decay = fieldFloat(self, machine, "decay", 361.0f);
+    float elapsed = fieldFloat(self, machine, "elapsed", 0.0f) + ms;
+    setFloatField(self, machine, "elapsed", elapsed);
+    float value = 0.0f;
+    if (elapsed < birth) {
+        value = birth > 0.0f ? elapsed / birth : 1.0f;
+    } else if (elapsed < birth + sustain) {
+        value = 1.0f;
+    } else if (elapsed < birth + sustain + decay) {
+        const float t = elapsed - birth - sustain;
+        value = decay > 0.0f ? 1.0f - t / decay : 0.0f;
+    } else {
+        self->Set(machine, "running", gmVariable(0));
+        self->Set(machine, "done", gmVariable(1));
+    }
+    setFloatField(self, machine, "value", value);
+}
+
+int GM_CDECL gm_pulseSetByTime(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    setFloatField(self, machine, "birth", a_thread->ParamFloatOrInt(0, 31.0f));
+    setFloatField(self, machine, "decay", a_thread->ParamFloatOrInt(1, 361.0f));
+    setFloatField(self, machine, "sustain", 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulseSetSustainTime(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    setFloatField(self, a_thread->GetMachine(), "sustain", a_thread->ParamFloatOrInt(0, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulsePulse(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    setFloatField(self, machine, "elapsed", 0.0f);
+    setFloatField(self, machine, "value", 0.0f);
+    self->Set(machine, "running", gmVariable(1));
+    self->Set(machine, "done", gmVariable(0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulseReset(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    setFloatField(self, machine, "elapsed", 0.0f);
+    setFloatField(self, machine, "value", 0.0f);
+    self->Set(machine, "running", gmVariable(0));
+    self->Set(machine, "done", gmVariable(1));
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulseUpdate(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    advancePulse(self, machine, a_thread->ParamFloatOrInt(0, 0.0f));
+    a_thread->PushFloat(fieldFloat(self, machine, "value", 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulseGetValue(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "value", 0.0f) : 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulseIsDone(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const float done = self ? fieldFloat(self, a_thread->GetMachine(), "done", 0.0f) : 0.0f;
+    a_thread->PushInt(done != 0.0f ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_pulsePerc(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* table = machine->AllocTableObject();
+    setFloatField(table, machine, "birth", 31.0f);
+    setFloatField(table, machine, "sustain", 0.0f);
+    setFloatField(table, machine, "decay", 361.0f);
+    setFloatField(table, machine, "elapsed", 0.0f);
+    setFloatField(table, machine, "value", 0.0f);
+    table->Set(machine, "running", gmVariable(0));
+    table->Set(machine, "done", gmVariable(0));
+    bindMethod(machine, table, "setByTime", gm_pulseSetByTime);
+    bindMethod(machine, table, "setByRate", gm_pulseSetByTime);
+    bindMethod(machine, table, "setSustainTime", gm_pulseSetSustainTime);
+    bindMethod(machine, table, "pulse", gm_pulsePulse);
+    bindMethod(machine, table, "reset", gm_pulseReset);
+    bindMethod(machine, table, "update", gm_pulseUpdate);
+    bindMethod(machine, table, "getValue", gm_pulseGetValue);
+    bindMethod(machine, table, "isDone", gm_pulseIsDone);
+    a_thread->PushTable(table);
+    return GM_OK;
+}
+
+bool dumpLog(gmMachine& machine) {
+    bool first = true;
+    bool any = false;
+    const char* message;
+    while ((message = machine.GetLog().GetEntry(first)) != nullptr) {
+        std::fprintf(stderr, "%s\n", message);
+        any = true;
+    }
+    if (any) machine.GetLog().Reset();
+    return any;
+}
+
+gmThread::State callFunction(gmMachine& machine, gmFunctionObject* fn, const gmVariable& self, const gmVariable* args, int argCount, gmVariable* result) {
+    int id = 0;
+    gmThread* thread = machine.CreateThread(&id);
+    thread->Push(self);
+    thread->PushFunction(fn);
+    for (int i = 0; i < argCount; ++i) thread->Push(args[i]);
+    gmThread::State state = thread->PushStackFrame(argCount);
+    if (state == gmThread::RUNNING) state = thread->Sys_Execute(result);
+    // KILLED may already have freed the thread. Any other leftover stays in the
+    // running list, roots its stack, and is executed again every frame.
+    if (state != gmThread::KILLED && state != gmThread::SLEEPING && state != gmThread::BLOCKED && state != gmThread::SYS_PENDING &&
+        state != gmThread::EXCEPTION) {
+        machine.Sys_SwitchState(thread, gmThread::KILLED);
+    }
+    return state;
+}
+
+bool bootMain(gmMachine& machine) {
+    gmVariable mainVar = machine.GetGlobals()->Get(&machine, "Main");
+    if (mainVar.m_type != GM_FUNCTION) {
+        std::fprintf(stderr, "Main is not a function\n");
+        return false;
+    }
+    auto* mainFn = (gmFunctionObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    gmTableObject* process = machine.AllocTableObject();
+    process->Set(&machine, "name", gmVariable(machine.AllocStringObject("Main")));
+    installProcessMethods(machine, gmVariable(process));
+    gmVariable arg(process);
+    gmVariable result;
+    result.Nullify();
+    const gmThread::State state = callFunction(machine, mainFn, gmVariable(GM_NULL, 0), &arg, 1, &result);
+    if (state != gmThread::KILLED) return true;
+    machine.GetGlobals()->Set(&machine, "__ss_boot", result);
+    if (result.m_type != GM_TABLE) {
+        std::fprintf(stderr, "Main did not return a table\n");
+        return false;
+    }
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, result.m_value.m_ref);
+    gmVariable ctor = table->Get(&machine, "constructor");
+    if (ctor.m_type != GM_FUNCTION) {
+        std::fprintf(stderr, "Main returned no constructor\n");
+        return false;
+    }
+    auto* ctorFn = (gmFunctionObject*)GM_MOBJECT(&machine, ctor.m_value.m_ref);
+    gmVariable ignored;
+    ignored.Nullify();
+    callFunction(machine, ctorFn, result, nullptr, 0, &ignored);
+    return true;
+}
+
+gmThread::State callMethod(gmMachine& machine, const gmVariable& self, const char* name, const gmVariable* args, int argCount, gmVariable* result) {
+    gmVariable ignored;
+    ignored.Nullify();
+    if (!result) result = &ignored;
+    result->Nullify();
+    if (self.m_type != GM_TABLE) return gmThread::EXCEPTION;
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, self.m_value.m_ref);
+    gmVariable fn = table->Get(&machine, name);
+    gmVariable selfCall = self;
+    if (fn.m_type != GM_FUNCTION) {
+        gmTableObject* behavior = behaviorForEntityShell(&machine, table);
+        if (behavior && behavior != table) {
+            fn = behavior->Get(&machine, name);
+            selfCall = gmVariable(behavior);
+        }
+    }
+    if (fn.m_type != GM_FUNCTION) return gmThread::KILLED;
+    auto* func = (gmFunctionObject*)GM_MOBJECT(&machine, fn.m_value.m_ref);
+    return callFunction(machine, func, selfCall, args, argCount, result);
+}
+
+bool failed(gmThread::State state) {
+    return state == gmThread::EXCEPTION || state == gmThread::SYS_EXCEPTION;
+}
+
+bool initFinished(const gmVariable& result) {
+    if (result.m_type == GM_INT) return result.m_value.m_int != 0;
+    if (result.m_type == GM_FLOAT) return result.m_value.m_float != 0.0f;
+    return true;
+}
+
+gmVariable startLevel(gmMachine& machine, Vfs& vfs, const std::string& level, const std::string& path, const std::string& mode) {
+    gmVariable none;
+    none.Nullify();
+    gmVariable existing = machine.GetGlobals()->Get(&machine, "Platformer_Main");
+    if (existing.m_type != GM_FUNCTION) {
+        const auto text = vfs.readText("Platformer/Main.gm");
+        if (!text) {
+            std::fprintf(stderr, "failed to read Platformer/Main.gm\n");
+            return none;
+        }
+        if (machine.ExecuteString(text->c_str(), nullptr, true, "Platformer/Main.gm")) return none;
+        existing = machine.GetGlobals()->Get(&machine, "Platformer_Main");
+    }
+    ensureGlobalVertexBuffers(machine);
+    if (existing.m_type != GM_FUNCTION) {
+        std::fprintf(stderr, "Platformer_Main is not a function\n");
+        return none;
+    }
+    auto* mainFn = (gmFunctionObject*)GM_MOBJECT(&machine, existing.m_value.m_ref);
+    gmTableObject* process = machine.AllocTableObject();
+    process->Set(&machine, "name", gmVariable(machine.AllocStringObject("Platformer_Main")));
+    gmVariable arg(process);
+    gmVariable result;
+    result.Nullify();
+    if (callFunction(machine, mainFn, gmVariable(GM_NULL, 0), &arg, 1, &result) != gmThread::KILLED) return none;
+    if (result.m_type != GM_TABLE) {
+        std::fprintf(stderr, "Platformer_Main did not return a table\n");
+        return none;
+    }
+    machine.GetGlobals()->Set(&machine, "__ss_active", result);
+    installProcessMethods(machine, result);
+    g_processStack.clear();
+    g_processStack.push_back(result);
+    startProcess(machine, "ControllerConfig", false);
+    if (failed(callMethod(machine, result, "constructor", nullptr, 0, nullptr))) return none;
+    gmVariable config[3];
+    config[0].SetString(&machine, path.c_str());
+    config[1].SetString(&machine, level.c_str());
+    config[2].SetString(&machine, mode.c_str());
+    if (failed(callMethod(machine, result, "configure", config, 3, nullptr))) return none;
+    gmVariable area(0);
+    if (failed(callMethod(machine, result, "setFileArea", &area, 1, nullptr))) return none;
+    return result;
+}
+
+void setAutoLoad(const std::string& level, const std::string& path, const std::string& mode) {
+    g_autoLevel = level;
+    g_autoPath = path;
+    g_autoMode = mode;
+}
+
+bool levelStarted(gmMachine& machine, const gmVariable& active) {
+    if (active.m_type != GM_TABLE) return false;
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    const gmVariable started = table->Get(&machine, "startLevel");
+    if (started.m_type == GM_INT) return started.m_value.m_int != 0;
+    if (started.m_type == GM_FLOAT) return started.m_value.m_float != 0.0f;
+    return false;
+}
+
+void resetPlayerTestFn(gmMachine& machine, const gmVariable& active) {
+    if (!levelStarted(machine, active) || active.m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    const gmVariable player = table->Get(&machine, "player");
+    if (player.m_type != GM_TABLE) return;
+    auto* behavior = (gmTableObject*)GM_MOBJECT(&machine, player.m_value.m_ref);
+    gmVariable cleared;
+    cleared.Nullify();
+    behavior->Set(&machine, "_hostTestFn", cleared);
+}
+
+void drawScriptedPlayers(gmMachine& machine, const gmVariable& active) {
+    if (!levelStarted(machine, active) || active.m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    const gmVariable player = table->Get(&machine, "player");
+    const gmVariable drawList = table->Get(&machine, "preDrawList");
+    if (player.m_type != GM_TABLE || drawList.m_type != GM_TABLE) return;
+    auto* behavior = (gmTableObject*)GM_MOBJECT(&machine, player.m_value.m_ref);
+    gmTableObject* body = behavior;
+    gmVariable linked = behavior->Get(&machine, "_hostBehavior");
+    if (linked.m_type == GM_TABLE) body = (gmTableObject*)GM_MOBJECT(&machine, linked.m_value.m_ref);
+    const bool savedAspect = g_aspectView;
+    g_aspectView = false;
+    if (failed(callMethod(machine, gmVariable(body), "testDraw", &drawList, 1, nullptr))) dumpLog(machine);
+    g_aspectView = savedAspect;
+}
+
+bool procIsTutorialMessage(const char* text) {
+    return text && std::strstr(text, "TutorialMessage");
+}
+
+void ensureGlobalShapeDef(gmMachine& machine) {
+    gmVariable existing = machine.GetGlobals()->Get(&machine, "g_ShapeDef1");
+    if (existing.m_type == GM_TABLE) return;
+    gmTableObject* table = machine.AllocTableObject();
+    table->Set(&machine, "items", gmVariable(machine.AllocTableObject()));
+    table->Set(&machine, "sensor", gmVariable(0));
+    table->Set(&machine, "mass", gmVariable(1.0f));
+    table->Set(&machine, "category", gmVariable(1));
+    bindMethod(&machine, table, "reset", gm_shapeReset);
+    bindMethod(&machine, table, "addCircle", gm_shapeAddCircle);
+    bindMethod(&machine, table, "addBox", gm_shapeAddBox);
+    bindMethod(&machine, table, "addPolygon", gm_shapeAddPolygon);
+    bindMethod(&machine, table, "setIsSensor", gm_shapeSetIsSensor);
+    bindMethod(&machine, table, "setMass", gm_shapeSetMass);
+    bindMethod(&machine, table, "setCollisionCategory", gm_shapeSetCollisionCategory);
+    machine.GetGlobals()->Set(&machine, "g_ShapeDef1", gmVariable(table));
+}
+
+void ensureEntityHostDrawMethods(gmMachine& machine, gmTableObject* behavior) {
+    if (!behavior) return;
+    if (behavior->Get(&machine, "setupDrawList").m_type == GM_FUNCTION) return;
+    installProcessMethods(machine, gmVariable(behavior));
+}
+
+void writeBodyXY(gmMachine& machine, gmTableObject* behavior, const char* key, float x, float y) {
+    gmVariable pb = behavior->Get(&machine, key);
+    if (pb.m_type != GM_TABLE) return;
+    auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+    body->Set(&machine, "x", gmVariable(x));
+    body->Set(&machine, "y", gmVariable(y));
+}
+
+bool bodyNear(gmMachine& machine, gmTableObject* behavior, const char* key, float x, float y, float& bx, float& by) {
+    gmVariable pb = behavior->Get(&machine, key);
+    if (pb.m_type != GM_TABLE) return false;
+    auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+    bx = fieldFloat(body, &machine, "x", 0);
+    by = fieldFloat(body, &machine, "y", 0);
+    return std::hypot(bx - x, by - y) < 0.75f;
+}
+
+void reconfigureEntityFromData(gmMachine& machine, gmTableObject* behavior) {
+    if (!behavior) return;
+    gmVariable ent = behavior->Get(&machine, "Entity");
+    if (ent.m_type == GM_TABLE) {
+        auto* shell = (gmTableObject*)GM_MOBJECT(&machine, ent.m_value.m_ref);
+        gmVariable shellCd = shell->Get(&machine, "configureData");
+        if (shellCd.m_type == GM_TABLE) behavior->Set(&machine, "configureData", shellCd);
+    }
+    gmVariable cd = behavior->Get(&machine, "configureData");
+    if (cd.m_type != GM_TABLE) return;
+    auto* cdt = (gmTableObject*)GM_MOBJECT(&machine, cd.m_value.m_ref);
+    float px = 0, py = 0;
+    if (!tableNumber(cdt, &machine, "posX", px)) return;
+    tableNumber(cdt, &machine, "posY", py);
+    if (std::hypot(px, py) < 1.0f) return;
+    float bx = 0, by = 0;
+    if (bodyNear(machine, behavior, "mainpb", px, py, bx, by) || bodyNear(machine, behavior, "pbnote", px, py, bx, by)) return;
+    if (std::hypot(bx, by) > 1.0f) return;
+    const gmVariable applied = behavior->Get(&machine, "_hostPoseApplied");
+    if (applied.m_type != GM_INT) {
+        behavior->Set(&machine, "_hostPoseApplied", gmVariable(1));
+        if (behavior->Get(&machine, "configure").m_type == GM_FUNCTION) {
+            ensureGlobalShapeDef(machine);
+            if (failed(callMethod(machine, gmVariable(behavior), "configure", &cd, 1, nullptr))) dumpLog(machine);
+        }
+    }
+    if (!bodyNear(machine, behavior, "mainpb", px, py, bx, by)) writeBodyXY(machine, behavior, "mainpb", px, py);
+    if (!bodyNear(machine, behavior, "pbnote", px, py, bx, by)) writeBodyXY(machine, behavior, "pbnote", px, py);
+}
+
+void placeConfiguredBodies(gmMachine& machine) {
+    gmTableObject* all = entityAllTable(&machine);
+    if (!all) return;
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        reconfigureEntityFromData(machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+    }
+}
+
+void ensureEntityConfigured(gmMachine& machine, gmTableObject* behavior) {
+    if (!behavior) return;
+    if (behavior->Get(&machine, "mainpb").m_type != GM_NULL) return;
+    if (behavior->Get(&machine, "_hostConfigureTried").m_type == GM_INT) return;
+    behavior->Set(&machine, "_hostConfigureTried", gmVariable(1));
+    gmVariable cd = behavior->Get(&machine, "configureData");
+    if (cd.m_type != GM_TABLE) return;
+    if (behavior->Get(&machine, "configure").m_type != GM_FUNCTION) return;
+    ensureGlobalShapeDef(machine);
+    if (failed(callMethod(machine, gmVariable(behavior), "configure", &cd, 1, nullptr))) dumpLog(machine);
+    else syncEntityShellFromBehavior(machine, behavior);
+}
+
+void ensureEntityInited(gmMachine& machine, gmTableObject* behavior) {
+    if (!behavior) return;
+    const gmVariable ready = behavior->Get(&machine, "_hostEntityReady");
+    if (ready.m_type == GM_INT && ready.m_value.m_int) {
+        ensureEntityConfigured(machine, behavior);
+        reconfigureEntityFromData(machine, behavior);
+        return;
+    }
+    ensureEntityHostDrawMethods(machine, behavior);
+    if (behavior->Get(&machine, "drawList").m_type != GM_TABLE) {
+        const gmVariable ran = behavior->Get(&machine, "_hostCtorRan");
+        if (ran.m_type != GM_INT || !ran.m_value.m_int) {
+            if (behavior->Get(&machine, "constructor").m_type == GM_FUNCTION)
+                callMethod(machine, gmVariable(behavior), "constructor", nullptr, 0, nullptr);
+            behavior->Set(&machine, "_hostCtorRan", gmVariable(1));
+        }
+    }
+    ensureEntityConfigured(machine, behavior);
+    reconfigureEntityFromData(machine, behavior);
+    behavior->Set(&machine, "_hostEntityReady", gmVariable(1));
+}
+
+bool procShouldStep(gmMachine& machine, gmTableObject* table) {
+    gmVariable name = table->Get(&machine, "_hostProc");
+    if (name.m_type != GM_STRING) name = table->Get(&machine, "name");
+    if (name.m_type != GM_STRING) return false;
+    const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+    if (!text) return false;
+    // Level processes configure the world. Stepping them again reenters loading.
+    if (std::strstr(text, "Process")) return false;
+    return true;
+}
+
+void ensureGroundProcess(gmMachine& machine, const gmVariable& active) {
+    if (active.m_type != GM_TABLE) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    if (main->Get(&machine, "groundProcess").m_type == GM_TABLE) return;
+    gmTableObject* proc = machine.AllocTableObject();
+    bindMethod(&machine, proc, "registerEntity", gm_dlNop);
+    bindMethod(&machine, proc, "setupDrawLists", gm_dlNop);
+    bindMethod(&machine, proc, "setIsRefreshDrawListOnChange", gm_dlNop);
+    main->Set(&machine, "groundProcess", gmVariable(proc));
+}
+
+void ensureEntityGameProcess(gmMachine& machine, const gmVariable& active) {
+    gmVariable main = levelMain(&machine);
+    if (main.m_type != GM_TABLE) main = active;
+    if (main.m_type != GM_TABLE) return;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (table->Get(&machine, "gameProcess").m_type != GM_TABLE) table->Set(&machine, "gameProcess", main);
+        gmVariable ent = table->Get(&machine, "Entity");
+        if (ent.m_type != GM_TABLE) continue;
+        auto* shell = (gmTableObject*)GM_MOBJECT(&machine, ent.m_value.m_ref);
+        if (shell->Get(&machine, "gameProcess").m_type != GM_TABLE) shell->Set(&machine, "gameProcess", main);
+    }
+}
+
+void revealPlayerWhenSpawned(gmMachine& machine) {
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    gmVariable spawn;
+    spawn.Nullify();
+    gmTableObject* player = nullptr;
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text) continue;
+        if (std::strstr(text, "SpawnPoint")) spawn = value;
+        else if (std::strstr(text, "Platformer_Player")) player = table;
+    }
+    if (!player || spawn.m_type != GM_TABLE) return;
+    auto* spawnTable = (gmTableObject*)GM_MOBJECT(&machine, spawn.m_value.m_ref);
+    auto sameId = [](const gmVariable& a, const gmVariable& b) {
+        if (a.m_type == GM_INT && b.m_type == GM_INT) return a.m_value.m_int == b.m_value.m_int;
+        if ((a.m_type == GM_INT || a.m_type == GM_FLOAT) && (b.m_type == GM_INT || b.m_type == GM_FLOAT)) {
+            const float av = a.m_type == GM_INT ? (float)a.m_value.m_int : a.m_value.m_float;
+            const float bv = b.m_type == GM_INT ? (float)b.m_value.m_int : b.m_value.m_float;
+            return av == bv;
+        }
+        return false;
+    };
+    gmVariable state = spawnTable->Get(&machine, "state");
+    gmVariable cur;
+    cur.Nullify();
+    if (state.m_type == GM_TABLE) callMethod(machine, state, "getState", nullptr, 0, &cur);
+    if (cur.m_type == GM_NULL) {
+        if (!failed(callMethod(machine, spawn, "beginSpawn", nullptr, 0, nullptr))) {
+            spawnTable->Set(&machine, "_hostSpawnBegun", gmVariable(1));
+            if (state.m_type == GM_TABLE) callMethod(machine, state, "getState", nullptr, 0, &cur);
+        }
+    }
+    const gmVariable started = spawnTable->Get(&machine, "startedSpawnAnim");
+    const bool animStarted = (started.m_type == GM_INT && started.m_value.m_int) || (started.m_type == GM_FLOAT && started.m_value.m_float != 0.0f);
+    if (!animStarted && sameId(cur, spawnTable->Get(&machine, "TRIGGER_STATEID"))) {
+        gmVariable anim = spawnTable->Get(&machine, "triggerAnim");
+        if (anim.m_type == GM_TABLE && !failed(callMethod(machine, anim, "playOnce", nullptr, 0, nullptr)))
+            spawnTable->Set(&machine, "startedSpawnAnim", gmVariable(1));
+    }
+    gmVariable done;
+    done.Nullify();
+    if (failed(callMethod(machine, spawn, "isDone", nullptr, 0, &done))) return;
+    const bool spawned = (done.m_type == GM_INT && done.m_value.m_int) || (done.m_type == GM_FLOAT && done.m_value.m_float != 0.0f);
+    if (!spawned) return;
+    gmVariable ent = player->Get(&machine, "Entity");
+    if (ent.m_type != GM_TABLE) return;
+    auto* shell = (gmTableObject*)GM_MOBJECT(&machine, ent.m_value.m_ref);
+    shell->Set(&machine, "_hostInvisible", gmVariable(0));
+}
+
+bool groundPoly(gmMachine& machine, gmTableObject* table, std::vector<std::pair<float, float>>& corners) {
+    corners.clear();
+    gmVariable nameVar = table->Get(&machine, "_hostProc");
+    if (nameVar.m_type != GM_STRING) return false;
+    const char* name = ((gmStringObject*)GM_MOBJECT(&machine, nameVar.m_value.m_ref))->GetString();
+    if (!name) return false;
+    const bool ground = std::strstr(name, "Ground") || std::strstr(name, "Wall") || std::strstr(name, "Hill");
+    if (!ground || std::strstr(name, "Process")) return false;
+    gmVariable cdVar = table->Get(&machine, "configureData");
+    if (cdVar.m_type != GM_TABLE) return false;
+    auto* cd = (gmTableObject*)GM_MOBJECT(&machine, cdVar.m_value.m_ref);
+    float px = 0, py = 0;
+    if (!tableNumber(cd, &machine, "posX", px) || !tableNumber(cd, &machine, "posY", py)) {
+        gmVariable physics = table->Get(&machine, "PhysicsData");
+        if (physics.m_type != GM_TABLE) return false;
+        auto* phys = (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref);
+        gmVariable body = phys->Get(&machine, "body");
+        if (body.m_type != GM_TABLE) return false;
+        auto* bodyTable = (gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref);
+        if (!tableNumber(bodyTable, &machine, "x", px) || !tableNumber(bodyTable, &machine, "y", py)) return false;
+    }
+    const char* xs[] = {"ax", "bx", "cx", "dx"};
+    const char* ys[] = {"ay", "by", "cy", "dy"};
+    for (int i = 0; i < 4; ++i) {
+        float x = 0, y = 0;
+        if (!tableNumber(table, &machine, xs[i], x) || !tableNumber(table, &machine, ys[i], y)) {
+            if (!tableNumber(cd, &machine, xs[i], x) || !tableNumber(cd, &machine, ys[i], y)) break;
+        }
+        corners.push_back({x, y});
+    }
+    if (corners.size() < 3) return false;
+    double cx = 0, cy = 0;
+    for (auto& corner : corners) {
+        cx += corner.first;
+        cy += corner.second;
+    }
+    cx /= (double)corners.size();
+    cy /= (double)corners.size();
+    double maxR = 0;
+    for (auto& corner : corners) maxR = std::max(maxR, std::hypot(corner.first - cx, corner.second - cy));
+    if (std::hypot(cx, cy) <= maxR + 0.5) {
+        for (auto& corner : corners) {
+            corner.first += px;
+            corner.second += py;
+        }
+    }
+    return true;
+}
+
+struct PolySep {
+    bool hit = false;
+    float pen = 0;
+    float nx = 0;
+    float ny = 1;
+    float qx = 0;
+    float qy = 0;
+};
+
+// Separate a circle from a convex ground quad. A face the ball is not touching is not a hit,
+// so a jump cannot be pulled up onto a ledge that only happens to be above it.
+PolySep separateCircle(float x, float y, float radius, const std::vector<std::pair<float, float>>& corners) {
+    PolySep sep;
+    const size_t n = corners.size();
+    if (n < 3) return sep;
+    double cx = 0, cy = 0;
+    for (const auto& corner : corners) {
+        cx += corner.first;
+        cy += corner.second;
+    }
+    cx /= (double)n;
+    cy /= (double)n;
+    bool inside = true;
+    float faceDist = -1.0e9f;
+    float fnx = 0, fny = 1, fqx = x, fqy = y;
+    float closest = 1.0e9f;
+    float cnx = 0, cny = 1, cqx = x, cqy = y;
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        const float x0 = corners[j].first;
+        const float y0 = corners[j].second;
+        const float x1 = corners[i].first;
+        const float y1 = corners[i].second;
+        float enx = -(y1 - y0);
+        float eny = x1 - x0;
+        const float len = std::hypot(enx, eny);
+        if (len < 1.0e-5f) continue;
+        enx /= len;
+        eny /= len;
+        const float mx = (x0 + x1) * 0.5f - (float)cx;
+        const float my = (y0 + y1) * 0.5f - (float)cy;
+        if (enx * mx + eny * my < 0.0f) {
+            enx = -enx;
+            eny = -eny;
+        }
+        const float signedDist = (x - x0) * enx + (y - y0) * eny;
+        if (signedDist > 0.0f) inside = false;
+        const float ex = x1 - x0;
+        const float ey = y1 - y0;
+        const float len2 = ex * ex + ey * ey;
+        float t = len2 > 1.0e-8f ? ((x - x0) * ex + (y - y0) * ey) / len2 : 0.0f;
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+        const float qx = x0 + ex * t;
+        const float qy = y0 + ey * t;
+        if (signedDist > faceDist) {
+            faceDist = signedDist;
+            fnx = enx;
+            fny = eny;
+            fqx = qx;
+            fqy = qy;
+        }
+        const float dist = std::hypot(x - qx, y - qy);
+        if (dist < closest) {
+            closest = dist;
+            cqx = qx;
+            cqy = qy;
+            if (dist > 1.0e-5f) {
+                cnx = (x - qx) / dist;
+                cny = (y - qy) / dist;
+            } else {
+                cnx = enx;
+                cny = eny;
+            }
+        }
+    }
+    if (inside) {
+        sep.pen = radius - faceDist;
+        sep.nx = fnx;
+        sep.ny = fny;
+        sep.qx = fqx;
+        sep.qy = fqy;
+        sep.hit = sep.pen > -0.02f;
+        return sep;
+    }
+    if (closest >= radius + 0.02f) return sep;
+    sep.pen = radius - closest;
+    sep.nx = cnx;
+    sep.ny = cny;
+    sep.qx = cqx;
+    sep.qy = cqy;
+    sep.hit = true;
+    return sep;
+}
+
+bool entityAnchor(gmMachine& machine, gmTableObject* table, float& x, float& y, float& radius);
+
+bool physicsCircle(gmMachine* machine, gmTableObject* physics, float& x, float& y, float& radius) {
+    if (!physics) return false;
+    gmVariable body;
+    body.Nullify();
+    gmVariable owner = physics->Get(machine, "_hostOwner");
+    if (owner.m_type == GM_TABLE) {
+        auto* behavior = (gmTableObject*)GM_MOBJECT(machine, owner.m_value.m_ref);
+        gmVariable main = behavior->Get(machine, "mainpb");
+        if (main.m_type == GM_TABLE) body = main;
+    }
+    if (body.m_type != GM_TABLE) body = physics->Get(machine, "body");
+    if (body.m_type != GM_TABLE) return false;
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref);
+    x = fieldFloat(table, machine, "x", 0.0f);
+    y = fieldFloat(table, machine, "y", 0.0f);
+    radius = fieldFloat(table, machine, "radius", 0.35f);
+    if (radius < 0.05f) radius = 0.35f;
+    return true;
+}
+
+bool probeEntityContact(gmMachine* machine, gmTableObject* physics, gmTableObject* other, float& nx, float& ny, float& cx, float& cy) {
+    float x = 0, y = 0, radius = 0.35f;
+    if (!physicsCircle(machine, physics, x, y, radius) || !other) return false;
+    std::vector<std::pair<float, float>> corners;
+    if (groundPoly(*machine, other, corners)) {
+        const PolySep sep = separateCircle(x, y, radius, corners);
+        if (!sep.hit) return false;
+        nx = sep.nx;
+        ny = sep.ny;
+        cx = sep.qx;
+        cy = sep.qy;
+        return true;
+    }
+    float ox = 0, oy = 0, oRadius = 0.35f;
+    if (!entityAnchor(*machine, other, ox, oy, oRadius)) return false;
+    const float dx = x - ox;
+    const float dy = y - oy;
+    const float dist = std::hypot(dx, dy);
+    if (dist > radius + oRadius + 0.05f) return false;
+    if (dist > 1.0e-4f) {
+        nx = dx / dist;
+        ny = dy / dist;
+    } else {
+        nx = 0.0f;
+        ny = 1.0f;
+    }
+    cx = ox;
+    cy = oy;
+    return true;
+}
+
+int collectTouchingGrounds(gmMachine* machine, gmTableObject* physics, gmTableObject* items) {
+    float x = 0, y = 0, radius = 0.35f;
+    if (!physicsCircle(machine, physics, x, y, radius) || !items) return 0;
+    gmTableObject* all = entityAllTable(machine);
+    if (!all) return 0;
+    int count = 0;
+    const int total = all->Count();
+    for (int index = 0; index < total; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* ground = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        std::vector<std::pair<float, float>> corners;
+        if (!groundPoly(*machine, ground, corners)) continue;
+        if (!separateCircle(x, y, radius, corners).hit) continue;
+        items->Set(machine, count++, value);
+    }
+    return count;
+}
+
+bool segmentEdge(float x0, float y0, float x1, float y1, float ax, float ay, float bx, float by, float& lambda, float& nx, float& ny) {
+    const float rx = x1 - x0, ry = y1 - y0;
+    const float sx = bx - ax, sy = by - ay;
+    const float den = rx * sy - ry * sx;
+    if (std::fabs(den) < 1.0e-8f) return false;
+    const float qpx = ax - x0, qpy = ay - y0;
+    const float t = (qpx * sy - qpy * sx) / den;
+    const float u = (qpx * ry - qpy * rx) / den;
+    if (t < 0.0f || t > 1.0f || u < 0.0f || u > 1.0f) return false;
+    float enx = sy, eny = -sx;
+    const float len = std::hypot(enx, eny);
+    if (len < 1.0e-6f) return false;
+    enx /= len;
+    eny /= len;
+    if (enx * rx + eny * ry > 0.0f) {
+        enx = -enx;
+        eny = -eny;
+    }
+    lambda = t;
+    nx = enx;
+    ny = eny;
+    return true;
+}
+
+bool segmentCircle(float x0, float y0, float x1, float y1, float cx, float cy, float radius, float& lambda, float& nx, float& ny) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float fx = x0 - cx, fy = y0 - cy;
+    const float a = dx * dx + dy * dy;
+    if (a < 1.0e-8f) return false;
+    const float b = 2.0f * (fx * dx + fy * dy);
+    const float c = fx * fx + fy * fy - radius * radius;
+    const float disc = b * b - 4.0f * a * c;
+    if (disc < 0.0f) return false;
+    const float root = std::sqrt(disc);
+    float t = (-b - root) / (2.0f * a);
+    if (t < 0.0f || t > 1.0f) t = (-b + root) / (2.0f * a);
+    if (t < 0.0f || t > 1.0f) return false;
+    float hx = x0 + dx * t - cx;
+    float hy = y0 + dy * t - cy;
+    const float len = std::hypot(hx, hy);
+    if (len < 1.0e-5f) return false;
+    lambda = t;
+    nx = hx / len;
+    ny = hy / len;
+    return true;
+}
+
+int raycastWorld(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    if (!paramVec(a_thread, 0, x0, y0) || !paramVec(a_thread, 1, x1, y1)) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    const int count = a_thread->GetNumParams();
+    int mask = ~0;
+    bool haveMask = false;
+    gmTableObject* result = nullptr;
+    for (int i = count - 1; i >= 2; --i) {
+        const gmVariable& param = a_thread->Param(i);
+        if (!haveMask && (param.m_type == GM_INT || param.m_type == GM_FLOAT)) {
+            mask = param.m_type == GM_INT ? param.m_value.m_int : (int)param.m_value.m_float;
+            haveMask = true;
+        }
+    }
+    for (int i = 2; i < count; ++i) {
+        const gmVariable& param = a_thread->Param(i);
+        if (param.m_type == GM_TABLE) {
+            result = (gmTableObject*)GM_MOBJECT(machine, param.m_value.m_ref);
+            break;
+        }
+    }
+    const bool wantPlayer = !haveMask || (mask & 1);
+    const bool wantGround = !haveMask || (mask & (4 | 8));
+    float best = 2.0f, nx = 0.0f, ny = 1.0f;
+    gmVariable hit;
+    hit.Nullify();
+    gmTableObject* all = entityAllTable(machine);
+    const int entities = all ? all->Count() : 0;
+    for (int index = 0; index < entities; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        gmVariable nameVar = table->Get(machine, "_hostProc");
+        const char* name = nameVar.m_type == GM_STRING ? ((gmStringObject*)GM_MOBJECT(machine, nameVar.m_value.m_ref))->GetString() : nullptr;
+        const bool player = name && std::strstr(name, "Platformer_Player");
+        float lambda = 0.0f, hnx = 0.0f, hny = 0.0f;
+        bool struck = false;
+        if (player && wantPlayer) {
+            float px = 0.0f, py = 0.0f, radius = 0.45f;
+            if (entityAnchor(*machine, table, px, py, radius)) struck = segmentCircle(x0, y0, x1, y1, px, py, std::max(0.05f, radius), lambda, hnx, hny);
+        } else if (!player && wantGround) {
+            std::vector<std::pair<float, float>> corners;
+            if (!groundPoly(*machine, table, corners)) continue;
+            for (size_t edge = 0; edge < corners.size(); ++edge) {
+                const auto& a = corners[edge];
+                const auto& b = corners[(edge + 1) % corners.size()];
+                float el = 0.0f, enx = 0.0f, eny = 0.0f;
+                if (!segmentEdge(x0, y0, x1, y1, a.first, a.second, b.first, b.second, el, enx, eny)) continue;
+                if (!struck || el < lambda) {
+                    struck = true;
+                    lambda = el;
+                    hnx = enx;
+                    hny = eny;
+                }
+            }
+        }
+        if (!struck || lambda >= best) continue;
+        best = lambda;
+        nx = hnx;
+        ny = hny;
+        hit = value;
+    }
+    if (hit.IsNull()) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    if (result) {
+        result->Set(machine, "entity", hit);
+        result->Set(machine, "lambda", gmVariable(best));
+        result->Set(machine, "nx", gmVariable(nx));
+        result->Set(machine, "ny", gmVariable(ny));
+        result->Set(machine, "x", gmVariable(x0 + (x1 - x0) * best));
+        result->Set(machine, "y", gmVariable(y0 + (y1 - y0) * best));
+    }
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+void keepPlayerOnGround(gmMachine& machine, gmTableObject* all, gmTableObject* player, gmTableObject* body, float dtMs) {
+    g_playerContacts.clear();
+    gmVariable physics = player->Get(&machine, "PhysicsData");
+    g_playerPhysics = physics.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref) : nullptr;
+    float radius = fieldFloat(player, &machine, "radius", 0.5f);
+    if (radius < 0.05f) radius = 0.5f;
+    float x = fieldFloat(body, &machine, "x", 0.0f);
+    float y = fieldFloat(body, &machine, "y", 0.0f);
+    float vx = fieldFloat(body, &machine, "vx", 0.0f);
+    float vy = fieldFloat(body, &machine, "vy", 0.0f);
+    const int count = all->Count();
+    bool supported = false;
+    for (int index = 0; index < count && !supported; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (table == player) continue;
+        std::vector<std::pair<float, float>> corners;
+        if (!groundPoly(machine, table, corners)) continue;
+        const PolySep sep = separateCircle(x, y, radius, corners);
+        if (sep.hit && sep.ny > 0.35f && sep.pen > -0.02f) supported = true;
+    }
+    // Script gravity tops out around one screen per second. Add more only while falling,
+    // so a jump still rises at the speed the script set.
+    if (!supported && vy < 0.0f && dtMs > 0.0f) {
+        const float before = vy;
+        vy -= 0.00015f * dtMs;
+        if (vy < -0.055f) vy = -0.055f;
+        y += (vy - before) * dtMs;
+    }
+    static float prevNx = 0.0f;
+    static float prevNy = 1.0f;
+    static bool haveNormal = false;
+    for (int iter = 0; iter < 4; ++iter) {
+        float bestPen = 0.0f;
+        PolySep best;
+        for (int index = 0; index < count; ++index) {
+            gmVariable value = all->Get(index);
+            if (value.m_type != GM_TABLE) continue;
+            auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            if (table == player) continue;
+            std::vector<std::pair<float, float>> corners;
+            if (!groundPoly(machine, table, corners)) continue;
+            const PolySep sep = separateCircle(x, y, radius, corners);
+            if (!sep.hit || sep.pen <= bestPen) continue;
+            bestPen = sep.pen;
+            best = sep;
+        }
+        if (bestPen <= 0.0f) break;
+        float nx = best.nx;
+        float ny = best.ny;
+        float step = best.pen;
+        if (haveNormal) {
+            const float align = prevNx * nx + prevNy * ny;
+            // A sharp face change is a corner. Ease onto it instead of popping.
+            if (align < 0.75f) {
+                nx = prevNx * 0.65f + nx * 0.35f;
+                ny = prevNy * 0.65f + ny * 0.35f;
+                const float len = std::hypot(nx, ny);
+                if (len > 1.0e-5f) {
+                    nx /= len;
+                    ny /= len;
+                }
+                const float limit = radius * 0.35f;
+                if (step > limit) step = limit;
+            }
+        }
+        x += nx * step;
+        y += ny * step;
+        prevNx = nx;
+        prevNy = ny;
+        haveNormal = true;
+    }
+    if (!supported) haveNormal = false;
+    bool haveWalk = false, haveWall = false;
+    float walkNx = 0.0f, walkNy = 1.0f, walkPen = -1.0e9f;
+    float wallNx = 0.0f, wallNy = 1.0f, wallPen = -1.0e9f;
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (table == player) continue;
+        std::vector<std::pair<float, float>> corners;
+        if (!groundPoly(machine, table, corners)) continue;
+        const PolySep sep = separateCircle(x, y, radius, corners);
+        if (!sep.hit || sep.pen < -0.02f) continue;
+        g_playerContacts.push_back({table, sep.nx, sep.ny, sep.qx, sep.qy});
+        const bool walkable = sep.ny > 0.25f;
+        const bool betterWalk = walkable && (!haveWalk || sep.ny > walkNy + 0.05f || (sep.ny > walkNy - 0.05f && sep.pen > walkPen));
+        if (betterWalk) {
+            haveWalk = true;
+            walkNx = sep.nx;
+            walkNy = sep.ny;
+            walkPen = sep.pen;
+        } else if (sep.pen > wallPen) {
+            haveWall = true;
+            wallNx = sep.nx;
+            wallNy = sep.ny;
+            wallPen = sep.pen;
+        }
+    }
+    if (haveWalk || haveWall) {
+        const float nx = haveWalk ? walkNx : wallNx;
+        const float ny = haveWalk ? walkNy : wallNy;
+        const float into = vx * nx + vy * ny;
+        if (into < 0.0f) {
+            vx -= nx * into;
+            vy -= ny * into;
+        }
+    }
+    // Hangable ground (style 0) should carry the player along the surface. The
+    // script walk often bails before it writes that tangent, so a jump is the
+    // only input that still moves them.
+    if (!g_playerContacts.empty()) {
+        const PlayerContact* sticky = nullptr;
+        float best = -1.0f;
+        for (const PlayerContact& contact : g_playerContacts) {
+            if (!contact.ground) continue;
+            gmVariable cd = contact.ground->Get(&machine, "configureData");
+            int style = 0;
+            if (cd.m_type == GM_TABLE) {
+                auto* cdt = (gmTableObject*)GM_MOBJECT(&machine, cd.m_value.m_ref);
+                style = (int)fieldFloat(cdt, &machine, "style", 0.0f);
+            }
+            if (style != 0) continue;
+            const float score = std::fabs(contact.ny) + std::fabs(contact.nx);
+            if (score <= best) continue;
+            best = score;
+            sticky = &contact;
+        }
+        gmVariable dir = player->Get(&machine, "logicalDir");
+        const float dirPerc = fieldFloat(player, &machine, "dirPerc", 0.0f);
+        if (sticky && dir.m_type == GM_TABLE && dirPerc > 0.05f) {
+            auto* logical = (gmTableObject*)GM_MOBJECT(&machine, dir.m_value.m_ref);
+            const float lx = fieldFloat(logical, &machine, "x", 0.0f);
+            const float ly = fieldFloat(logical, &machine, "y", 0.0f);
+            float tx = -sticky->ny;
+            float ty = sticky->nx;
+            float along = lx * tx + ly * ty;
+            if (along < 0.0f) {
+                tx = -tx;
+                ty = -ty;
+                along = -along;
+            }
+            float maxHang = fieldFloat(player, &machine, "maxHangSpeed", 0.0f);
+            if (maxHang <= 0.0f) maxHang = (39.0365f / 64.0f) / 51.0f * 0.7f;
+            const float want = dirPerc * along * maxHang;
+            const float have = vx * tx + vy * ty;
+            if (want > 0.0004f && have < want * 0.5f) {
+                vx += (want - have) * tx;
+                vy += (want - have) * ty;
+            }
+        }
+    }
+    float ang = fieldFloat(body, &machine, "ang", 0.0f);
+    if (radius > 0.05f) ang -= (vx * dtMs) / radius;
+    body->Set(&machine, "x", gmVariable(x));
+    body->Set(&machine, "y", gmVariable(y));
+    body->Set(&machine, "vx", gmVariable(vx));
+    body->Set(&machine, "vy", gmVariable(vy));
+    body->Set(&machine, "ang", gmVariable(ang));
+}
+
+void ensureJumpNormal(gmMachine& machine) {
+    if (g_playerContacts.empty() || g_playerContacts[0].ny <= 0.0f) return;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text || !std::strstr(text, "Platformer_Player")) continue;
+        if (table->Get(&machine, "lastJumpNormal").m_type == GM_TABLE) return;
+        const PlayerContact& contact = g_playerContacts[0];
+        table->Set(&machine, "lastJumpNormal", makeVec(&machine, contact.nx, contact.ny));
+        return;
+    }
+}
+
+void stepPlayCamera(gmMachine& machine, float dtMs) {
+    gmVariable mainVar = levelMain(&machine);
+    if (mainVar.m_type != GM_TABLE) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    gmVariable player = main->Get(&machine, "player");
+    if (player.m_type != GM_TABLE) return;
+    auto* shell = (gmTableObject*)GM_MOBJECT(&machine, player.m_value.m_ref);
+    gmVariable behavior = player;
+    gmVariable linked = shell->Get(&machine, "_hostBehavior");
+    if (linked.m_type == GM_TABLE) behavior = linked;
+    auto* beh = (gmTableObject*)GM_MOBJECT(&machine, behavior.m_value.m_ref);
+    gmVariable pb = beh->Get(&machine, "mainpb");
+    if (pb.m_type != GM_TABLE) return;
+    auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+    const float px = fieldFloat(body, &machine, "x", 0.0f);
+    const float py = fieldFloat(body, &machine, "y", 0.0f);
+    const float screenW = 39.0365f;
+    const float screenH = screenW * 9.0f / 16.0f;
+    const int sx = (int)std::floor(px / screenW);
+    const int sy = (int)std::floor(py / screenH);
+    const int cx = screenField(main, &machine, "currentScreenX");
+    const int cy = screenField(main, &machine, "currentScreenY");
+    if (sx != cx || sy != cy) {
+        main->Set(&machine, "currentScreenX", gmVariable(sx));
+        main->Set(&machine, "currentScreenY", gmVariable(sy));
+        callMethod(machine, mainVar, "enterCurrentScreen", nullptr, 0, nullptr);
+        const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+        if (rooted.m_type == GM_TABLE) {
+            auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+            const int count = all->Count();
+            gmVariable enabled(1);
+            gmVariable disabled(0);
+            for (int index = 0; index < count; ++index) {
+                gmVariable value = all->Get(index);
+                if (value.m_type != GM_TABLE) continue;
+                auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                gmVariable name = table->Get(&machine, "_hostProc");
+                if (name.m_type != GM_STRING) continue;
+                const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+                if (!text || std::strstr(text, "Process") || std::strstr(text, "Platformer_Player")) continue;
+                if (std::strstr(text, "Ground") || std::strstr(text, "Wall") || std::strstr(text, "Hill")) continue;
+                ensureEntityConfigured(machine, table);
+                int ex = sx, ey = sy;
+                gmVariable pb = table->Get(&machine, "mainpb");
+                if (pb.m_type != GM_TABLE) pb = table->Get(&machine, "pbnote");
+                if (pb.m_type == GM_TABLE) {
+                    auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+                    ex = (int)std::floor(fieldFloat(body, &machine, "x", 0.0f) / screenW);
+                    ey = (int)std::floor(fieldFloat(body, &machine, "y", 0.0f) / screenH);
+                } else {
+                    int cx = 0, cy = 0;
+                    entityScreenFromConfigure(table, &machine, cx, cy);
+                    ex = cx;
+                    ey = cy;
+                }
+                if (ex == sx && ey == sy) {
+                    callMethod(machine, value, "reset", nullptr, 0, nullptr);
+                    callMethod(machine, value, "setIsEnabled", &enabled, 1, nullptr);
+                    callMethod(machine, value, "onEnable", nullptr, 0, nullptr);
+                } else {
+                    callMethod(machine, value, "setIsEnabled", &disabled, 1, nullptr);
+                    callMethod(machine, value, "onDisable", nullptr, 0, nullptr);
+                }
+            }
+        }
+    }
+    g_camX = (float)sx * screenW + screenW * 0.5f;
+    g_camY = (float)sy * screenH + screenH * 0.5f;
+    (void)dtMs;
+}
+
+bool ridesGround(const char* text) {
+    if (!text) return false;
+    return std::strstr(text, "Critter") || std::strstr(text, "Goomba");
+}
+
+void settleMover(gmMachine& machine, gmTableObject* all, gmTableObject* body, float radius) {
+    float x = fieldFloat(body, &machine, "x", 0.0f);
+    float y = fieldFloat(body, &machine, "y", 0.0f);
+    float vx = fieldFloat(body, &machine, "vx", 0.0f);
+    float vy = fieldFloat(body, &machine, "vy", 0.0f);
+    if (radius < 0.02f) radius = 0.02f;
+    const int count = all->Count();
+    for (int iter = 0; iter < 3; ++iter) {
+        float bestPen = 0.0f;
+        PolySep best;
+        for (int index = 0; index < count; ++index) {
+            gmVariable value = all->Get(index);
+            if (value.m_type != GM_TABLE) continue;
+            auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            std::vector<std::pair<float, float>> corners;
+            if (!groundPoly(machine, table, corners)) continue;
+            const PolySep sep = separateCircle(x, y, radius, corners);
+            if (!sep.hit || sep.pen <= bestPen) continue;
+            bestPen = sep.pen;
+            best = sep;
+        }
+        if (bestPen <= 0.0f) break;
+        x += best.nx * bestPen;
+        y += best.ny * bestPen;
+    }
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        std::vector<std::pair<float, float>> corners;
+        if (!groundPoly(machine, table, corners)) continue;
+        const PolySep sep = separateCircle(x, y, radius, corners);
+        if (!sep.hit || sep.pen < -0.02f) continue;
+        const float into = vx * sep.nx + vy * sep.ny;
+        if (into < 0.0f) {
+            vx -= sep.nx * into;
+            vy -= sep.ny * into;
+        }
+    }
+    body->Set(&machine, "x", gmVariable(x));
+    body->Set(&machine, "y", gmVariable(y));
+    body->Set(&machine, "vx", gmVariable(vx));
+    body->Set(&machine, "vy", gmVariable(vy));
+}
+
+void stepHostMotion(gmMachine& machine, float dtMs) {
+    if (!(dtMs > 0.0f)) return;
+    if (dtMs > 50.0f) dtMs = 50.0f;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable pb = table->Get(&machine, "mainpb");
+        if (pb.m_type != GM_TABLE) continue;
+        auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        const char* text = nullptr;
+        if (name.m_type == GM_STRING) text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        const bool player = text && std::strstr(text, "Platformer_Player");
+        const float vx = fieldFloat(body, &machine, "vx", 0.0f);
+        const float vy = fieldFloat(body, &machine, "vy", 0.0f);
+        const bool rider = !player && ridesGround(text);
+        // Goomba art is planted on the body origin and grows upward. Settling the
+        // collision circle would park that point a full radius above the floor.
+        const bool feet = text && (std::strstr(text, "Goomba") || std::strstr(text, "Critter"));
+        if (vx != 0.0f || vy != 0.0f) {
+            const float x = fieldFloat(body, &machine, "x", 0.0f) + vx * dtMs;
+            const float y = fieldFloat(body, &machine, "y", 0.0f) + vy * dtMs;
+            body->Set(&machine, "x", gmVariable(x));
+            body->Set(&machine, "y", gmVariable(y));
+        } else if (!player && !rider) {
+            continue;
+        }
+        if (player) keepPlayerOnGround(machine, all, table, body, dtMs);
+        else if (rider) {
+            const float radius = feet ? 0.05f : std::max(0.05f, fieldFloat(body, &machine, "radius", 0.35f));
+            settleMover(machine, all, body, radius);
+        }
+    }
+}
+
+bool entityAnchor(gmMachine& machine, gmTableObject* table, float& x, float& y, float& radius) {
+    if (!table) return false;
+    radius = fieldFloat(table, &machine, "radius", 0.45f);
+    const char* keys[] = {"pbnote", "mainpb"};
+    for (const char* key : keys) {
+        gmVariable pb = table->Get(&machine, key);
+        if (pb.m_type != GM_TABLE) continue;
+        auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+        x = fieldFloat(body, &machine, "x", 0.0f);
+        y = fieldFloat(body, &machine, "y", 0.0f);
+        radius = std::max(radius, fieldFloat(body, &machine, "radius", radius));
+        return true;
+    }
+    gmVariable cd = table->Get(&machine, "configureData");
+    if (cd.m_type != GM_TABLE) return false;
+    auto* cdt = (gmTableObject*)GM_MOBJECT(&machine, cd.m_value.m_ref);
+    if (!tableNumber(cdt, &machine, "posX", x)) return false;
+    tableNumber(cdt, &machine, "posY", y);
+    return true;
+}
+
+std::vector<std::pair<gmTableObject*, gmTableObject*>> g_touches;
+
+void dispatchPlayerTouches(gmMachine& machine) {
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    gmTableObject* player = nullptr;
+    gmVariable playerWho;
+    playerWho.Nullify();
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text || !std::strstr(text, "Platformer_Player")) continue;
+        player = table;
+        playerWho = table->Get(&machine, "Entity");
+        if (playerWho.m_type != GM_TABLE) playerWho = value;
+        break;
+    }
+    if (!player) return;
+    float px = 0, py = 0, pr = 0.5f;
+    if (!entityAnchor(machine, player, px, py, pr)) return;
+    std::vector<std::pair<gmTableObject*, gmTableObject*>> now;
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (table == player) continue;
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text || std::strstr(text, "Process")) continue;
+        if (std::strstr(text, "Ground") || std::strstr(text, "Wall") || std::strstr(text, "Hill")) continue;
+        float x = 0, y = 0, r = 0.45f;
+        if (!entityAnchor(machine, table, x, y, r)) continue;
+        const float reach = pr + r;
+        const float dx = px - x;
+        const float dy = py - y;
+        if (dx * dx + dy * dy > reach * reach) continue;
+        now.push_back({player, table});
+        bool fresh = true;
+        for (const auto& prev : g_touches) {
+            if (prev.first == player && prev.second == table) {
+                fresh = false;
+                break;
+            }
+        }
+        if (!fresh) continue;
+        gmVariable other = table->Get(&machine, "Entity");
+        if (other.m_type != GM_TABLE) other = value;
+        callMethod(machine, value, "onEntityTouch", &playerWho, 1, nullptr);
+        callMethod(machine, playerWho, "onEntityTouch", &other, 1, nullptr);
+        callMethod(machine, value, "onEntityCollide", &playerWho, 1, nullptr);
+        callMethod(machine, playerWho, "onEntityCollide", &other, 1, nullptr);
+    }
+    for (const auto& prev : g_touches) {
+        bool still = false;
+        for (const auto& cur : now) {
+            if (cur.first == prev.first && cur.second == prev.second) {
+                still = true;
+                break;
+            }
+        }
+        if (still || prev.second == nullptr) continue;
+        gmVariable other(prev.second);
+        gmVariable ent = prev.second->Get(&machine, "Entity");
+        if (ent.m_type == GM_TABLE) other = ent;
+        callMethod(machine, gmVariable(prev.second), "onEntitySeparate", &playerWho, 1, nullptr);
+        callMethod(machine, playerWho, "onEntitySeparate", &other, 1, nullptr);
+    }
+    g_touches.swap(now);
+}
+
+float g_screenPX = 0.0f;
+float g_screenPY = 0.0f;
+bool g_screenReady = false;
+
+void notePlayerScreen(gmMachine& machine, gmTableObject* all) {
+    g_screenReady = false;
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text || !std::strstr(text, "Platformer_Player")) continue;
+        gmVariable pb = table->Get(&machine, "mainpb");
+        if (pb.m_type != GM_TABLE) return;
+        auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+        g_screenPX = fieldFloat(body, &machine, "x", 0.0f);
+        g_screenPY = fieldFloat(body, &machine, "y", 0.0f);
+        g_screenReady = true;
+        return;
+    }
+}
+
+bool bodySharesPlayerScreen(gmMachine& machine, gmTableObject* table) {
+    if (!g_screenReady) return true;
+    gmVariable pb = table->Get(&machine, "mainpb");
+    if (pb.m_type != GM_TABLE) return true;
+    auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+    const float screenW = 39.0365f;
+    const float screenH = screenW * 9.0f / 16.0f;
+    const float x = fieldFloat(body, &machine, "x", g_screenPX);
+    const float y = fieldFloat(body, &machine, "y", g_screenPY);
+    return std::floor(x / screenW) == std::floor(g_screenPX / screenW) && std::floor(y / screenH) == std::floor(g_screenPY / screenH);
+}
+
+void stepGameplayBehaviors(gmMachine& machine, const gmVariable& active, const char* method, const gmVariable* arg, int argc) {
+    if (!levelStarted(machine, active)) return;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    float px = 0.0f, py = 0.0f;
+    bool havePlayer = false;
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text || !std::strstr(text, "Platformer_Player")) continue;
+        gmVariable pb = table->Get(&machine, "mainpb");
+        if (pb.m_type != GM_TABLE) break;
+        auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+        px = fieldFloat(body, &machine, "x", 0.0f);
+        py = fieldFloat(body, &machine, "y", 0.0f);
+        havePlayer = true;
+        break;
+    }
+    const float screenW = 39.0365f;
+    const float screenH = screenW * 9.0f / 16.0f;
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (table->Get(&machine, "_hostProc").m_type != GM_STRING) continue;
+        if (!procShouldStep(machine, table)) continue;
+        if (std::strcmp(method, "update") == 0) ensureEntityConfigured(machine, table);
+        if (havePlayer) {
+            gmVariable pb = table->Get(&machine, "mainpb");
+            if (pb.m_type == GM_TABLE) {
+                auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+                const float x = fieldFloat(body, &machine, "x", px);
+                const float y = fieldFloat(body, &machine, "y", py);
+                if (std::floor(x / screenW) != std::floor(px / screenW) || std::floor(y / screenH) != std::floor(py / screenH)) continue;
+            }
+        }
+        const char* text = nullptr;
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type == GM_STRING) {
+            text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+            if (text && procIsTutorialMessage(text)) ensureEntityInited(machine, table);
+        }
+        if (table->Get(&machine, method).m_type != GM_FUNCTION) continue;
+        gmVariable physLink = table->Get(&machine, "PhysicsData");
+        if (physLink.m_type == GM_TABLE) {
+            auto* physics = (gmTableObject*)GM_MOBJECT(&machine, physLink.m_value.m_ref);
+            physics->Set(&machine, "_hostOwner", gmVariable(table));
+            gmVariable mainpb = table->Get(&machine, "mainpb");
+            if (mainpb.m_type == GM_TABLE) physics->Set(&machine, "body", mainpb);
+        }
+        if (failed(callMethod(machine, value, method, arg, argc, nullptr))) dumpLog(machine);
+    }
+}
+
+void stepScriptedEntityDraw(gmMachine& machine, const gmVariable& active) {
+    if (!levelStarted(machine, active)) return;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    const bool savedAspect = g_aspectView;
+    g_aspectView = false;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (!procShouldStep(machine, table)) continue;
+        ensureEntityConfigured(machine, table);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text) continue;
+        const bool tutorialMsg = procIsTutorialMessage(text);
+        const bool tutorialGfx = std::strstr(text, "TutorialGraphics") != nullptr;
+        const bool groundSheet = std::strstr(text, "Ground") || std::strstr(text, "Wall") || std::strstr(text, "Hill");
+        if (groundSheet) continue;
+        if (tutorialGfx && g_autoLevel == "campaignTutorial" && g_tutorialMessageCount > 0) continue;
+        gmVariable pb = table->Get(&machine, "mainpb");
+        if (pb.m_type == GM_TABLE) {
+            auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+            const float x = fieldFloat(body, &machine, "x", 0.0f);
+            const float y = fieldFloat(body, &machine, "y", 0.0f);
+            const float screenW = 39.0365f;
+            const float screenH = screenW * 9.0f / 16.0f;
+            gmVariable mainVar = levelMain(&machine);
+            int sx = 0, sy = 0;
+            if (mainVar.m_type == GM_TABLE) {
+                auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+                sx = screenField(main, &machine, "currentScreenX");
+                sy = screenField(main, &machine, "currentScreenY");
+            }
+            if ((int)std::floor(x / screenW) != sx || (int)std::floor(y / screenH) != sy) continue;
+        }
+        if (tutorialMsg) ensureEntityInited(machine, table);
+        if (table->Get(&machine, "draw").m_type != GM_FUNCTION) continue;
+        if (failed(callMethod(machine, value, "draw", nullptr, 0, nullptr))) dumpLog(machine);
+    }
+    g_aspectView = savedAspect;
+}
+
+void logLevelEntitySummary(gmMachine& machine, const gmVariable& active) {
+    static bool logged = false;
+    if (logged || !levelStarted(machine, active)) return;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    std::unordered_map<std::string, int> counts;
+    int tutorialMsgs = 0;
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable name = table->Get(&machine, "_hostProc");
+        if (name.m_type != GM_STRING) continue;
+        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+        if (!text) continue;
+        ++counts[text];
+        if (procIsTutorialMessage(text)) ++tutorialMsgs;
+    }
+    if (tutorialMsgs == 0 && count < 8) return;
+    logged = true;
+    g_tutorialMessageCount = tutorialMsgs;
+    std::fprintf(stdout, "LEVEL ENTITIES: count=%d TutorialMessage=%d level=%s path=%s/%s.json.z\n", count, tutorialMsgs,
+                 g_autoLevel.c_str(), g_autoPath.c_str(), g_autoLevel.c_str());
+    for (const auto& entry : counts) {
+        if (procIsTutorialMessage(entry.first.c_str()) || std::strstr(entry.first.c_str(), "Tutorial"))
+            std::fprintf(stdout, "  %s x%d\n", entry.first.c_str(), entry.second);
+    }
+}
+
+bool tableNumber(gmTableObject* table, gmMachine* machine, const char* key, float& out) {
+    gmVariable value = table->Get(machine, key);
+    if (value.m_type == GM_FLOAT) {
+        out = value.m_value.m_float;
+        return true;
+    }
+    if (value.m_type == GM_INT) {
+        out = (float)value.m_value.m_int;
+        return true;
+    }
+    return false;
+}
+
+void emitWorldTri(float x0, float y0, float x1, float y1, float x2, float y2, const Colour& colour) {
+    if (!g_draw) return;
+    const bool saved = g_aspectView;
+    g_aspectView = false;
+    float left = 0, right = 0, bottom = 0, top = 0;
+    viewRect(left, right, bottom, top);
+    g_aspectView = saved;
+    DrawVert verts[3];
+    const float xs[3] = {x0, x1, x2};
+    const float ys[3] = {y0, y1, y2};
+    for (int i = 0; i < 3; ++i) {
+        verts[i].x = xs[i];
+        verts[i].y = ys[i];
+        verts[i].r = colour.r;
+        verts[i].g = colour.g;
+        verts[i].b = colour.b;
+        verts[i].a = colour.a;
+    }
+    RecTri rec;
+    rec.tex = 0;
+    rec.v[0] = verts[0];
+    rec.v[1] = verts[1];
+    rec.v[2] = verts[2];
+    rec.left = left;
+    rec.right = right;
+    rec.bottom = bottom;
+    rec.top = top;
+    // Ground sits in front of the player ball (PLAYER_Z is 0) so the floor covers the lower half.
+    rec.z = 1.0f;
+    dlist(0).tris.push_back(rec);
+    dlist(0).dirty = true;
+}
+
+void drawLevelGrounds(gmMachine& machine) {
+    if (!g_draw) return;
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type != GM_TABLE) return;
+    auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    const int count = all->Count();
+    for (int index = 0; index < count; ++index) {
+        gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        gmVariable nameVar = table->Get(&machine, "_hostProc");
+        if (nameVar.m_type != GM_STRING) continue;
+        const char* name = ((gmStringObject*)GM_MOBJECT(&machine, nameVar.m_value.m_ref))->GetString();
+        if (!name) continue;
+        const bool ground = std::strstr(name, "Ground") || std::strstr(name, "Wall") || std::strstr(name, "Hill");
+        if (!ground || std::strstr(name, "Process")) continue;
+        gmVariable cdVar = table->Get(&machine, "configureData");
+        if (cdVar.m_type != GM_TABLE) continue;
+        auto* cd = (gmTableObject*)GM_MOBJECT(&machine, cdVar.m_value.m_ref);
+        float px = 0, py = 0;
+        if (!tableNumber(cd, &machine, "posX", px) || !tableNumber(cd, &machine, "posY", py)) {
+            gmVariable physics = table->Get(&machine, "PhysicsData");
+            if (physics.m_type != GM_TABLE) continue;
+            auto* phys = (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref);
+            gmVariable body = phys->Get(&machine, "body");
+            if (body.m_type != GM_TABLE) continue;
+            auto* bodyTable = (gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref);
+            if (!tableNumber(bodyTable, &machine, "x", px) || !tableNumber(bodyTable, &machine, "y", py)) continue;
+        }
+        const char* xs[] = {"ax", "bx", "cx", "dx"};
+        const char* ys[] = {"ay", "by", "cy", "dy"};
+        std::vector<std::pair<float, float>> corners;
+        for (int i = 0; i < 4; ++i) {
+            float x = 0, y = 0;
+            if (!tableNumber(table, &machine, xs[i], x) || !tableNumber(table, &machine, ys[i], y)) {
+                if (!tableNumber(cd, &machine, xs[i], x) || !tableNumber(cd, &machine, ys[i], y)) break;
+            }
+            corners.push_back({x, y});
+        }
+        if (corners.size() < 3) continue;
+        double cx = 0, cy = 0;
+        for (auto& corner : corners) {
+            cx += corner.first;
+            cy += corner.second;
+        }
+        cx /= (double)corners.size();
+        cy /= (double)corners.size();
+        double maxR = 0;
+        for (auto& corner : corners) maxR = std::max(maxR, std::hypot(corner.first - cx, corner.second - cy));
+        const bool alreadyWorld = std::hypot(cx, cy) > maxR + 0.5;
+        if (!alreadyWorld) {
+            for (auto& corner : corners) {
+                corner.first += px;
+                corner.second += py;
+            }
+        }
+        float style = 0;
+        tableNumber(cd, &machine, "style", style);
+        const char* colourName = "ground_fill";
+        if ((int)style == 1) colourName = "ground_noClimb_fill";
+        else if ((int)style == 2) colourName = "fire";
+        else if ((int)style == 3) colourName = "danger_fill";
+        Colour colour{0.20f, 0.16f, 0.07f, 1.0f};
+        if ((int)style == 0) colour = {0.93f, 0.94f, 0.90f, 1.0f};
+        else if ((int)style == 2 || (int)style == 3) colour = {0.86f, 0.16f, 0.14f, 1.0f};
+        schemeColour(colourName, colour);
+        for (size_t i = 1; i + 1 < corners.size(); ++i)
+            emitWorldTri(corners[0].first, corners[0].second, corners[i].first, corners[i].second, corners[i + 1].first,
+                         corners[i + 1].second, colour);
+    }
+}
+
+std::string findPsarc(const std::string& given) {
+    if (!given.empty()) return given;
+    const char* candidates[] = {
+        "gamedata/NPUA80543/USRDIR/game_data.psarc",
+        "../gamedata/NPUA80543/USRDIR/game_data.psarc",
+        "game_data.psarc",
+    };
+    for (const char* c : candidates) {
+        std::ifstream in(c, std::ios::binary);
+        if (in) return c;
+    }
+    return candidates[0];
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string psarc;
+    std::string scriptPath = "Main.gm";
+    std::string level;
+    std::string levelPath = "Platformer/levels";
+    std::string mode = "play";
+    int frames = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--psarc" && i + 1 < argc) psarc = argv[++i];
+        else if (arg == "--script" && i + 1 < argc) scriptPath = argv[++i];
+        else if (arg == "--level" && i + 1 < argc) level = argv[++i];
+        else if (arg == "--level-path" && i + 1 < argc) levelPath = argv[++i];
+        else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
+        else if (arg == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
+    }
+
+    Vfs vfs;
+    setAutoLoad(level, levelPath, mode);
+    const std::string archive = findPsarc(psarc);
+    if (!vfs.mountPsarc(archive)) {
+        std::fprintf(stderr, "failed to mount psarc %s\n", archive.c_str());
+        return 1;
+    }
+    g_vfs = &vfs;
+    loadColoursFromVfs();
+
+    const auto text = vfs.readText(scriptPath);
+    if (!text) {
+        std::fprintf(stderr, "failed to read %s\n", scriptPath.c_str());
+        return 1;
+    }
+
+    gmMachine::s_printCallback = printCallback;
+    gmMachine::s_machineCallback = machineCallback;
+    gmMachine machine;
+    g_machine = &machine;
+    machine.SetDebugMode(true);
+    // Retail scripts use true/false as literals (see pc/src/gm.cpp). GameMonkey compiles them as globals.
+    machine.GetGlobals()->Set(&machine, "true", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "false", gmVariable(0));
+    machine.GetGlobals()->Set(&machine, "OSID_PS3", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "OSID_NGP", gmVariable(2));
+    machine.GetGlobals()->Set(&machine, "OSID_WIN32", gmVariable(3));
+    machine.GetGlobals()->Set(&machine, "OSID_OSX", gmVariable(4));
+    machine.GetGlobals()->Set(&machine, "TARGETID_RETAIL", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "BASE_NOTE", gmVariable(60));
+    {
+        const char* pitch[] = {"C", "Cs", "D", "Ds", "E", "F", "Fs", "G", "Gs", "A", "As", "B"};
+        for (int oct = 0; oct <= 8; ++oct) {
+            for (int semi = 0; semi < 12; ++semi) {
+                const std::string name = std::string(pitch[semi]) + std::to_string(oct);
+                machine.GetGlobals()->Set(&machine, name.c_str(), gmVariable((oct + 1) * 12 + semi));
+            }
+        }
+    }
+    machine.RegisterLibraryFunction("SYSTEM_GetOSID", gm_getOsid);
+    machine.RegisterLibraryFunction("_", gm_localize);
+    machine.RegisterLibraryFunction("trace", gm_trace, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomInteger", gm_randInt, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomReal", gm_randReal, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomDir", gm_randDir, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomBoolean", gm_randBool, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomSign", gm_randSign, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomSignAndReal", gm_randReal, "GameSystem");
+    machine.RegisterLibraryFunction("getRandomAngle", gm_randAngle, "GameSystem");
+    machine.RegisterLibraryFunction("resetSimulationTimer", gm_resetSimulationTimer, "GameSystem");
+    machine.RegisterLibraryFunction("resetPlayTimer", gm_resetSimulationTimer, "GameSystem");
+    machine.RegisterLibraryFunction("getProcessCount", gm_processCount, "GameSystem");
+    machine.RegisterLibraryFunction("getProcessByIndex", gm_getProcessByIndex, "GameSystem");
+    machine.RegisterLibraryFunction("startNewProcessList", gm_startNewProcessList, "GameSystem");
+    machine.RegisterLibraryFunction("isProcessRunning", gm_isProcessRunning, "GameSystem");
+    machine.RegisterLibraryFunction("setIsInputEnabled", gm_setIsInputEnabled, "GameSystem");
+    machine.RegisterLibraryFunction("setALevelLoaded", gm_setALevelLoaded, "GameSystem");
+    machine.RegisterLibraryFunction("getCurrentStep", gm_getCurrentStep, "MainSequencer");
+    machine.RegisterLibraryFunction("getBPM", gm_getBPM, "MainSequencer");
+    machine.RegisterLibraryFunction("setBPM", gm_setBPM, "MainSequencer");
+    machine.RegisterLibraryFunction("start", gm_seqStart, "MainSequencer");
+    machine.RegisterLibraryFunction("play", gm_seqStart, "MainSequencer");
+    machine.RegisterLibraryFunction("isPlaying", gm_seqIsPlaying, "MainSequencer");
+    machine.RegisterLibraryFunction("stop", gm_seqStop, "MainSequencer");
+    machine.RegisterLibraryFunction("gotoStep", gm_seqGoto, "MainSequencer");
+    machine.RegisterLibraryFunction("getMSPerStep", gm_seqMsPerStep, "MainSequencer");
+    machine.RegisterLibraryFunction("getMSTillNextStep", gm_seqMsTillNext, "MainSequencer");
+    machine.RegisterLibraryFunction("getMSTillNextStepAccurate", gm_seqMsTillNext, "MainSequencer");
+    machine.RegisterLibraryFunction("getNumStepsPerPattern", gm_seqNumSteps, "MainSequencer");
+    machine.RegisterLibraryFunction("clearTriggers", gm_seqClear, "MainSequencer");
+    machine.RegisterLibraryFunction("setNumStepsPerPattern", gm_seqSetNumSteps, "MainSequencer");
+    machine.RegisterLibraryFunction("setTrigger", gm_seqSetTrigger, "MainSequencer");
+    machine.RegisterLibraryFunction("addTrigger", gm_seqSetTrigger, "MainSequencer");
+    machine.RegisterLibraryFunction("getNextNoteStep", gm_seqNextNote, "MainSequencer");
+    machine.RegisterLibraryFunction("setTriggerOnNext", gm_seqSetTriggerOnNext, "MainSequencer");
+    machine.RegisterLibraryFunction("setIsShouldDrawEntities", gm_dlNop, "Video");
+    machine.RegisterLibraryFunction("debug_clearWorldMarkers", gm_dlNop, "Video");
+    machine.RegisterLibraryFunction("destroyAllRenderBufferTextures", gm_dlNop, "Video");
+    machine.RegisterLibraryFunction("destroyAllShaders", gm_dlNop, "Video");
+    machine.RegisterLibraryFunction("setIsLoading", gm_setIsLoading, "GameSystem");
+    machine.RegisterLibraryFunction("setIsShouldUpdateEntities", gm_setIsShouldUpdateEntities, "GameSystem");
+    machine.RegisterLibraryFunction("isShouldUpdateEntities", gm_isShouldUpdateEntities, "GameSystem");
+    machine.RegisterLibraryFunction("getMSSincePlayStart", gm_msSincePlay, "GameSystem");
+    machine.RegisterLibraryFunction("getMSAlive", gm_msSincePlay, "GameSystem");
+    machine.RegisterLibraryFunction("MATH_REAL", gm_mathReal);
+    machine.RegisterLibraryFunction("MATH_INT", gm_mathInt);
+    machine.RegisterLibraryFunction("MATH_ABS", gm_math1, nullptr, (const void*)(intptr_t)1);
+    machine.RegisterLibraryFunction("MATH_FLOOR", gm_math1, nullptr, (const void*)(intptr_t)2);
+    machine.RegisterLibraryFunction("MATH_SQRT", gm_math1, nullptr, (const void*)(intptr_t)3);
+    machine.RegisterLibraryFunction("MATH_SIN", gm_math1, nullptr, (const void*)(intptr_t)4);
+    machine.RegisterLibraryFunction("MATH_COS", gm_math1, nullptr, (const void*)(intptr_t)5);
+    machine.RegisterLibraryFunction("MATH_MIN", gm_mathMin);
+    machine.RegisterLibraryFunction("MATH_MAX", gm_mathMax);
+    machine.RegisterLibraryFunction("MATH_POW", gm_mathPow);
+    machine.RegisterLibraryFunction("MATH_SIGN", gm_mathSign);
+    machine.RegisterLibraryFunction("MATH_MINI", gm_mathMin);
+    machine.RegisterLibraryFunction("MATH_MAXI", gm_mathMax);
+    machine.RegisterLibraryFunction("MATH_MOD", gm_mathMod);
+    machine.RegisterLibraryFunction("MATH_ATAN2", gm_mathAtan2);
+    machine.RegisterLibraryFunction("MATH_ROUND", gm_mathInt);
+    machine.RegisterLibraryFunction("MATH_SIN_POW", gm_math1, nullptr, (const void*)(intptr_t)4);
+    machine.RegisterLibraryFunction("MATH_COS_POW", gm_math1, nullptr, (const void*)(intptr_t)5);
+    machine.RegisterLibraryFunction("PULSEPERC", gm_pulsePerc);
+    machine.RegisterLibraryFunction("SAVEDATA_setSaveSystemSafe", gm_setSaveSystemSafe);
+    machine.RegisterLibraryFunction("GAME_RegisterFunctionCallbacks", gm_registerFunctionCallbacks);
+    machine.RegisterLibraryFunction("OnlineCoodrinator_isOnline", gm_coodrinatorIsOnline);
+    machine.RegisterLibraryFunction("OnlineCoordinator_IsOnline", gm_coordinatorIsOnline);
+    machine.RegisterLibraryFunction("TRIANGLELFO", gm_triangleLfo);
+    machine.RegisterLibraryFunction("COLOUR", gm_colour);
+    machine.RegisterLibraryFunction("GAME_IsEffectOn", gm_effectOn);
+    machine.RegisterLibraryFunction("load", gm_colourLoad, "ColourManager");
+    machine.RegisterLibraryFunction("getColour", gm_colourGet, "ColourManager");
+    machine.RegisterLibraryFunction("setColour", gm_colourSet, "ColourManager");
+    machine.RegisterLibraryFunction("getColourID", gm_colourGetId, "ColourManager");
+    machine.RegisterLibraryFunction("getColourNames", gm_colourGetNames, "ColourManager");
+    machine.RegisterLibraryFunction("getCurrentFilename", gm_colourGetFilename, "ColourManager");
+    machine.RegisterLibraryFunction("save", gm_colourSave, "ColourManager");
+    machine.RegisterLibraryFunction("makeInterpolatedColour", gm_colourLerp, "ColourManager");
+    machine.RegisterLibraryFunction("ENTITY_GetType", gm_entityGetType);
+    machine.RegisterLibraryFunction("ENTITY_GetTypeName", gm_entityGetTypeName);
+    machine.RegisterLibraryFunction("hack_setEnabled", gm_hackSetEnabled, "Audio");
+    machine.RegisterLibraryFunction("setMasterVolume", gm_setMasterVolume, "Audio");
+    machine.RegisterLibraryFunction("getMasterVolume", gm_audioGetMaster, "Audio");
+    machine.RegisterLibraryFunction("loadSound", gm_audioLoad, "Audio");
+    machine.RegisterLibraryFunction("playSound", gm_audioPlay, "Audio");
+    machine.RegisterLibraryFunction("playSoundSlicker", gm_audioPlay, "Audio");
+    machine.RegisterLibraryFunction("playSoundWithMixer", gm_audioPlay, "Audio");
+    machine.RegisterLibraryFunction("getSoundLength", gm_audioSoundLength, "Audio");
+    machine.RegisterLibraryFunction("setVoiceVolume", gm_audioSetVolume, "Audio");
+    machine.RegisterLibraryFunction("setVoicePosition", gm_audioSetPosition, "Audio");
+    machine.RegisterLibraryFunction("setVoiceLoopCount", gm_audioSetLoopCount, "Audio");
+    machine.RegisterLibraryFunction("setVoiceSpeed", gm_audioSetSpeed, "Audio");
+    machine.RegisterLibraryFunction("isVoiceValid", gm_audioVoiceValid, "Audio");
+    machine.RegisterLibraryFunction("stopVoice", gm_audioStop, "Audio");
+    machine.RegisterLibraryFunction("stopSound", gm_audioStop, "Audio");
+    machine.RegisterLibraryFunction("stopAllVoices", gm_audioStopAll, "Audio");
+    machine.RegisterLibraryFunction("typeName", gm_typeName);
+    machine.RegisterLibraryFunction("ENTITYBASE_ClearMixer", gm_clearMixer);
+    machine.RegisterLibraryFunction("ENTITYBASE_SetMixerData", gm_setMixerData);
+    machine.RegisterLibraryFunction("ENTITYLISTREFCONTAINER", gm_entityList);
+    machine.RegisterLibraryFunction("INTLISTREFCONTAINER", gm_entityList);
+    machine.RegisterLibraryFunction("getEntityUpdateProcess", gm_getEntityUpdateProcess, "GameSystem");
+    machine.RegisterLibraryFunction("isAutoLoadLevel", gm_isAutoLoadLevel, "GameSystem");
+    machine.RegisterLibraryFunction("getAutoLoadMode", gm_getAutoLoadMode, "GameSystem");
+    machine.RegisterLibraryFunction("getAutoLoadLevel", gm_getAutoLoadLevel, "GameSystem");
+    machine.RegisterLibraryFunction("getAutoLoadPath", gm_getAutoLoadPath, "GameSystem");
+    machine.RegisterLibraryFunction("getAutoLoadArea", gm_getAutoLoadArea, "GameSystem");
+    machine.RegisterLibraryFunction("SPLASHSCREEN_FinalizeSplashScreenAndGetResults", gm_splashResults);
+    machine.RegisterLibraryFunction("loadTableFromXMLFile", gm_loadXml, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("loadTableFromCompressedXMLFile", gm_loadXml, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("loadTableFromJsonFile", gm_loadJson, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("loadTableFromCompressedJsonFile", gm_loadJson, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("clean", gm_gmsClean, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("setIsCheckingInfiniteLoop", gm_gmsSetIsCheckingInfiniteLoop, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("getNumObjectsInGC", gm_gmsGetNumObjectsInGC, "GameMonkeyScript");
+    machine.RegisterLibraryFunction("SAVEDATA_getSystemFreeSpaceQuota", gm_freeQuota);
+    machine.RegisterLibraryFunction("SAVEDATA_doRequest", gm_doRequest);
+    machine.RegisterLibraryFunction("SAVEDATA_isRequestDone", gm_requestDone);
+    machine.RegisterLibraryFunction("raycastOne", gm_raycastOne, "Physics");
+    machine.RegisterLibraryFunction("SYSTEMHELPER_NotifyEvent", gm_notifyEvent);
+    machine.RegisterLibraryFunction("isShapeSensor", gm_isShapeSensor, "Physics");
+    machine.RegisterLibraryFunction("getEntityFromShapeID", gm_entityFromShape, "Physics");
+    machine.RegisterLibraryFunction("getBodyFromShapeID", gm_bodyFromShape, "Physics");
+    machine.RegisterLibraryFunction("PHYSICSBODY_GetBodyByID", gm_bodyById);
+    machine.RegisterLibraryFunction("isKeyPressed", gm_keyPressed, "Input");
+    machine.RegisterLibraryFunction("isControllerPresent", gm_controllerPresent, "Input");
+    machine.RegisterLibraryFunction("getJoystickAxis", gm_joyAxis, "Input");
+    machine.RegisterLibraryFunction("getFrontTouchCount", gm_touchCount, "Input");
+    machine.RegisterLibraryFunction("getBackTouchCount", gm_touchCount, "Input");
+    machine.RegisterLibraryFunction("getMousePos", gm_mousePos, "Input");
+    machine.RegisterLibraryFunction("getMousePosVec", gm_mousePos, "Input");
+    machine.RegisterLibraryFunction("isAltPressed", gm_altPressed, "Input");
+    machine.RegisterLibraryFunction("isShiftPressed", gm_shiftPressed, "Input");
+    machine.RegisterLibraryFunction("isControlPressed", gm_controlPressed, "Input");
+    const char* keys[] = {
+        "KEYBOARD_UP", "KEYBOARD_DOWN", "KEYBOARD_LEFT", "KEYBOARD_RIGHT", "KEYBOARD_SPACE", "KEYBOARD_ENTER",
+        "KEYBOARD_ESCAPE", "KEYBOARD_TAB", "KEYBOARD_BACKSPACE", "KEYBOARD_LEFTSHIFT", "KEYBOARD_RIGHTSHIFT",
+        "KEYBOARD_LEFTCONTROL", "KEYBOARD_RIGHTCONTROL", "KEYBOARD_LEFTALT", "KEYBOARD_A", "KEYBOARD_B",
+        "KEYBOARD_C", "KEYBOARD_D", "KEYBOARD_E", "KEYBOARD_F", "KEYBOARD_G", "KEYBOARD_H", "KEYBOARD_I",
+        "KEYBOARD_J", "KEYBOARD_K", "KEYBOARD_L", "KEYBOARD_M", "KEYBOARD_N", "KEYBOARD_O", "KEYBOARD_P",
+        "KEYBOARD_Q", "KEYBOARD_R", "KEYBOARD_S", "KEYBOARD_T", "KEYBOARD_U", "KEYBOARD_V", "KEYBOARD_W",
+        "KEYBOARD_X", "KEYBOARD_Y", "KEYBOARD_Z", "KEYBOARD_0", "KEYBOARD_1", "KEYBOARD_2", "KEYBOARD_3",
+        "KEYBOARD_4", "KEYBOARD_5", "KEYBOARD_6", "KEYBOARD_7", "KEYBOARD_8", "KEYBOARD_9", "KEYBOARD_F1",
+        "KEYBOARD_F2", "KEYBOARD_F3", "KEYBOARD_F4", "KEYBOARD_F5", "KEYBOARD_F6", "KEYBOARD_F9", "KEYBOARD_F11",
+        "JOYSTICK0_UP", "JOYSTICK0_DOWN", "JOYSTICK0_LEFT", "JOYSTICK0_RIGHT", "JOYSTICK0_CROSS", "JOYSTICK0_CIRCLE",
+        "JOYSTICK0_SQUARE", "JOYSTICK0_TRIANGLE", "JOYSTICK0_L1", "JOYSTICK0_R1", "JOYSTICK0_L2", "JOYSTICK0_R2",
+        "JOYSTICK0_START", "JOYSTICK0_SELECT", "JOYSTICK0_ACCEPT", "JOYSTICK0_CANCEL", "JOYSTICK0_LS_UP",
+        "JOYSTICK0_LS_DOWN", "JOYSTICK0_LS_LEFT", "JOYSTICK0_LS_RIGHT", "JOYSTICK0_RS_UP", "JOYSTICK0_RS_DOWN",
+    };
+    for (int i = 0; i < (int)(sizeof(keys) / sizeof(keys[0])); ++i)
+        machine.GetGlobals()->Set(&machine, keys[i], gmVariable(i + 1));
+    machine.RegisterLibraryFunction("getAllEntities", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getRandomEntity", gm_getRandomEntity, "EntityManager");
+    machine.RegisterLibraryFunction("getRandomPlayer", gm_getRandomPlayer, "EntityManager");
+    machine.RegisterLibraryFunction("getAllNonManualEntities", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getAllPlayerEntities", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getAllPlayerEntitiesRandomly", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getEntitiesNear", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getEntitiesRoughlyWithin", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getNumEntities", gm_entityCount, "EntityManager");
+    machine.RegisterLibraryFunction("getNumPlayers", gm_entityCount, "EntityManager");
+    machine.RegisterLibraryFunction("flush", gm_entityFlush, "EntityManager");
+    machine.RegisterLibraryFunction("deleteAllEntities", gm_deleteAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("createEntity", gm_createEntity, "EntityManager");
+    machine.RegisterLibraryFunction("createEntityAsPlayer", gm_createEntity, "EntityManager");
+    machine.RegisterLibraryFunction("SetIsOccludingUpdates", gm_occludeUpdates);
+    machine.RegisterLibraryFunction("SuperTool", gm_occludeUpdates);
+    machine.RegisterLibraryFunction("SYSTEM_GetOSDescription", gm_osDescription);
+    machine.RegisterLibraryFunction("ClearTable", gm_clearTable);
+    machine.RegisterLibraryFunction("INSTRUMENT", gm_instrument);
+    machine.RegisterLibraryFunction("SEQUENCER", gm_stubTable);
+    machine.RegisterLibraryFunction("SEQUENCERACTION", gm_stubTable);
+    machine.RegisterLibraryFunction("ENVELOPE", gm_envelope);
+    machine.GetGlobals()->Set(&machine, "SW", gmVariable(39.0365f / 64.0f));
+    machine.GetGlobals()->Set(&machine, "PX2SW", gmVariable(39.0365f / 1280.0f));
+    machine.GetGlobals()->Set(&machine, "PI", gmVariable(3.141592653589793f));
+    machine.GetGlobals()->Set(&machine, "TWOPI", gmVariable(6.283185307179586f));
+    machine.GetGlobals()->Set(&machine, "PIBYTWO", gmVariable(1.5707963267948966f));
+    machine.GetGlobals()->Set(&machine, "PLAYER_Z", gmVariable(0.0f));
+    machine.GetGlobals()->Set(&machine, "GROUND_Z", gmVariable(1.0f));
+    machine.GetGlobals()->Set(&machine, "FIREGROUND_Z", gmVariable(1.2f));
+    machine.GetGlobals()->Set(&machine, "PLAYER_MODE_NOTE_Z", gmVariable(4.0f));
+    machine.GetGlobals()->Set(&machine, "FRONT_Z", gmVariable(5.0f));
+    machine.GetGlobals()->Set(&machine, "BG_Z", gmVariable(-2.0f));
+    machine.GetGlobals()->Set(&machine, "ZINCER", gmVariable(0.001f));
+    machine.GetGlobals()->Set(&machine, "NORMAL_GROUNDSTYLEID", gmVariable(0));
+    machine.GetGlobals()->Set(&machine, "NOCLIMB_GROUNDSTYLEID", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "FIRE_GROUNDSTYLEID", gmVariable(2));
+    machine.GetGlobals()->Set(&machine, "DANGER_GROUNDSTYLEID", gmVariable(3));
+    machine.GetGlobals()->Set(&machine, "ICE_GROUNDSTYLEID", gmVariable(4));
+    machine.GetGlobals()->Set(&machine, "MUD_GROUNDSTYLEID", gmVariable(5));
+    machine.GetGlobals()->Set(&machine, "BOUNCY_GROUNDSTYLEID", gmVariable(6));
+    machine.GetGlobals()->Set(&machine, "TEXTALIGN_LEFT", gmVariable(0));
+    machine.GetGlobals()->Set(&machine, "TEXTALIGN_CENTER", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "TEXTALIGN_RIGHT", gmVariable(2));
+    machine.GetGlobals()->Set(&machine, "SELECTED_ENTITY_DESCRIPTION", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "BACK_CONVERSION", gmVariable(0.008f));
+    machine.RegisterLibraryFunction("SEQUENCE_FromTable", gm_dlNop);
+    machine.RegisterLibraryFunction("SEQUENCE_FromString", gm_dlNop);
+    machine.RegisterLibraryFunction("SEQUENCE_ToTable", gm_dlNop);
+    machine.RegisterLibraryFunction("SEQUENCE_ToString", gm_dlNop);
+    machine.GetGlobals()->Set(&machine, "SIXTEENTH_NOTE", gmVariable(2));
+    machine.GetGlobals()->Set(&machine, "EIGHTH_NOTE", gmVariable(4));
+    machine.GetGlobals()->Set(&machine, "QUARTER_NOTE", gmVariable(8));
+    machine.GetGlobals()->Set(&machine, "HALF_NOTE", gmVariable(16));
+    machine.GetGlobals()->Set(&machine, "WHOLE_NOTE", gmVariable(32));
+    const char* categories[] = {
+        "PLAYER_COLLISION_CATEGORY", "PLAYERSENSOR_COLLISION_CATEGORY", "GROUND_COLLISION_CATEGORY",
+        "STRUCTURE_COLLISION_CATEGORY", "CREATURE_COLLISION_CATEGORY", "DANGER_COLLISION_CATEGORY",
+        "BOULDER_COLLISION_CATEGORY", "BULLET_COLLISION_CATEGORY", "SCREENWALL_COLLISION_CATEGORY",
+        "LINE_COLLISION_CATEGORY", "INTERACTIVE_COLLISION_CATEGORY", "VISUAL_COLLISION_CATEGORY",
+        "MOVING_ENTITY_COLLISION_CATEGORY",
+    };
+    for (int i = 0; i < (int)(sizeof(categories) / sizeof(categories[0])); ++i)
+        machine.GetGlobals()->Set(&machine, categories[i], gmVariable(1 << i));
+    machine.RegisterLibraryFunction("runProcess", gm_runProcess, "GameSystem");
+    machine.RegisterLibraryFunction("getProcess", gm_getProcess, "GameSystem");
+    machine.RegisterLibraryFunction("vector2D", gm_vector2D);
+    machine.RegisterLibraryFunction("MATHUTIL_CalculateExponentialDecay", gm_expDecay);
+    machine.RegisterLibraryFunction("MATHUTIL_CalculateExponentialDecayReversed", gm_expDecayRev);
+    machine.RegisterLibraryFunction("MATHUTIL_GETINRANGE", gm_inRange);
+    machine.RegisterLibraryFunction("MATHUTIL_GetPercentageInRange", gm_percentageInRange);
+    machine.RegisterLibraryFunction("MATHUTIL_GetAngleRad", gm_angleRad);
+    machine.RegisterLibraryFunction("MATHUTIL_GetSignedAngleDistance", gm_signedAngleDistance);
+    machine.RegisterLibraryFunction("MATHUTIL_FindClosestPointOnLine", gm_closestPointOnLine);
+    machine.RegisterLibraryFunction("MATHUTIL_GetRadiansBetween", gm_radiansBetween);
+    machine.RegisterLibraryFunction("MATHUTIL_Rotate", gm_rotateVec);
+    machine.RegisterLibraryFunction("GAME_CalculateFillVerts", gm_fillVerts);
+    machine.RegisterLibraryFunction("GAME_CalculateTriangleFillVerts", gm_fillTriVerts);
+    machine.RegisterTypeOperator(GM_TABLE, O_GETDOT, nullptr, opTableGetDot);
+    machine.RegisterTypeOperator(GM_TABLE, O_SETDOT, nullptr, opTableSetDot);
+    machine.RegisterTypeOperator(GM_TABLE, O_ADD, nullptr, opTableAdd);
+    machine.RegisterTypeOperator(GM_TABLE, O_SUB, nullptr, opTableSub);
+    machine.RegisterTypeOperator(GM_TABLE, O_MUL, nullptr, opTableMul);
+    machine.RegisterTypeOperator(GM_STRING, O_MUL, nullptr, opStringMul);
+    machine.RegisterTypeOperator(GM_TABLE, O_DIV, nullptr, opTableDiv);
+    machine.RegisterTypeOperator(GM_TABLE, O_NEG, nullptr, opTableNeg);
+    machine.RegisterLibraryFunction("PRINTINFO", gm_printInfo);
+    machine.RegisterLibraryFunction("IsNull", gm_isNull);
+    machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledPolygon", gm_drawFilledPolygon);
+    machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledCircle", gm_drawFilledCircle);
+    machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledDonut", gm_drawFilledDonut);
+    machine.RegisterLibraryFunction("getTexture", gm_getTexture, "Video");
+    machine.RegisterLibraryFunction("loadTexture", gm_videoLoadTexture, "Video");
+    machine.RegisterLibraryFunction("unloadTextureByHandle", gm_videoUnloadTextureByHandle, "Video");
+    machine.RegisterLibraryFunction("unloadTexture", gm_videoUnloadTextureByHandle, "Video");
+    machine.RegisterLibraryFunction("artTestUnloadTexturesFromFile", gm_dlNop, "Video");
+    machine.RegisterLibraryFunction("createDrawList", gm_createDrawList, "Video");
+    machine.RegisterLibraryFunction("createDynamicDrawList", gm_createDrawList, "Video");
+    machine.RegisterLibraryFunction("loadAnimation", gm_loadAnimation, "Video");
+    machine.RegisterLibraryFunction("beginShape", gm_videoBeginShape, "Video");
+    registerInputKeys(machine);
+    machine.RegisterLibraryFunction("COLOURSCHEME_SetColour", gm_schemeSetColour);
+    machine.RegisterLibraryFunction("COLOURSCHEME_SetInterpolatedColour", gm_schemeSetInterpolated);
+    machine.RegisterLibraryFunction("COLOURSCHEME_SetAnimationPaletteColour", gm_setAnimationPaletteColour);
+    machine.RegisterLibraryFunction("COLOURSCHEME_SetGeneratedPaletteColour", gm_setGeneratedPaletteColour);
+    machine.RegisterLibraryFunction("COLOURSCHEME_SetTexturePaletteColour", gm_dlNop);
+    machine.RegisterLibraryFunction("COLOURSCHEME_SetColourScheme", gm_setColourScheme);
+    const char* shapeTypes[] = {"SHAPETYPE_LINES", "SHAPETYPE_LINESTRIP", "SHAPETYPE_LINELOOP", "SHAPETYPE_TRIANGLES",
+                                "SHAPETYPE_TRIANGLESTRIP", "SHAPETYPE_TRIANGLEFAN", "SHAPETYPE_QUADS"};
+    for (int i = 0; i < 7; ++i) machine.GetGlobals()->Set(&machine, shapeTypes[i], gmVariable(i));
+    {
+        gmVariable video = machine.GetGlobals()->Get(&machine, "Video");
+        if (video.m_type == GM_TABLE) {
+            bindDrawSurface(&machine, (gmTableObject*)GM_MOBJECT(&machine, video.m_value.m_ref));
+            ensureVideoDrawList(&machine);
+        }
+    }
+    machine.RegisterLibraryFunction("PHYSICSSHAPECOLLECTIONDEF", gm_shapeDef);
+    machine.RegisterLibraryFunction("loadScript", gm_loadScript, "GameMonkeyScript", &vfs);
+
+    const auto popup = vfs.readText("Platformer/CoryPopup.gm");
+    if (!popup) {
+        std::fprintf(stderr, "failed to read Platformer/CoryPopup.gm\n");
+        return 1;
+    }
+    if (machine.ExecuteString(popup->c_str(), nullptr, true, "Platformer/CoryPopup.gm")) {
+        dumpLog(machine);
+        return 1;
+    }
+    if (dumpLog(machine)) return 0;
+
+    const int errors = machine.ExecuteString(text->c_str(), nullptr, true, scriptPath.c_str());
+    if (errors) {
+        dumpLog(machine);
+        return 1;
+    }
+    if (dumpLog(machine)) return 0;
+    ensureGlobalVertexBuffers(machine);
+    if (!bootMain(machine)) return 1;
+    if (dumpLog(machine)) return 0;
+    if (machine.GetGlobals()->Get(&machine, "VIDEOHELPER_DrawFilledRect").m_type != GM_FUNCTION)
+        machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledRect", gm_drawFilledRect);
+    if (machine.GetGlobals()->Get(&machine, "VIDEOHELPER_DrawRect").m_type != GM_FUNCTION)
+        machine.RegisterLibraryFunction("VIDEOHELPER_DrawRect", gm_drawRect);
+    if (machine.GetGlobals()->Get(&machine, "VIDEOHELPER_DrawFilledRectCentered").m_type != GM_FUNCTION)
+        machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledRectCentered", gm_drawFilledRectCentered);
+    if (machine.GetGlobals()->Get(&machine, "VIDEOHELPER_DrawFilledRoundedRectCentered").m_type != GM_FUNCTION)
+        machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledRoundedRectCentered", gm_drawFilledRoundRect);
+    if (machine.GetGlobals()->Get(&machine, "VIDEOHELPER_DrawRoundedRectCentered").m_type != GM_FUNCTION)
+        machine.RegisterLibraryFunction("VIDEOHELPER_DrawRoundedRectCentered", gm_drawRoundRect);
+
+    // Kernel js* (xpad / xpadneo) for Xbox USB and Bluetooth. HIDAPI opens the
+    // same pad and then reports empty axes, which hid the working joystick.
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
+    SDL_SetHint(SDL_HINT_JOYSTICK_LINUX_CLASSIC, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK)) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    const int screenW = 1280;
+    const int screenH = 720;
+    SDL_Window* window = SDL_CreateWindow("Sound Shapes", screenW, screenH, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+    Draw draw;
+    if (!window || !draw.init(window)) {
+        std::fprintf(stderr, "OpenGL window failed: %s\n", SDL_GetError());
+        if (window) SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+    g_draw = &draw;
+    if (!g_audio.open()) std::fprintf(stderr, "audio open failed: %s\n", SDL_GetError());
+    uploadPendingAnimFrames();
+
+    SDL_SetJoystickEventsEnabled(true);
+    SDL_SetGamepadEventsEnabled(true);
+    SDL_UpdateJoysticks();
+    logJoystickScan();
+    SDL_Gamepad* pad = openBestGamepad();
+
+    gmVariable active = machine.GetGlobals()->Get(&machine, "__ss_boot");
+    if (!level.empty()) {
+        gmVariable started = startLevel(machine, vfs, level, levelPath, mode);
+        const float viewH = 16.0f;
+        const float viewW = viewH * (float)screenW / (float)screenH;
+        draw.addClear(0.04f, 0.045f, 0.07f, 1.0f);
+        if (draw.ready()) draw.flush(screenW, screenH, -viewW * 0.5f, viewW * 0.5f, -viewH * 0.5f, viewH * 0.5f);
+        if (dumpLog(machine)) {
+            g_draw = nullptr;
+            g_audio.close();
+            draw.shutdown();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return 0;
+        }
+        if (started.m_type != GM_TABLE) {
+            g_draw = nullptr;
+            g_audio.close();
+            draw.shutdown();
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return 1;
+        }
+        active = started;
+    }
+
+    bool inited = false;
+    bool quit = false;
+    int ran = 0;
+    Uint64 prev = SDL_GetTicks();
+    while (!quit && (frames <= 0 || ran < frames)) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT) quit = true;
+            else if (event.type == SDL_EVENT_KEY_DOWN) hostKey((int)event.key.scancode, true);
+            else if (event.type == SDL_EVENT_KEY_UP) hostKey((int)event.key.scancode, false);
+            else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) hostPadButton((int)event.gbutton.button, true);
+            else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) hostPadButton((int)event.gbutton.button, false);
+            else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && pad && event.gaxis.which == SDL_GetGamepadID(pad)) {
+                pollGamepadAxes(pad);
+            } else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN)
+                hostJoystickButton((int)event.jbutton.button, true);
+            else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_UP)
+                hostJoystickButton((int)event.jbutton.button, false);
+            else if (event.type == SDL_EVENT_JOYSTICK_AXIS_MOTION && pad) {
+                SDL_Joystick* joy = SDL_GetGamepadJoystick(pad);
+                if (joy && event.jaxis.which == SDL_GetJoystickID(joy)) pollGamepadAxes(pad);
+            }
+            else if (event.type == SDL_EVENT_GAMEPAD_ADDED) adoptGamepad(pad, event.gdevice.which);
+            else if (event.type == SDL_EVENT_JOYSTICK_ADDED) {
+                if (SDL_IsGamepad(event.jdevice.which)) adoptGamepad(pad, event.jdevice.which);
+            } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED && pad && event.gdevice.which == SDL_GetGamepadID(pad)) {
+                closeGamepad(pad);
+                pad = openBestGamepad();
+            } else if (event.type == SDL_EVENT_JOYSTICK_REMOVED && pad &&
+                       event.jdevice.which == SDL_GetGamepadID(pad)) {
+                closeGamepad(pad);
+                pad = openBestGamepad();
+            }
+        }
+        SDL_UpdateJoysticks();
+        refreshGamepad(pad);
+        if (pad) {
+            notePad("gamepad", SDL_GetGamepadName(pad));
+            pollGamepadButtons(pad);
+            pollGamepadAxes(pad);
+        } else {
+            openRawJoystick();
+            if (g_rawJoy) {
+                notePad("joystick", SDL_GetJoystickName(g_rawJoy));
+                pollRawJoystick(g_rawJoy);
+            } else if (openLinuxPad()) {
+                notePad("js", g_linuxPad.name);
+                pollLinuxPad();
+            }
+        }
+        const Uint64 now = SDL_GetTicks();
+        float dt = (float)(now - prev);
+        prev = now;
+        if (dt > 100.0f) dt = 100.0f;
+        if (dt < 1.0f) dt = 1000.0f / 60.0f;
+        g_simMs += dt;
+        uploadPendingAnimFrames();
+        stepHostAnims(dt);
+        stepSequencer(machine, dt);
+        ensureVideoLibrary(machine);
+        machine.Execute((gmuint32)dt);
+        {
+            gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_active");
+            if (rooted.m_type == GM_TABLE) active = rooted;
+        }
+        patchMainLoadingScreen(machine, active);
+        hostDismissLoadingOverlay(machine, active);
+        Colour background{0.04f, 0.045f, 0.07f, 1.0f};
+        if (g_colourScheme != 0) schemeColour("clear", background);
+        draw.addClear(background.r, background.g, background.b, 1.0f);
+        bool stop = false;
+        if (!inited) {
+            gmVariable initResult;
+            const gmThread::State initState = callMethod(machine, active, "init", nullptr, 0, &initResult);
+            if (failed(initState) || dumpLog(machine)) stop = true;
+            else {
+                inited = initFinished(initResult);
+                if (inited && active.m_type == GM_TABLE) {
+                    auto* table = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+                    table->Set(&machine, "_hostInited", gmVariable(1));
+                }
+            }
+        }
+        if (!stop) {
+            logLevelEntitySummary(machine, active);
+            {
+                gmVariable groundOwner = levelMain(&machine);
+                if (groundOwner.m_type != GM_TABLE) groundOwner = active;
+                ensureGroundProcess(machine, groundOwner);
+            }
+            ensureEntityGameProcess(machine, active);
+            if (levelStarted(machine, active)) revealPlayerWhenSpawned(machine);
+            gmVariable dtArg((float)dt);
+            auto runStep = [&](const char* step, const gmVariable* arg, int argc, bool fatal) {
+                if (stop) return;
+                if (failed(callMethod(machine, active, step, arg, argc, nullptr))) {
+                    dumpLog(machine);
+                    if (fatal) stop = true;
+                }
+            };
+            patchLevelConfigureList(machine, active);
+            patchAllEntityConfigureData(machine);
+            patchMainLoadingScreen(machine, active);
+            // Draw before update so update can clear loadingScreen after it was rendered this frame.
+            runStep("preDraw", nullptr, 0, false);
+            if (!stop) drawScriptedPlayers(machine, active);
+            runStep("draw", nullptr, 0, false);
+            if (!stop && levelStarted(machine, active)) drawLevelGrounds(machine);
+            if (!stop) stepScriptedEntityDraw(machine, active);
+            runStep("postDraw", nullptr, 0, false);
+            if (!stop) {
+                runStep("update", &dtArg, 1, false);
+                ensureJumpNormal(machine);
+                stepGameplayBehaviors(machine, active, "update", &dtArg, 1);
+                stepGameplayBehaviors(machine, active, "postUpdate", &dtArg, 1);
+                if (levelStarted(machine, active)) {
+                    g_inputEnabled = true;
+                    stepHostMotion(machine, (float)dt);
+                    dispatchPlayerTouches(machine);
+                    stepPlayCamera(machine, (float)dt);
+                }
+                resetPlayerTestFn(machine, active);
+            }
+        }
+        flushDeferredDrawLists();
+        float left = 0, right = 0, bottom = 0, top = 0;
+        viewRect(left, right, bottom, top);
+        if (draw.ready()) draw.flush(screenW, screenH, left, right, bottom, top);
+        else draw.clearCommands();
+        if (stop) break;
+        ++ran;
+    }
+    if (!quit && frames > 0) {
+        std::fprintf(stdout, "frames %d tris %d scheme %d cam %.2f %.2f %.2f prints %d step %d\n", ran, g_triCount, g_colourScheme,
+                     g_camX, g_camY, g_camZ, g_textPrints, g_seqStep);
+    }
+
+    g_draw = nullptr;
+    g_audio.close();
+    closeGamepad(pad);
+    draw.shutdown();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 0;
+}

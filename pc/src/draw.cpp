@@ -4,7 +4,9 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <type_traits>
 #include <vector>
 
@@ -85,10 +87,19 @@ in vec4 vColor;
 in vec2 vUV;
 uniform sampler2D uTex;
 uniform int uTextured;
+uniform vec4 uDist;
 out vec4 frag;
 void main() {
     vec4 c = vColor;
-    if (uTextured != 0) c *= texture(uTex, vUV);
+    if (uTextured != 0) {
+        vec4 texel = texture(uTex, vUV);
+        if (uDist.y > uDist.x) {
+            float a = smoothstep(uDist.x, uDist.y, texel.r);
+            c = vec4(vColor.rgb, vColor.a * a);
+        } else {
+            c *= texel;
+        }
+    }
     frag = c;
 }
 )";
@@ -115,6 +126,7 @@ bool Draw::init(void* sdlWindow) {
     locView_ = pGetUniform(program_, "uView");
     locSampler_ = pGetUniform(program_, "uTex");
     locTextured_ = pGetUniform(program_, "uTextured");
+    locDist_ = pGetUniform(program_, "uDist");
     pGenVao(1, &vao_);
     pGenBuf(1, &vbo_);
     pBindVao(vao_);
@@ -175,13 +187,14 @@ void Draw::addClear(float r, float g, float b, float a) {
     c.a = a;
     cmds_.push_back(std::move(c));
 }
-void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top) {
+void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
+                        float distLo, float distHi) {
     if (verts.empty()) return;
-    auto sameView = [](const DrawCmd& c, float l, float r, float b, float t) {
-        return c.left == l && c.right == r && c.bottom == b && c.top == t;
+    auto sameBatch = [](const DrawCmd& c, float l, float r, float b, float t, float d0, float d1) {
+        return c.left == l && c.right == r && c.bottom == b && c.top == t && c.distLo == d0 && c.distHi == d1;
     };
     if (!cmds_.empty() && cmds_.back().type == DrawCmd::Triangles && cmds_.back().texture == texture &&
-        sameView(cmds_.back(), left, right, bottom, top)) {
+        sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
         cmds_.back().verts.insert(cmds_.back().verts.end(), verts.begin(), verts.end());
         return;
     }
@@ -192,6 +205,8 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     c.right = right;
     c.bottom = bottom;
     c.top = top;
+    c.distLo = distLo;
+    c.distHi = distHi;
     c.verts = verts;
     cmds_.push_back(std::move(c));
 }
@@ -232,6 +247,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         }
         if (cmd.verts.empty()) continue;
         pUniform4f(locView_, cmd.left, cmd.right, cmd.bottom, cmd.top);
+        if (locDist_ >= 0) pUniform4f(locDist_, cmd.distLo, cmd.distHi, 0, 0);
         pBindBuf(GL_ARRAY_BUFFER, vbo_);
         pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(), GL_STREAM_DRAW);
         const bool textured = cmd.texture > 0 && cmd.texture < (int)textures_.size() && textures_[cmd.texture];
@@ -243,5 +259,17 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
     }
     cmds_.clear();
+    if (const char* shot = std::getenv("SS_SHOT")) {
+        static int shots = 0;
+        if (++shots == 40) {
+            std::vector<unsigned char> buf((size_t)width * (size_t)height * 3);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
+            std::ofstream out(shot, std::ios::binary);
+            out << "P6\n" << width << " " << height << "\n255\n";
+            for (int y = height - 1; y >= 0; --y)
+                out.write(reinterpret_cast<char*>(buf.data() + (size_t)y * width * 3), (std::streamsize)width * 3);
+        }
+    }
     SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));
 }
