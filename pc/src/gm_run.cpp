@@ -35,7 +35,6 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -2256,7 +2255,6 @@ DlState& dlist(int idx) {
     return g_drawLists[(size_t)idx];
 }
 std::unordered_map<gmTableObject*, gmTableObject*> g_shapeList;
-std::unordered_set<gmTableObject*> g_deferredShapes;
 std::vector<float> g_buildXY;
 int g_buildType = 0;
 gmTableObject* g_buildList = nullptr;
@@ -2274,6 +2272,7 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
                float y2, float u2, float v2, gmTableObject* list) {
     if (!g_draw || !list) return;
     DlState& L = listOf(list);
+    if (L.mats.empty() || L.colors.empty()) return;
     if (!L.colourMask.empty() && L.colourMask.back()) return;
     const Aff& m = L.mats.back();
     const auto& c = L.colors.back();
@@ -2475,9 +2474,17 @@ int GM_CDECL gm_shapePlot(gmThread* a_thread) {
 
 int GM_CDECL gm_shapeEnd(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    if (!self || g_deferredShapes.count(self)) return GM_OK;
+    if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    // Filled circles set this on the shape. A pointer set of shape objects
+    // dangles after the screen-change GC and a recycled address then no-ops
+    // or writes into a freed draw list.
+    const gmVariable defer = self->Get(machine, "_hostDefer");
+    if ((defer.m_type == GM_INT && defer.m_value.m_int) || (defer.m_type == GM_FLOAT && defer.m_value.m_float != 0.0f))
+        return GM_OK;
     auto owner = g_shapeList.find(self);
     gmTableObject* list = owner == g_shapeList.end() ? g_buildList : owner->second;
+    if (owner != g_shapeList.end()) g_shapeList.erase(owner);
     if (!list) return GM_OK;
     std::vector<float> xy;
     int type = 5;
@@ -2498,7 +2505,7 @@ void bindVideoShapeMethods(gmMachine* machine, gmTableObject* shape) {
     bindMethod(machine, shape, "reset", gm_videoShapeReset);
     bindMethod(machine, shape, "plotVertex", gm_shapePlot);
     bindMethod(machine, shape, "endShape", gm_shapeEnd);
-    g_deferredShapes.insert(shape);
+    shape->Set(machine, "_hostDefer", gmVariable(1));
 }
 
 int GM_CDECL gm_videoBeginShape(gmThread* a_thread) {
@@ -2622,13 +2629,17 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
     const int dstIdx = drawListIndex(self);
     const int srcIdx = drawListIndex(child);
     if (srcIdx < 0 || srcIdx >= (int)g_drawLists.size() || srcIdx == dstIdx) return GM_OK;
-    auto& src = g_drawLists[(size_t)srcIdx];
+    // dlist() can grow g_drawLists. Copy first so the source reference stays valid.
+    const std::vector<RecTri> tris = g_drawLists[(size_t)srcIdx].tris;
+    g_drawLists[(size_t)srcIdx].consumed = true;
+    g_drawLists[(size_t)srcIdx].tris.clear();
+    g_drawLists[(size_t)srcIdx].dirty = false;
     auto& dst = dlist(dstIdx);
-    src.consumed = true;
+    if (dst.mats.empty()) return GM_OK;
     const Aff& m = dst.mats.back();
     float left = 0, right = 0, bottom = 0, top = 0;
     viewRect(left, right, bottom, top);
-    for (const auto& t : src.tris) {
+    for (const auto& t : tris) {
         RecTri o = t;
         for (int k = 0; k < 3; ++k) m.mul(t.v[k].x, t.v[k].y, o.v[k].x, o.v[k].y);
         o.left = left;
@@ -2643,8 +2654,6 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
             dst.dirty = true;
         }
     }
-    src.tris.clear();
-    src.dirty = false;
     return GM_OK;
 }
 
@@ -2891,7 +2900,12 @@ int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
     if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
         auto* animTable = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(0).m_value.m_ref);
         if (HostAnim* anim = hostAnimFromTable(animTable, machine)) {
-            if (!anim->frames.empty()) handle = anim->frames[(size_t)(anim->cur % (int)anim->frames.size())];
+            const int nframes = (int)anim->frames.size();
+            if (nframes > 0) {
+                int cur = anim->cur % nframes;
+                if (cur < 0) cur += nframes;
+                handle = anim->frames[(size_t)cur];
+            }
         } else {
             gmVariable path = animTable->Get(machine, "path");
             if (path.m_type == GM_STRING) {
@@ -3173,7 +3187,10 @@ void bindShellBehaviorForwarder(gmMachine* machine, gmTableObject* shell, const 
 }
 
 void bindEntityShellBehaviorForwarders(gmMachine* machine, gmTableObject* shell) {
-    static const char* kForwarded[] = {"configure", "reset", "constructor", "update", "draw", "destructor", "postUpdate"};
+    static const char* kForwarded[] = {
+        "configure", "reset", "constructor", "update", "draw", "destructor", "postUpdate",
+        "die", "getMainBody", "isInvincible", "isWizard", "isDead", "isPlayer", "isKillable",
+    };
     for (const char* method : kForwarded) bindShellBehaviorForwarder(machine, shell, method);
 }
 
@@ -3258,7 +3275,7 @@ int GM_CDECL gm_audibility(gmThread* a_thread) {
     bool have = false;
     const char* bodies[] = {"pbnote", "mainpb"};
     for (const char* key : bodies) {
-        gmVariable pb = self ? self->Get(machine, key) : gmVariable();
+        gmVariable pb = self ? self->Get(machine, key) : gmVariable(GM_NULL, 0);
         if (pb.m_type != GM_TABLE) continue;
         auto* body = (gmTableObject*)GM_MOBJECT(machine, pb.m_value.m_ref);
         x = fieldFloat(body, machine, "x", 0.0f);
@@ -3267,7 +3284,7 @@ int GM_CDECL gm_audibility(gmThread* a_thread) {
         break;
     }
     if (!have) {
-        gmVariable cd = self ? self->Get(machine, "configureData") : gmVariable();
+        gmVariable cd = self ? self->Get(machine, "configureData") : gmVariable(GM_NULL, 0);
         if (cd.m_type == GM_TABLE) {
             auto* cdt = (gmTableObject*)GM_MOBJECT(machine, cd.m_value.m_ref);
             x = fieldFloat(cdt, machine, "posX", 0.0f);
@@ -3398,7 +3415,7 @@ int GM_CDECL gm_getObjectID(gmThread* a_thread) {
 int GM_CDECL gm_getType(gmThread* a_thread) {
     gmMachine* machine = a_thread->GetMachine();
     gmTableObject* self = thisTable(a_thread);
-    gmVariable name = self ? self->Get(machine, "name") : gmVariable();
+    gmVariable name = self ? self->Get(machine, "name") : gmVariable(GM_NULL, 0);
     if (name.m_type != GM_STRING) name = gmVariable(machine->AllocStringObject("entity"));
     a_thread->Push(name);
     return GM_OK;
@@ -3418,7 +3435,10 @@ int GM_CDECL gm_clearTable(gmThread* a_thread) {
     std::vector<gmVariable> keys;
     gmTableIterator it;
     for (gmTableNode* node = table->GetFirst(it); node; node = table->GetNext(it)) keys.push_back(node->m_key);
-    for (const gmVariable& key : keys) table->Set(machine, key, gmVariable());
+    // A default gmVariable is uninitialized. Storing it leaves a garbage
+    // reference, and the next screen-change collection segfaults tracing it.
+    const gmVariable nullValue(GM_NULL, 0);
+    for (const gmVariable& key : keys) table->Set(machine, key, nullValue);
     return GM_OK;
 }
 
@@ -4340,7 +4360,7 @@ gmTableObject* contactGroundBody(gmMachine* machine) {
     gmTableObject* ground = g_playerContacts[0].ground;
     gmVariable phys = ground->Get(machine, "PhysicsData");
     gmTableObject* physics = phys.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, phys.m_value.m_ref) : nullptr;
-    gmVariable bodyVar = physics ? physics->Get(machine, "body") : gmVariable();
+    gmVariable bodyVar = physics ? physics->Get(machine, "body") : gmVariable(GM_NULL, 0);
     if (bodyVar.m_type != GM_TABLE) {
         bodyVar = makeBody(machine);
         if (physics) physics->Set(machine, "body", bodyVar);
@@ -4357,7 +4377,15 @@ gmTableObject* contactGroundBody(gmMachine* machine) {
         id = gmVariable(nextBodyId++);
         body->Set(machine, "objectID", id);
     }
+    gmTableObject* previous = nullptr;
+    const auto existing = g_bodiesById.find(id.m_value.m_int);
+    if (existing != g_bodiesById.end()) previous = existing->second;
     g_bodiesById[id.m_value.m_int] = body;
+    // The id is what scripts keep (anchorBodyID). The table itself is replaced
+    // on reset, and a screen change then collects the old one. GetBodyByID
+    // would hand that freed table back and the next getdot segfaults.
+    if (previous && previous != body) machine->RemoveCPPOwnedGMObject(previous);
+    if (!machine->IsCPPOwnedGMObject(body)) machine->AddCPPOwnedGMObject(body);
     return body;
 }
 
@@ -4405,6 +4433,7 @@ int GM_CDECL gm_getCollisionInfo(gmThread* a_thread) {
     info->Set(machine, "_hit", gmVariable(hit ? 1 : 0));
     bindMethod(machine, info, "getCollidingShapeIDList", gm_collidingShapeList);
     bindMethod(machine, info, "getShapeCollisionInfo", gm_shapeCollisionInfo);
+    bindMethod(machine, info, "getFirstShapeCollisionInfo", gm_shapeCollisionInfo);
     bindMethod(machine, info, "isBodyColliding", gm_isBodyColliding);
     bindMethod(machine, info, "isAllSensors", gm_bodyNo);
     a_thread->PushTable(info);
@@ -5650,7 +5679,8 @@ int fillVerts(gmThread* a_thread, bool triangle) {
     const int prevCount = dest->Count();
     for (size_t i = 0; i < pts.size(); ++i)
         dest->Set(machine, (int)i, makeVecLite(machine, pts[i].first, pts[i].second));
-    for (int i = (int)pts.size(); i < prevCount; ++i) dest->Set(machine, i, gmVariable());
+    const gmVariable nullValue(GM_NULL, 0);
+    for (int i = (int)pts.size(); i < prevCount; ++i) dest->Set(machine, i, nullValue);
     return GM_OK;
 }
 
@@ -7297,13 +7327,12 @@ PolySep separateCircle(float x, float y, float radius, const std::vector<std::pa
         sep.hit = sep.pen > -0.02f;
         return sep;
     }
-    if (closest >= radius + 0.02f) return sep;
     sep.pen = radius - closest;
     sep.nx = cnx;
     sep.ny = cny;
     sep.qx = cqx;
     sep.qy = cqy;
-    sep.hit = true;
+    sep.hit = sep.pen > -0.02f;
     return sep;
 }
 
@@ -7519,8 +7548,23 @@ void keepPlayerOnGround(gmMachine& machine, gmTableObject* all, gmTableObject* p
     float vx = fieldFloat(body, &machine, "vx", 0.0f);
     float vy = fieldFloat(body, &machine, "vy", 0.0f);
     const int count = all->Count();
+    bool stickyOn = true;
+    {
+        const gmVariable sticky = player->Get(&machine, "stickyOn");
+        if (sticky.m_type == GM_INT) stickyOn = sticky.m_value.m_int != 0;
+        else if (sticky.m_type == GM_FLOAT) stickyOn = sticky.m_value.m_float != 0.0f;
+        else if (sticky.m_type != GM_NULL) stickyOn = false;
+    }
+    auto styleOf = [&](gmTableObject* ground) {
+        gmVariable cd = ground->Get(&machine, "configureData");
+        if (cd.m_type != GM_TABLE) return 0;
+        auto* cdt = (gmTableObject*)GM_MOBJECT(&machine, cd.m_value.m_ref);
+        return (int)fieldFloat(cdt, &machine, "style", 0.0f);
+    };
     bool supported = false;
-    for (int index = 0; index < count && !supported; ++index) {
+    bool nearSticky = false;
+    const float stickySnap = 0.18f;
+    for (int index = 0; index < count && !(supported && nearSticky); ++index) {
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
@@ -7529,18 +7573,17 @@ void keepPlayerOnGround(gmMachine& machine, gmTableObject* all, gmTableObject* p
         if (!groundPoly(machine, table, corners)) continue;
         const PolySep sep = separateCircle(x, y, radius, corners);
         if (sep.hit && sep.ny > 0.35f && sep.pen > -0.02f) supported = true;
+        if (stickyOn && styleOf(table) == 0 && sep.pen > -stickySnap) nearSticky = true;
     }
     // Script gravity tops out around one screen per second. Add more only while falling,
-    // so a jump still rises at the speed the script set.
-    if (!supported && vy < 0.0f && dtMs > 0.0f) {
+    // so a jump still rises at the speed the script set. A sticky ceiling or overhang
+    // has a downward normal, and this extra pull was what threw the player off it.
+    if (!supported && !nearSticky && vy < 0.0f && dtMs > 0.0f) {
         const float before = vy;
         vy -= 0.00015f * dtMs;
         if (vy < -0.055f) vy = -0.055f;
         y += (vy - before) * dtMs;
     }
-    static float prevNx = 0.0f;
-    static float prevNy = 1.0f;
-    static bool haveNormal = false;
     for (int iter = 0; iter < 4; ++iter) {
         float bestPen = 0.0f;
         PolySep best;
@@ -7552,36 +7595,53 @@ void keepPlayerOnGround(gmMachine& machine, gmTableObject* all, gmTableObject* p
             std::vector<std::pair<float, float>> corners;
             if (!groundPoly(machine, table, corners)) continue;
             const PolySep sep = separateCircle(x, y, radius, corners);
-            if (!sep.hit || sep.pen <= bestPen) continue;
+            if (sep.pen <= bestPen) continue;
             bestPen = sep.pen;
             best = sep;
         }
         if (bestPen <= 0.0f) break;
-        float nx = best.nx;
-        float ny = best.ny;
         float step = best.pen;
-        if (haveNormal) {
-            const float align = prevNx * nx + prevNy * ny;
-            // A sharp face change is a corner. Ease onto it instead of popping.
-            if (align < 0.75f) {
-                nx = prevNx * 0.65f + nx * 0.35f;
-                ny = prevNy * 0.65f + ny * 0.35f;
-                const float len = std::hypot(nx, ny);
-                if (len > 1.0e-5f) {
-                    nx /= len;
-                    ny /= len;
-                }
-                const float limit = radius * 0.35f;
-                if (step > limit) step = limit;
+        const float limit = radius * 0.5f;
+        if (step > limit) step = limit;
+        x += best.nx * step;
+        y += best.ny * step;
+    }
+    // Keep a sticky body on the real surface. Blending in the previous floor
+    // normal shoved the player off the left side of an overhang and off
+    // upside-down corners. A jump is faster than hang speed, so it still leaves.
+    if (stickyOn) {
+        const float jumpCut = std::max(0.008f, fieldFloat(player, &machine, "jumpSpeed", 0.012f) * 0.8f);
+        float bestPen = -1.0e9f;
+        PolySep glue;
+        bool haveGlue = false;
+        for (int index = 0; index < count; ++index) {
+            gmVariable value = all->Get(index);
+            if (value.m_type != GM_TABLE) continue;
+            auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            if (table == player || styleOf(table) != 0) continue;
+            std::vector<std::pair<float, float>> corners;
+            if (!groundPoly(machine, table, corners)) continue;
+            const PolySep sep = separateCircle(x, y, radius, corners);
+            if (sep.pen < -stickySnap || sep.pen <= bestPen) continue;
+            const float outward = vx * sep.nx + vy * sep.ny;
+            if (outward >= jumpCut) continue;
+            bestPen = sep.pen;
+            glue = sep;
+            haveGlue = true;
+        }
+        if (haveGlue) {
+            const float outward = vx * glue.nx + vy * glue.ny;
+            vx -= glue.nx * outward;
+            vy -= glue.ny * outward;
+            if (glue.pen < 0.0f) {
+                float pull = -glue.pen;
+                const float cap = radius * 0.45f;
+                if (pull > cap) pull = cap;
+                x -= glue.nx * pull;
+                y -= glue.ny * pull;
             }
         }
-        x += nx * step;
-        y += ny * step;
-        prevNx = nx;
-        prevNy = ny;
-        haveNormal = true;
     }
-    if (!supported) haveNormal = false;
     bool haveWalk = false, haveWall = false;
     float walkNx = 0.0f, walkNy = 1.0f, walkPen = -1.0e9f;
     float wallNx = 0.0f, wallNy = 1.0f, wallPen = -1.0e9f;
@@ -7656,9 +7716,15 @@ void keepPlayerOnGround(gmMachine& machine, gmTableObject* all, gmTableObject* p
             if (maxHang <= 0.0f) maxHang = (39.0365f / 64.0f) / 51.0f * 0.7f;
             const float want = dirPerc * along * maxHang;
             const float have = vx * tx + vy * ty;
-            if (want > 0.0004f && have < want * 0.5f) {
-                vx += (want - have) * tx;
-                vy += (want - have) * ty;
+            // Match the script's hangMoveAcc. Snapping to full hang speed in one
+            // frame launches the player off a steep face before they can turn.
+            float add = want - have;
+            const float acc = maxHang / 61.0f * (dtMs > 0.0f ? dtMs : 16.0f);
+            if (add > acc) add = acc;
+            if (add < 0.0f) add = 0.0f;
+            if (want > 0.0004f && add > 0.0f) {
+                vx += add * tx;
+                vy += add * ty;
             }
         }
     }
@@ -7669,6 +7735,19 @@ void keepPlayerOnGround(gmMachine& machine, gmTableObject* all, gmTableObject* p
     body->Set(&machine, "vx", gmVariable(vx));
     body->Set(&machine, "vy", gmVariable(vy));
     body->Set(&machine, "ang", gmVariable(ang));
+    // Ground contacts are skipped by the touch dispatcher, so fire and danger
+    // floors never reach checkDeath. The script still decides immunity and death.
+    for (const PlayerContact& contact : g_playerContacts) {
+        if (!contact.ground) continue;
+        gmVariable cd = contact.ground->Get(&machine, "configureData");
+        if (cd.m_type != GM_TABLE) continue;
+        auto* cdt = (gmTableObject*)GM_MOBJECT(&machine, cd.m_value.m_ref);
+        const int style = (int)fieldFloat(cdt, &machine, "style", 0.0f);
+        if (style != 2 && style != 3) continue;
+        gmVariable who(contact.ground);
+        if (failed(callMethod(machine, gmVariable(player), "checkDeath", &who, 1, nullptr))) dumpLog(machine);
+        break;
+    }
 }
 
 void ensureJumpNormal(gmMachine& machine) {
@@ -8681,6 +8760,10 @@ int main(int argc, char** argv) {
     int ran = 0;
     Uint64 prev = SDL_GetTicks();
     while (!quit && (frames <= 0 || ran < frames)) {
+        // Shapes from the previous frame are garbage after a screen-change
+        // collection. Drop the raw pointers before any script runs.
+        g_shapeList.clear();
+        g_buildList = nullptr;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) quit = true;
