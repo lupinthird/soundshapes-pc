@@ -29,11 +29,11 @@ cmake --build pc/build --target soundshapes gm_smoke
 
 # Active-host regression checks, also asset-free and window-free
 ./pc/build/gm_run --selftest
-# Run just one group: geometry, motion, contacts, or input
+# Run just one group: geometry, motion, contacts, input, processes, visuals, or music
 ./pc/build/gm_run --selftest motion
 
 # Retail gameplay regression (requires game assets and a graphical session;
-# finishes spawning before testing platforms, sticky walking, and the goal)
+# tests spawning, platforms, sticky walking, note counts, and goal/results flow)
 SDL_AUDIODRIVER=dummy ./pc/build/gm_run --selftest campaign
 
 # One-level integration check for the active host (requires a graphical session)
@@ -47,11 +47,23 @@ SDL_AUDIODRIVER=dummy ./pc/build/gm_run --selftest campaign
 operators, arrow syntax, and compound assignment. `--selftest` exercises the
 different interpreter in `pc/src/gm.cpp`. Those two executables run all their
 embedded cases; `gm_run --selftest` supports the groups listed above and covers
-native geometry, motion, collision/identity, note touches, and held-input behavior.
+native geometry, motion, collision/identity, note touches, held-input behavior,
+and process initialization, modal drawing/input, termination, and stack replacement.
+The `visuals` group covers rounded terrain, inset hazard outlines, and the
+player's white aura/eye with its screen-specific center colour, complete
+moving-platform fans, colour interpolation, and generated texture masks.
+The `music` group checks packed sequences, native instrument metadata,
+silent sample loading, muted voices, and actual PCM output with master gain.
 The separate `campaign` group loads the real tutorial with a fixed simulation
 timestep. It checks both lava platforms for solid geometry, scripted drawing,
 and music-driven movement, sustained sticky walking with an advancing surface
-anchor, and goal collision reaching the retail end-of-level state.
+anchor, and goal collision reaching the retail end-of-level state. It also
+collects a real note, checks the results counter and continuation button, and
+accepts the results to verify the retail continuation process. It also checks
+the saved palettes across the first four tutorial screens.
+Its 1280-frame run includes a longer screen-fifteen hold to observe both
+alternating pistons reaching the floor, then verifies that a collected
+retail note starts a voice backed by decoded, non-silent instrument PCM.
 Integration runs need
 `gamedata/NPUA80543/USRDIR/game_data.psarc`; both hosts accept `--psarc PATH`.
 For PS3 parity, compare `campaignTutorial` against RPCS3 using the same archive,
@@ -102,7 +114,6 @@ against PS3 behavior and address them on the PC side without changing scripts.
   mid-air, changing only their facing direction as the player passes.
 - Some level ledges and blocks render with incorrect geometry or missing
   sections.
-- Launch audio initially plays much louder, then immediately becomes quieter.
 - While the rolling/non-sticky button is held, the player graphics appear to
   rapidly alternate between sticky and rolling states. The expected display
   is a continuous ball state until the button is released; confirm whether

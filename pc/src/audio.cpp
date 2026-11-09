@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -100,7 +101,7 @@ Sample decodeVag(const uint8_t* data, size_t size) {
             for (int n = 0; n < 2; ++n) {
                 int nib = n == 0 ? (byte & 0x0f) : (byte >> 4);
                 if (nib & 8) nib -= 16;
-                double sample = (double)(nib << 12 >> shift);
+                double sample = (double)((nib * 4096) >> shift);
                 sample += h1 * kVagF[pred][0] + h2 * kVagF[pred][1];
                 h2 = h1;
                 h1 = sample;
@@ -198,12 +199,27 @@ void AudioMixer::stopAll() {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& v : voices_) v.alive = false;
 }
-void AudioMixer::setMaster(float volume) { master_ = volume; }
+void AudioMixer::setMaster(float volume) {
+    std::lock_guard<std::mutex> lock(mu_);
+    master_ = volume;
+}
+
+float AudioMixer::master() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return master_;
+}
 
 void AudioMixer::callback(void* stream, int additionalAmount) {
     const int frames = additionalAmount / (int)(sizeof(float) * 2);
     if (frames <= 0) return;
     std::vector<float> buf((size_t)frames * 2, 0.f);
+    mix(buf.data(), frames);
+    SDL_PutAudioStreamData(static_cast<SDL_AudioStream*>(stream), buf.data(), (int)(buf.size() * sizeof(float)));
+}
+
+void AudioMixer::mix(float* buf, int frames) {
+    if (!buf || frames <= 0) return;
+    std::fill(buf, buf + (size_t)frames * 2, 0.f);
     {
         std::lock_guard<std::mutex> lock(mu_);
         for (auto& v : voices_) {
@@ -233,5 +249,4 @@ void AudioMixer::callback(void* stream, int additionalAmount) {
             if (v.alive) keep.push_back(std::move(v));
         voices_.swap(keep);
     }
-    SDL_PutAudioStreamData(static_cast<SDL_AudioStream*>(stream), buf.data(), additionalAmount);
 }

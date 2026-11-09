@@ -39,12 +39,15 @@
 
 namespace {
 
+int g_scriptExceptions = 0;
+
 void GM_CDECL printCallback(gmMachine*, const char* text) {
     std::fprintf(stdout, "%s\n", text ? text : "");
 }
 
 bool GM_CDECL machineCallback(gmMachine* machine, gmMachineCommand command, const void* context) {
     if (command != MC_THREAD_EXCEPTION || !machine) return false;
+    ++g_scriptExceptions;
     auto* thread = (gmThread*)context;
     std::fprintf(stderr, "GM exception in thread %d\n", thread ? thread->GetId() : -1);
     bool first = true;
@@ -124,6 +127,14 @@ int GM_CDECL gm_localize(gmThread* a_thread) {
     if (found != g_extraStrings.end()) out = found->second;
     expandPlatformTokens(out);
     a_thread->PushNewString(out.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_timeString(gmThread* a_thread) {
+    const int seconds = (int)(std::max(0.0f, a_thread->ParamFloatOrInt(0, 0)) / 1000.0f);
+    char text[32];
+    std::snprintf(text, sizeof(text), "%d:%02d", seconds / 60, seconds % 60);
+    a_thread->PushNewString(text);
     return GM_OK;
 }
 
@@ -229,8 +240,8 @@ struct HostAnim {
 std::vector<HostAnim> g_hostAnims;
 std::unordered_map<std::string, int> g_animCache;
 
-int spriteDisplayW(int px) { return px > 1 ? px * 4 / 3 : px; }
-int spriteDisplayH(int px) { return px > 1 ? px * 2 / 3 : px; }
+int spriteDisplayW(int px) { return px; }
+int spriteDisplayH(int px) { return px > 1 ? px / 2 : px; }
 
 HostAnim* hostAnimFromTable(gmTableObject* table, gmMachine* machine) {
     if (!table) return nullptr;
@@ -294,6 +305,12 @@ std::string resolveAssetPath(const std::string& path) {
     if (const std::string alt = ps3Path(path); !alt.empty() && g_vfs->exists(alt)) return alt;
     if (const std::string alt = ps3Path(localized); !alt.empty() && g_vfs->exists(alt)) return alt;
     return path;
+}
+
+int GM_CDECL gm_localizeFilename(gmThread* a_thread) {
+    const std::string path = resolveAssetPath(a_thread->ParamString(0, ""));
+    a_thread->PushNewString(path.c_str());
+    return GM_OK;
 }
 
 void uploadPendingAnimFrames() {
@@ -361,10 +378,12 @@ std::vector<std::string> g_colourNames;
 std::unordered_map<std::string, int> g_colourIds;
 std::string g_colourFile = "Platformer/colours.dat";
 int g_colourScheme = 0;
+bool g_drawingPlayer = false;
 std::unordered_map<std::string, int> g_entityTypes;
 std::vector<std::string> g_entityTypeNames;
 float g_masterVolume = 1.0f;
 AudioMixer g_audio;
+int g_noteMusicPlays = 0;
 std::unordered_map<std::string, Sample> g_samples;
 
 std::unordered_map<std::string, int> g_keyCode;
@@ -490,7 +509,18 @@ void dispatchProcessKey(const char* keyName, bool down) {
         callMethod(*g_machine, proc, down ? "onKeyPress" : "onKeyRelease", &code, 1, nullptr);
         if (down) callMethod(*g_machine, proc, "onKeyType", &code, 1, nullptr);
     };
-    for (int i = (int)g_processStack.size() - 1; i >= 0; --i) dispatch(g_processStack[(size_t)i]);
+    const auto processes = g_processStack;
+    for (auto it = processes.rbegin(); it != processes.rend(); ++it) {
+        if (it->m_type != GM_TABLE) continue;
+        if (std::none_of(g_processStack.begin(), g_processStack.end(),
+                         [&](const gmVariable& value) { return value.m_value.m_ref == it->m_value.m_ref; })) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(g_machine, it->m_value.m_ref);
+        if (fieldFloat(table, g_machine, "_hostTerminated", 0) != 0 ||
+            fieldFloat(table, g_machine, "_hostEnabled", 1) == 0) continue;
+        const bool focus = fieldFloat(table, g_machine, "_hostStealsInputFocus", 0) != 0;
+        dispatch(*it);
+        if (focus) break;
+    }
     pageEntityMenuIfNeeded(keyName, down);
 }
 
@@ -1045,6 +1075,11 @@ int GM_CDECL gm_colour(gmThread* a_thread) {
 
 bool schemeColour(const char* name, Colour& out) {
     if (!name || !name[0]) return false;
+    // The retail player keeps its aura and eye white across screen palettes.
+    if (g_drawingPlayer && !std::strcmp(name, "player_out")) {
+        out = {1, 1, 1, 1};
+        return true;
+    }
     if (g_colourScheme != 0) {
         const std::string keyed = "s" + std::to_string(g_colourScheme) + "_" + name;
         auto keyedColour = g_colours.find(keyed);
@@ -1100,10 +1135,12 @@ void activateColourScheme(int schemeId) {
     g_colourScheme = schemeId;
     if (schemeId == 0) return;
     const std::string prefix = "s" + std::to_string(schemeId) + "_";
+    std::vector<std::pair<std::string, Colour>> colours;
     for (const auto& entry : g_colours) {
         if (entry.first.compare(0, prefix.size(), prefix) != 0) continue;
-        rememberColour(entry.first.substr(prefix.size()), entry.second);
+        colours.emplace_back(entry.first.substr(prefix.size()), entry.second);
     }
+    for (const auto& entry : colours) rememberColour(entry.first, entry.second);
 }
 
 int GM_CDECL gm_colourLoad(gmThread* a_thread) {
@@ -1826,6 +1863,46 @@ int GM_CDECL gm_seqSetTriggerOnNext(gmThread* a_thread) {
     return GM_OK;
 }
 
+int GM_CDECL gm_sequenceFromTable(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* packed = a_thread->ParamTable(0);
+    gmTableObject* sequence = a_thread->ParamTable(1);
+    if (!packed || !sequence) return GM_OK;
+    int count = 0;
+    while (count < packed->Count() && !packed->Get(count).IsNull()) ++count;
+    const int size = count * 16;
+    for (int i = 0; i < count; ++i) {
+        const gmVariable value = packed->Get(i);
+        const uint32_t bits = value.m_type == GM_INT ? (uint32_t)value.m_value.m_int :
+                              value.m_type == GM_FLOAT ? (uint32_t)value.m_value.m_float : 0;
+        for (int j = 0; j < 16; ++j)
+            sequence->Set(machine, i * 16 + j, gmVariable((int)((bits >> (j * 2)) & 3)));
+    }
+    sequence->Set(machine, "size", gmVariable(size));
+    a_thread->PushTable(sequence);
+    return GM_OK;
+}
+
+int GM_CDECL gm_sequenceToTable(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* sequence = a_thread->ParamTable(0);
+    gmTableObject* packed = a_thread->ParamTable(1);
+    if (!sequence) return GM_OK;
+    if (!packed) packed = machine->AllocTableObject();
+    const int size = (int)fieldFloat(sequence, machine, "size", 256);
+    for (int i = 0; i < (size + 15) / 16; ++i) {
+        uint32_t bits = 0;
+        for (int j = 0; j < 16 && i * 16 + j < size; ++j) {
+            const gmVariable value = sequence->Get(i * 16 + j);
+            const uint32_t step = value.m_type == GM_INT ? (uint32_t)value.m_value.m_int : 0;
+            bits |= (step & 3) << (j * 2);
+        }
+        packed->Set(machine, i, gmVariable((int)bits));
+    }
+    a_thread->PushTable(packed);
+    return GM_OK;
+}
+
 bool failed(gmThread::State state);
 bool dumpLog(gmMachine& machine);
 void placeConfiguredBodies(gmMachine& machine);
@@ -2152,6 +2229,12 @@ bool tableNumber(gmTableObject* table, gmMachine* machine, const char* key, floa
 bool levelStarted(gmMachine& machine, const gmVariable& active);
 void drawScriptedPlayers(gmMachine& machine, const gmVariable& active);
 
+void rootProcessStack(gmMachine& machine) {
+    gmTableObject* stack = machine.AllocTableObject();
+    for (size_t i = 0; i < g_processStack.size(); ++i) stack->Set(&machine, (int)i, g_processStack[i]);
+    machine.GetGlobals()->Set(&machine, "__ss_processStack", gmVariable(stack));
+}
+
 gmVariable startProcess(gmMachine& machine, const std::string& name, bool replaceStack) {
     gmVariable none;
     none.Nullify();
@@ -2186,7 +2269,7 @@ gmVariable startProcess(gmMachine& machine, const std::string& name, bool replac
     if (result.m_type != GM_TABLE) result = arg;
     gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_procs");
     gmTableObject* procs = nullptr;
-    if (rooted.m_type == GM_TABLE) procs = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    if (!replaceStack && rooted.m_type == GM_TABLE) procs = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
     else {
         procs = machine.AllocTableObject();
         machine.GetGlobals()->Set(&machine, "__ss_procs", gmVariable(procs));
@@ -2197,8 +2280,12 @@ gmVariable startProcess(gmMachine& machine, const std::string& name, bool replac
         auto* behavior = (gmTableObject*)GM_MOBJECT(&machine, result.m_value.m_ref);
         behavior->Set(&machine, "_hostProc", gmVariable(machine.AllocStringObject(name.c_str())));
     }
-    if (replaceStack) g_processStack.clear();
+    if (replaceStack) {
+        g_processStack.clear();
+        machine.GetGlobals()->Set(&machine, "__ss_active", result);
+    }
     if (result.m_type == GM_TABLE) g_processStack.push_back(result);
+    rootProcessStack(machine);
     installProcessMethods(machine, result);
     if (result.m_type == GM_TABLE)
         installMethod(&machine, (gmTableObject*)GM_MOBJECT(&machine, result.m_value.m_ref), "getPhysicsData", gm_getPhysicsData);
@@ -2230,6 +2317,7 @@ struct RecTri {
     DrawVert v[3];
     float left = -1, right = 1, bottom = -1, top = 1;
     float z = 0;
+    int processLayer = 0;
     float distLo = 0;
     float distHi = 0;
 };
@@ -2282,6 +2370,7 @@ gmTableObject* g_buildList = nullptr;
 bool g_aspectView = false;
 float g_camX = 0, g_camY = 0, g_camZ = 0, g_viewScale = 1;
 int g_triCount = 0;
+int g_processDrawLayer = 0;
 
 int GM_CDECL gm_dlNop(gmThread*) { return GM_OK; }
 
@@ -2315,6 +2404,7 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     rec.v[2] = pt(x2, y2, u2, v2);
     viewRect(rec.left, rec.right, rec.bottom, rec.top);
     rec.z = L.mats.back().tz;
+    rec.processLayer = g_processDrawLayer;
     if (!L.distLo.empty()) rec.distLo = L.distLo.back();
     if (!L.distHi.empty()) rec.distHi = L.distHi.back();
     dlist(li).tris.push_back(rec);
@@ -2338,7 +2428,9 @@ void flushDeferredDrawLists() {
         list.dirty = false;
         list.consumed = false;
     }
-    std::stable_sort(ordered.begin(), ordered.end(), [](const RecTri& a, const RecTri& b) { return a.z < b.z; });
+    std::stable_sort(ordered.begin(), ordered.end(), [](const RecTri& a, const RecTri& b) {
+        return a.processLayer != b.processLayer ? a.processLayer < b.processLayer : a.z < b.z;
+    });
     for (const auto& t : ordered)
         g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi);
     g_triCount += (int)ordered.size();
@@ -2623,7 +2715,7 @@ int GM_CDECL gm_schemeSetInterpolated(gmThread* a_thread) {
     if (a_thread->GetNumParams() >= 5 && a_thread->Param(3).m_type != GM_TABLE)
         alpha = a_thread->ParamFloatOrInt(3, 1.0f);
     auto* self = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), listVar.m_value.m_ref);
-    listOf(self).colors.back() = {from.r + (to.r - from.r) * t, from.g + (to.g - from.g) * t, from.b + (to.b - from.b) * t, alpha};
+    listOf(self).colors.back() = {to.r + (from.r - to.r) * t, to.g + (from.g - to.g) * t, to.b + (from.b - to.b) * t, alpha};
     return GM_OK;
 }
 
@@ -2677,7 +2769,6 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
     // dlist() can grow g_drawLists. Copy first so the source reference stays valid.
     const std::vector<RecTri> tris = g_drawLists[(size_t)srcIdx].tris;
     g_drawLists[(size_t)srcIdx].consumed = true;
-    g_drawLists[(size_t)srcIdx].tris.clear();
     g_drawLists[(size_t)srcIdx].dirty = false;
     auto& dst = dlist(dstIdx);
     if (dst.mats.empty()) return GM_OK;
@@ -2691,13 +2782,10 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
         o.right = right;
         o.bottom = bottom;
         o.top = top;
-        if (dstIdx == 0) {
-            g_draw->addTriangles(o.tex, {o.v[0], o.v[1], o.v[2]}, left, right, bottom, top, o.distLo, o.distHi);
-            ++g_triCount;
-        } else {
-            dst.tris.push_back(o);
-            dst.dirty = true;
-        }
+        o.z += m.tz;
+        o.processLayer = std::max(o.processLayer, g_processDrawLayer);
+        dst.tris.push_back(o);
+        dst.dirty = true;
     }
     return GM_OK;
 }
@@ -2845,6 +2933,36 @@ int GM_CDECL gm_dlDrawShape(gmThread* a_thread) {
     int type = 5;
     readPoints(a_thread->GetMachine(), shape, xy, type, zs);
     emitXY(self, type, xy, zs);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlDrawShapeWithTexture(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    gmTableObject* shape = a_thread->ParamTable(0);
+    if (!self || !shape) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
+    int handle = (int)a_thread->ParamFloatOrInt(1, 0);
+    if (a_thread->ParamType(1) == GM_TABLE)
+        handle = (int)fieldFloat(a_thread->ParamTable(1), machine, "handle", 0);
+    const gmVariable vertices = shape->Get(machine, "points");
+    if (vertices.m_type != GM_TABLE) return GM_OK;
+    auto* points = (gmTableObject*)GM_MOBJECT(machine, vertices.m_value.m_ref);
+    for (int i = 0; i + 3 < points->Count(); i += 4) {
+        float xy[8], uv[8];
+        bool valid = true;
+        for (int j = 0; j < 4; ++j) {
+            const gmVariable vertex = points->Get(i + j);
+            if (vertex.m_type != GM_TABLE) { valid = false; break; }
+            auto* point = (gmTableObject*)GM_MOBJECT(machine, vertex.m_value.m_ref);
+            xy[j * 2] = fieldFloat(point, machine, "x", 0);
+            xy[j * 2 + 1] = fieldFloat(point, machine, "y", 0);
+            uv[j * 2] = fieldFloat(point, machine, "u", 0);
+            uv[j * 2 + 1] = fieldFloat(point, machine, "v", 0);
+        }
+        if (!valid) continue;
+        emitTexTri(self, handle, xy[0], xy[1], uv[0], uv[1], xy[2], xy[3], uv[2], uv[3], xy[4], xy[5], uv[4], uv[5]);
+        emitTexTri(self, handle, xy[0], xy[1], uv[0], uv[1], xy[4], xy[5], uv[4], uv[5], xy[6], xy[7], uv[6], uv[7]);
+    }
     return GM_OK;
 }
 
@@ -3003,6 +3121,7 @@ void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
     bindMethod(machine, table, "plotVertex", gm_dlPlot);
     bindMethod(machine, table, "endShape", gm_dlEndShape);
     bindMethod(machine, table, "drawShape", gm_dlDrawShape);
+    bindMethod(machine, table, "drawShapeWithTexture", gm_dlDrawShapeWithTexture);
     bindMethod(machine, table, "draw", gm_dlDrawShape);
     bindMethod(machine, table, "drawTexture", gm_dlDrawTexture);
     bindMethod(machine, table, "drawAnimation", gm_dlDrawAnimation);
@@ -3566,8 +3685,7 @@ const std::vector<SampleFile>& samplesIn(const std::string& dir) {
     return inserted.first->second;
 }
 
-int playSampleFile(const std::string& path, double note, float volume, float pan) {
-    if (path.empty()) return 0;
+const Sample& loadSampleFile(const std::string& path) {
     const std::string resolved = resolveAssetPath(path);
     auto found = g_samples.find(resolved);
     if (found == g_samples.end()) {
@@ -3578,15 +3696,15 @@ int playSampleFile(const std::string& path, double note, float volume, float pan
         }
         found = g_samples.emplace(resolved, std::move(decoded)).first;
     }
-    if (found->second.mono.empty()) return 0;
-    // Checkpoint beeps are started muted and unmuted a step later. Play fx at full
-    // volume so the touch is audible even when that unmute step does not run.
-    if (volume <= 0.0f) {
-        if (resolved.find("/fx/") == std::string::npos) return 0;
-        volume = 1.0f;
-    }
+    return found->second;
+}
+
+int playSampleFile(const std::string& path, double note, float volume, float pan) {
+    if (path.empty()) return 0;
+    const Sample& sample = loadSampleFile(path);
+    if (sample.mono.empty()) return 0;
     if (note <= 0.0) note = 60.0;
-    return g_audio.play(found->second, note, volume, pan);
+    return g_audio.play(sample, note, std::max(0.0f, volume), pan);
 }
 
 int GM_CDECL gm_setSampleDir(gmThread* a_thread) {
@@ -4860,12 +4978,20 @@ int GM_CDECL gm_createEntity(gmThread* a_thread) {
 
 int GM_CDECL gm_setEnabled(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
+    if (self) {
+        const gmVariable behavior = self->Get(a_thread->GetMachine(), "__behavior");
+        if (behavior.m_type == GM_TABLE) self = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), behavior.m_value.m_ref);
+    }
     if (self) self->Set(a_thread->GetMachine(), "_hostEnabled", gmVariable(a_thread->ParamFloatOrInt(0, 1.0f) != 0.0f ? 1 : 0));
     return GM_OK;
 }
 
 int GM_CDECL gm_isEnabled(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
+    if (self) {
+        const gmVariable behavior = self->Get(a_thread->GetMachine(), "__behavior");
+        if (behavior.m_type == GM_TABLE) self = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), behavior.m_value.m_ref);
+    }
     int on = 0;
     if (self) {
         const gmVariable flag = self->Get(a_thread->GetMachine(), "_hostEnabled");
@@ -4993,7 +5119,10 @@ int GM_CDECL gm_playInstrumentWithMixer(gmThread* a_thread) {
     else if (pitched.m_type == GM_INT) playback = (float)pitched.m_value.m_int;
     if (muted) vol = 0.0f;
     else vol *= aud;
-    a_thread->PushInt(playSampleFile(path, playback, vol, 0.0f));
+    const int voice = playSampleFile(path, playback, vol, 0.0f);
+    gmTableObject* behavior = behaviorForEntityShell(machine, self);
+    if (voice && vol > 0 && fieldFloat(behavior ? behavior : self, machine, "got", 0) != 0) ++g_noteMusicPlays;
+    a_thread->PushInt(voice);
     return GM_OK;
 }
 
@@ -5014,11 +5143,7 @@ int GM_CDECL gm_audioPlay(gmThread* a_thread) {
 
 int GM_CDECL gm_audioLoad(gmThread* a_thread) {
     const char* path = a_thread->ParamString(0, "");
-    const int voice = playSampleFile(path ? path : "", 60.0, 0.0f, 0.0f);
-    (void)voice;
-    const std::string resolved = resolveAssetPath(path ? path : "");
-    auto found = g_samples.find(resolved);
-    a_thread->PushInt(found != g_samples.end() && !found->second.mono.empty() ? 1 : 0);
+    a_thread->PushInt(path && path[0] && !loadSampleFile(path).mono.empty() ? 1 : 0);
     return GM_OK;
 }
 
@@ -5215,6 +5340,9 @@ void installMethod(gmMachine* machine, gmTableObject* table, const char* name, g
     bindMethod(machine, table, name, fn);
 }
 
+int GM_CDECL gm_processTerminate(gmThread* a_thread);
+int GM_CDECL gm_processInputFocus(gmThread* a_thread);
+
 void installProcessMethods(gmMachine& machine, const gmVariable& self) {
     if (self.m_type != GM_TABLE) return;
     auto* table = (gmTableObject*)GM_MOBJECT(&machine, self.m_value.m_ref);
@@ -5228,7 +5356,8 @@ void installProcessMethods(gmMachine& machine, const gmVariable& self) {
     installMethod(&machine, table, "setIsUpdatesEntities", gm_dlNop);
     installMethod(&machine, table, "setFileArea", gm_dlNop);
     installMethod(&machine, table, "stopFades", gm_dlNop);
-    installMethod(&machine, table, "terminate", gm_dlNop);
+    installMethod(&machine, table, "terminate", gm_processTerminate);
+    installMethod(&machine, table, "setIsStealsInputFocus", gm_processInputFocus);
     installMethod(&machine, table, "isInited", gm_isInited);
     installMethod(&machine, table, "getScreenWidth", gm_screenWidth);
     installMethod(&machine, table, "getScreenHeight", gm_screenHeight);
@@ -5299,6 +5428,26 @@ int GM_CDECL gm_getEntityUpdateProcess(gmThread* a_thread) {
     return GM_OK;
 }
 
+int GM_CDECL gm_processTerminate(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    const gmVariable behavior = self->Get(machine, "__behavior");
+    if (behavior.m_type == GM_TABLE) self = (gmTableObject*)GM_MOBJECT(machine, behavior.m_value.m_ref);
+    self->Set(machine, "_hostTerminated", gmVariable(1));
+    return GM_OK;
+}
+
+int GM_CDECL gm_processInputFocus(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    const gmVariable behavior = self->Get(machine, "__behavior");
+    if (behavior.m_type == GM_TABLE) self = (gmTableObject*)GM_MOBJECT(machine, behavior.m_value.m_ref);
+    self->Set(machine, "_hostStealsInputFocus", gmVariable((int)a_thread->ParamFloatOrInt(0, 0)));
+    return GM_OK;
+}
+
 int GM_CDECL gm_getProcess(gmThread* a_thread) {
     gmMachine* machine = a_thread->GetMachine();
     if (a_thread->GetNumParams() > 0 && a_thread->ParamType(0) != GM_STRING) {
@@ -5307,7 +5456,11 @@ int GM_CDECL gm_getProcess(gmThread* a_thread) {
             if (value.m_type != GM_TABLE) return false;
             auto* table = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
             const gmVariable oid = table->Get(machine, "objectID");
-            return oid.m_type == GM_INT && oid.m_value.m_int == id;
+            if (oid.m_type == GM_INT && oid.m_value.m_int == id) return true;
+            const gmVariable process = table->Get(machine, "Process");
+            if (process.m_type != GM_TABLE) return false;
+            const gmVariable shellId = ((gmTableObject*)GM_MOBJECT(machine, process.m_value.m_ref))->Get(machine, "objectID");
+            return shellId.m_type == GM_INT && shellId.m_value.m_int == id;
         };
         for (const gmVariable& value : g_processStack) {
             if (!matches(value)) continue;
@@ -5490,6 +5643,7 @@ int GM_CDECL gm_vecToPointNormalized(gmThread* a_thread);
 int GM_CDECL gm_vecLength(gmThread* a_thread);
 int GM_CDECL gm_vecDistance(gmThread* a_thread);
 int GM_CDECL gm_vecProject(gmThread* a_thread);
+int GM_CDECL gm_vecPrettyMuchEqual(gmThread* a_thread);
 
 gmVariable makeVecLite(gmMachine* machine, float x, float y) {
     gmTableObject* vector = machine->AllocTableObject();
@@ -5510,7 +5664,18 @@ gmVariable makeVec(gmMachine* machine, float x, float y) {
     bindMethod(machine, vector, "length", gm_vecLength);
     bindMethod(machine, vector, "distance", gm_vecDistance);
     bindMethod(machine, vector, "scalarProjectOnto", gm_vecProject);
+    bindMethod(machine, vector, "isPrettyMuchEqual", gm_vecPrettyMuchEqual);
     return gmVariable(vector);
+}
+
+int GM_CDECL gm_vecPrettyMuchEqual(gmThread* a_thread) {
+    GM_CHECK_TABLE_PARAM(other, 0);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushInt(self &&
+        std::fabs(fieldFloat(self, machine, "x", 0) - fieldFloat(other, machine, "x", 0)) < 1.0e-5f &&
+        std::fabs(fieldFloat(self, machine, "y", 0) - fieldFloat(other, machine, "y", 0)) < 1.0e-5f);
+    return GM_OK;
 }
 
 int GM_CDECL gm_vecProject(gmThread* a_thread) {
@@ -5748,6 +5913,12 @@ void GM_CDECL opTableGetDot(gmThread* a_thread, gmVariable* ops) {
     if (found.m_type == GM_NULL && ops[1].m_type == GM_STRING) {
         const char* key = ((gmStringObject*)GM_MOBJECT(machine, ops[1].m_value.m_ref))->GetString();
         if (key) found = table->Get(machine, key);
+    }
+    const gmVariable linkedBehavior = table->Get(machine, "_hostBehavior");
+    if (linkedBehavior.m_type == GM_TABLE && found.m_type != GM_FUNCTION) {
+        auto* behavior = (gmTableObject*)GM_MOBJECT(machine, linkedBehavior.m_value.m_ref);
+        const gmVariable current = behavior->Get(ops[1]);
+        if (current.m_type != GM_NULL) found = current;
     }
     if (found.m_type == GM_NULL) {
         gmVariable behavior = table->Get(machine, "__behavior");
@@ -6321,7 +6492,11 @@ gmVariable roundedShape(gmMachine* machine, float x, float y, float w, float h, 
         points->Set(machine, index++, gmVariable(center));
     }
     const float hw = w * 0.5f, hh = h * 0.5f;
-    for (int i = 0; i < quality; ++i) {
+    for (int i = 0; i <= quality; ++i) {
+        if (i == quality) {
+            points->Set(machine, index++, points->Get(filled ? 1 : 0));
+            break;
+        }
         const float ang = 6.283185307179586f * (float)i / (float)quality;
         auto powered = [&](float v) { return std::copysign(std::pow(std::fabs(v), curve), v); };
         gmTableObject* point = machine->AllocTableObject();
@@ -6467,6 +6642,18 @@ bool loadPng(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& 
 }
 
 std::unordered_map<std::string, TexRec> g_textures;
+std::unordered_map<std::string, std::array<float, 6>> g_texturePalettes;
+
+void colourGeneratedTexture(std::vector<uint8_t>& rgba, const Colour& fill, const Colour& outline) {
+    // Generated PNGs encode fill in red, outline in blue, and transparency in green.
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const float red = rgba[i], blue = rgba[i + 2], coverage = red + blue;
+        const float f[] = {fill.r, fill.g, fill.b}, o[] = {outline.r, outline.g, outline.b};
+        for (int c = 0; c < 3; ++c)
+            rgba[i + c] = coverage > 0 ? (uint8_t)std::clamp(std::lround((f[c] * red + o[c] * blue) * 255 / coverage), 0L, 255L) : 0;
+        rgba[i + 3] = (uint8_t)std::lround(rgba[i + 3] * std::min(255.0f, coverage) / 255);
+    }
+}
 
 TexRec ensureTexture(const std::string& path) {
     const std::string resolved = resolveAssetPath(path);
@@ -6489,6 +6676,42 @@ TexRec ensureTexture(const std::string& path) {
 }
 
 int textureId(const std::string& path) { return ensureTexture(path).id; }
+
+int GM_CDECL gm_createTextBubble(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* texture = a_thread->ParamTable(0);
+    const float left = a_thread->ParamFloatOrInt(1, 0), middleX = a_thread->ParamFloatOrInt(2, 1);
+    const float right = a_thread->ParamFloatOrInt(3, 0), top = a_thread->ParamFloatOrInt(4, 0);
+    const float middleY = a_thread->ParamFloatOrInt(5, 1), bottom = a_thread->ParamFloatOrInt(6, 0);
+    const float width = std::max(1.0f, left + a_thread->ParamFloatOrInt(7, middleX) + right);
+    const float height = std::max(1.0f, top + a_thread->ParamFloatOrInt(8, middleY) + bottom);
+    const float tw = std::max(1.0f, fieldFloat(texture, machine, "w", left + middleX + right));
+    const float th = std::max(1.0f, fieldFloat(texture, machine, "h", top + middleY + bottom));
+    const float x[] = {0, std::min(0.5f, left / width), std::max(0.5f, 1 - right / width), 1};
+    const float y[] = {0, std::min(0.5f, bottom / height), std::max(0.5f, 1 - top / height), 1};
+    const float u[] = {0, left / tw, (left + middleX) / tw, (left + middleX + right) / tw};
+    const float v[] = {(top + middleY + bottom) / th, (top + middleY) / th, top / th, 0};
+    gmTableObject* shape = machine->AllocTableObject();
+    gmTableObject* points = machine->AllocTableObject();
+    shape->Set(machine, "type", gmVariable(6));
+    shape->Set(machine, "points", gmVariable(points));
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            const int cx[] = {column, column + 1, column + 1, column};
+            const int cy[] = {row, row, row + 1, row + 1};
+            for (int corner = 0; corner < 4; ++corner) {
+                gmTableObject* point = machine->AllocTableObject();
+                point->Set(machine, "x", gmVariable(x[cx[corner]]));
+                point->Set(machine, "y", gmVariable(y[cy[corner]]));
+                point->Set(machine, "u", gmVariable(u[cx[corner]]));
+                point->Set(machine, "v", gmVariable(v[cy[corner]]));
+                points->Set(machine, points->Count(), gmVariable(point));
+            }
+        }
+    }
+    a_thread->PushTable(shape);
+    return GM_OK;
+}
 
 int GM_CDECL gm_videoLoadTexture(gmThread* a_thread) {
     const char* path = a_thread->ParamString(0, "");
@@ -6799,6 +7022,7 @@ int GM_CDECL gm_loadAnimation(gmThread* a_thread) {
 
 void applyAnimationScheme(gmThread* a_thread, int animIndex, int fillIndex, int outIndex) {
     if (animIndex < 0 || fillIndex < 0 || outIndex < 0) return;
+    if (a_thread->ParamType(animIndex) != GM_TABLE) return;
     gmTableObject* animTable = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), a_thread->Param(animIndex).m_value.m_ref);
     HostAnim* anim = hostAnimFromTable(animTable, a_thread->GetMachine());
     if (!anim) return;
@@ -6818,7 +7042,27 @@ int GM_CDECL gm_setAnimationPaletteColour(gmThread* a_thread) {
 
 int GM_CDECL gm_setGeneratedPaletteColour(gmThread* a_thread) {
     if (a_thread->GetNumParams() < 3) return GM_OK;
-    applyAnimationScheme(a_thread, 0, 1, 2);
+    if (a_thread->ParamType(0) == GM_TABLE) {
+        applyAnimationScheme(a_thread, 0, 1, 2);
+    } else if (a_thread->ParamType(0) == GM_STRING && g_vfs && g_draw && g_draw->ready()) {
+        const std::string path = resolveAssetPath(a_thread->ParamString(0, ""));
+        const TexRec texture = ensureTexture(path);
+        if (texture.id <= 0) return GM_OK;
+        Colour fill{}, outline{};
+        schemeColour(a_thread->ParamString(1, ""), fill);
+        schemeColour(a_thread->ParamString(2, ""), outline);
+        const std::array<float, 6> colours{fill.r, fill.g, fill.b, outline.r, outline.g, outline.b};
+        const auto cached = g_texturePalettes.find(path);
+        if (cached != g_texturePalettes.end() && cached->second == colours) return GM_OK;
+        const auto bytes = g_vfs->read(path);
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (bytes && loadPng(bytes->data(), bytes->size(), rgba, w, h)) {
+            colourGeneratedTexture(rgba, fill, outline);
+            g_draw->replace(texture.id, rgba.data(), w, h);
+            g_texturePalettes[path] = colours;
+        }
+    }
     return GM_OK;
 }
 
@@ -7080,20 +7324,26 @@ bool dumpLog(gmMachine& machine) {
 }
 
 gmThread::State callFunction(gmMachine& machine, gmFunctionObject* fn, const gmVariable& self, const gmVariable* args, int argCount, gmVariable* result) {
+    const int exceptions = g_scriptExceptions;
     int id = 0;
     gmThread* thread = machine.CreateThread(&id);
     thread->Push(self);
     thread->PushFunction(fn);
     for (int i = 0; i < argCount; ++i) thread->Push(args[i]);
     gmThread::State state = thread->PushStackFrame(argCount);
-    if (state == gmThread::RUNNING) state = thread->Sys_Execute(result);
+    if (fn->m_cFunction && state == gmThread::KILLED) {
+        if (result) *result = *(thread->GetTop() - 1);
+        machine.Sys_SwitchState(thread, gmThread::KILLED);
+    } else if (state == gmThread::RUNNING) {
+        state = thread->Sys_Execute(result);
+    }
     // KILLED may already have freed the thread. Any other leftover stays in the
     // running list, roots its stack, and is executed again every frame.
     if (state != gmThread::KILLED && state != gmThread::SLEEPING && state != gmThread::BLOCKED && state != gmThread::SYS_PENDING &&
         state != gmThread::EXCEPTION) {
         machine.Sys_SwitchState(thread, gmThread::KILLED);
     }
-    return state;
+    return state == gmThread::KILLED && g_scriptExceptions != exceptions ? gmThread::EXCEPTION : state;
 }
 
 bool bootMain(gmMachine& machine) {
@@ -7160,6 +7410,62 @@ bool initFinished(const gmVariable& result) {
     return true;
 }
 
+void stepAdditionalProcesses(gmMachine& machine, const gmVariable& active, const char* method,
+                             const gmVariable* args, int argc) {
+    const auto processes = g_processStack;
+    for (size_t index = 0; index < processes.size(); ++index) {
+        const gmVariable& value = processes[index];
+        if (value.m_type != GM_TABLE || (active.m_type == GM_TABLE && value.m_value.m_ref == active.m_value.m_ref)) continue;
+        if (std::none_of(g_processStack.begin(), g_processStack.end(),
+                         [&](const gmVariable& current) { return current.m_value.m_ref == value.m_value.m_ref; })) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (fieldFloat(table, &machine, "_hostTerminated", 0) != 0) continue;
+        const bool ready = fieldFloat(table, &machine, "_hostInited", 0) != 0;
+        if (std::strcmp(method, "init") == 0) {
+            if (ready) continue;
+            gmVariable result;
+            if (failed(callMethod(machine, value, "init", nullptr, 0, &result))) {
+                dumpLog(machine);
+                continue;
+            }
+            if (!initFinished(result)) continue;
+            table->Set(&machine, "_hostInited", gmVariable(1));
+            const gmVariable shell = table->Get(&machine, "Process");
+            if (shell.m_type == GM_TABLE)
+                ((gmTableObject*)GM_MOBJECT(&machine, shell.m_value.m_ref))->Set(&machine, "_hostInited", gmVariable(1));
+        } else if (ready && fieldFloat(table, &machine, "_hostEnabled", 1) != 0) {
+            const int previousLayer = g_processDrawLayer;
+            if (fieldFloat(table, &machine, "_hostStealsInputFocus", 0) != 0 &&
+                (!std::strcmp(method, "preDraw") || !std::strcmp(method, "draw") || !std::strcmp(method, "postDraw")))
+                g_processDrawLayer = (int)index + 1;
+            if (failed(callMethod(machine, value, method, args, argc, nullptr))) dumpLog(machine);
+            g_processDrawLayer = previousLayer;
+        }
+    }
+}
+
+void pruneTerminatedProcesses(gmMachine& machine) {
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_procs");
+    auto* procs = rooted.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref) : nullptr;
+    const size_t previousSize = g_processStack.size();
+    g_processStack.erase(std::remove_if(g_processStack.begin(), g_processStack.end(), [&](const gmVariable& value) {
+        if (value.m_type != GM_TABLE) return true;
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (fieldFloat(table, &machine, "_hostTerminated", 0) == 0) return false;
+        const gmVariable name = table->Get(&machine, "_hostProc");
+        if (procs && name.m_type == GM_STRING) {
+            const gmVariable registered = procs->Get(name);
+            if (registered.m_type == GM_TABLE && registered.m_value.m_ref == value.m_value.m_ref) {
+                gmVariable none;
+                none.Nullify();
+                procs->Set(&machine, name, none);
+            }
+        }
+        return true;
+    }), g_processStack.end());
+    if (g_processStack.size() != previousSize) rootProcessStack(machine);
+}
+
 gmVariable startLevel(gmMachine& machine, Vfs& vfs, const std::string& level, const std::string& path, const std::string& mode) {
     gmVariable none;
     none.Nullify();
@@ -7181,6 +7487,7 @@ gmVariable startLevel(gmMachine& machine, Vfs& vfs, const std::string& level, co
     auto* mainFn = (gmFunctionObject*)GM_MOBJECT(&machine, existing.m_value.m_ref);
     gmTableObject* process = machine.AllocTableObject();
     process->Set(&machine, "name", gmVariable(machine.AllocStringObject("Platformer_Main")));
+    installProcessMethods(machine, gmVariable(process));
     gmVariable arg(process);
     gmVariable result;
     result.Nullify();
@@ -7190,9 +7497,14 @@ gmVariable startLevel(gmMachine& machine, Vfs& vfs, const std::string& level, co
         return none;
     }
     machine.GetGlobals()->Set(&machine, "__ss_active", result);
+    gmTableObject* procs = machine.AllocTableObject();
+    procs->Set(&machine, "Platformer_Main", result);
+    machine.GetGlobals()->Set(&machine, "__ss_procs", gmVariable(procs));
+    process->Set(&machine, "__behavior", result);
     installProcessMethods(machine, result);
     g_processStack.clear();
     g_processStack.push_back(result);
+    rootProcessStack(machine);
     startProcess(machine, "ControllerConfig", false);
     if (failed(callMethod(machine, result, "constructor", nullptr, 0, nullptr))) return none;
     gmVariable config[3];
@@ -7242,8 +7554,11 @@ void drawScriptedPlayers(gmMachine& machine, const gmVariable& active) {
     gmVariable linked = behavior->Get(&machine, "_hostBehavior");
     if (linked.m_type == GM_TABLE) body = (gmTableObject*)GM_MOBJECT(&machine, linked.m_value.m_ref);
     const bool savedAspect = g_aspectView;
+    const bool savedPlayerDrawing = g_drawingPlayer;
     g_aspectView = false;
+    g_drawingPlayer = true;
     if (failed(callMethod(machine, gmVariable(body), "testDraw", &drawList, 1, nullptr))) dumpLog(machine);
+    g_drawingPlayer = savedPlayerDrawing;
     g_aspectView = savedAspect;
 }
 
@@ -7475,7 +7790,8 @@ bool groundPoly(gmMachine& machine, gmTableObject* table, std::vector<std::pair<
     const char* name = ((gmStringObject*)GM_MOBJECT(&machine, nameVar.m_value.m_ref))->GetString();
     if (!name) return false;
     const bool platform = std::strstr(name, "BrianMover") != nullptr;
-    const bool ground = std::strstr(name, "Ground") || std::strstr(name, "Wall") || platform;
+    const bool cannon = !std::strcmp(name, "Platformer_EntityPacks_BlockCannon");
+    const bool ground = std::strstr(name, "Ground") || std::strstr(name, "Wall") || platform || cannon;
     if (!ground || std::strstr(name, "Process")) return false;
     gmVariable cdVar = table->Get(&machine, "configureData");
     if (cdVar.m_type != GM_TABLE) return false;
@@ -7522,7 +7838,7 @@ bool groundPoly(gmMachine& machine, gmTableObject* table, std::vector<std::pair<
     gmVariable physics = table->Get(&machine, "PhysicsData");
     if (physics.m_type == GM_TABLE) {
         auto* phys = (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref);
-        const gmVariable bodyVar = platform ? table->Get(&machine, "mainpb") : phys->Get(&machine, "body");
+        const gmVariable bodyVar = platform || cannon ? table->Get(&machine, "mainpb") : phys->Get(&machine, "body");
         if (bodyVar.m_type == GM_TABLE) {
             auto* body = (gmTableObject*)GM_MOBJECT(&machine, bodyVar.m_value.m_ref);
             const gmVariable shapesVar = body->Get(&machine, "_hostShapes");
@@ -7562,8 +7878,8 @@ bool groundPoly(gmMachine& machine, gmTableObject* table, std::vector<std::pair<
                     const float shapeAngle = fieldFloat(shape, &machine, "rot", 0.0f);
                     const float ox = fieldFloat(shape, &machine, "x", 0.0f);
                     const float oy = fieldFloat(shape, &machine, "y", 0.0f);
-                    const float px = hasPosition && !platform ? configuredX : fieldFloat(body, &machine, "x", 0.0f);
-                    const float py = hasPosition && !platform ? configuredY : fieldFloat(body, &machine, "y", 0.0f);
+                    const float px = hasPosition && !platform && !cannon ? configuredX : fieldFloat(body, &machine, "x", 0.0f);
+                    const float py = hasPosition && !platform && !cannon ? configuredY : fieldFloat(body, &machine, "y", 0.0f);
                     for (auto& corner : corners) {
                         const float x = corner.first * std::cos(shapeAngle) - corner.second * std::sin(shapeAngle) + ox;
                         const float y = corner.first * std::sin(shapeAngle) + corner.second * std::cos(shapeAngle) + oy;
@@ -8319,6 +8635,21 @@ void stepPlayCamera(gmMachine& machine, float dtMs) {
     const int sy = (int)std::floor(py / screenH);
     const int cx = screenField(main, &machine, "currentScreenX");
     const int cy = screenField(main, &machine, "currentScreenY");
+    // Retail palette selection follows the camera target as well as the scene.
+    const gmVariable cameraVar = main->Get(&machine, "camera");
+    if (cameraVar.m_type == GM_TABLE) {
+        auto* camera = (gmTableObject*)GM_MOBJECT(&machine, cameraVar.m_value.m_ref);
+        const gmVariable axesVar = camera->Get(&machine, "axis");
+        if (axesVar.m_type == GM_TABLE) {
+            auto* axes = (gmTableObject*)GM_MOBJECT(&machine, axesVar.m_value.m_ref);
+            for (int i = 0; i < 2; ++i) {
+                const gmVariable axisVar = axes->Get(i);
+                if (axisVar.m_type != GM_TABLE) continue;
+                auto* axis = (gmTableObject*)GM_MOBJECT(&machine, axisVar.m_value.m_ref);
+                axis->Set(&machine, "targetScreen", gmVariable(i == 0 ? sx : sy));
+            }
+        }
+    }
     if (sx != cx || sy != cy) {
         main->Set(&machine, "currentScreenX", gmVariable(sx));
         main->Set(&machine, "currentScreenY", gmVariable(sy));
@@ -8488,6 +8819,22 @@ void stepHostMotion(gmMachine& machine, float dtMs) {
         }
         for (const gmVariable& collision : collisions)
             callMethod(machine, value, "onEntityCollide", &collision, 1, nullptr);
+    }
+    for (int index = 0; index < count; ++index) {
+        const gmVariable value = all->Get(index);
+        if (value.m_type != GM_TABLE) continue;
+        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        const gmVariable primary = entity->Get(&machine, "mainpb");
+        const gmVariable physics = entity->Get(&machine, "PhysicsData");
+        if (primary.m_type != GM_TABLE || physics.m_type != GM_TABLE) continue;
+        auto* bodies = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
+        for (int i = 0; i < bodies->Count(); ++i) {
+            const gmVariable secondary = bodies->Get(i);
+            if (secondary.m_type != GM_TABLE || secondary.m_value.m_ref == primary.m_value.m_ref) continue;
+            auto* body = (gmTableObject*)GM_MOBJECT(&machine, secondary.m_value.m_ref);
+            body->Set(&machine, "x", gmVariable(fieldFloat(body, &machine, "x", 0) + fieldFloat(body, &machine, "vx", 0) * dtMs));
+            body->Set(&machine, "y", gmVariable(fieldFloat(body, &machine, "y", 0) + fieldFloat(body, &machine, "vy", 0) * dtMs));
+        }
     }
     for (int index = 0; index < count; ++index) {
         gmVariable value = all->Get(index);
@@ -8864,6 +9211,83 @@ void emitWorldTri(float x0, float y0, float x1, float y1, float x2, float y2, co
     dlist(0).dirty = true;
 }
 
+std::vector<std::pair<float, float>> terrainContour(const std::vector<std::pair<float, float>>& polygon,
+                                                  float radius, float inset = 0) {
+    if (polygon.size() < 3) return polygon;
+    float area = 0, cx = 0, cy = 0;
+    for (size_t i = 0; i < polygon.size(); ++i) {
+        const auto& p = polygon[i];
+        const auto& q = polygon[(i + 1) % polygon.size()];
+        area += (p.first - polygon[0].first) * (q.second - polygon[0].second) -
+                (q.first - polygon[0].first) * (p.second - polygon[0].second);
+        cx += p.first;
+        cy += p.second;
+    }
+    const float winding = area >= 0 ? 1 : -1;
+    cx /= polygon.size();
+    cy /= polygon.size();
+    std::vector<std::pair<float, float>> points = polygon;
+    for (size_t i = 0; i < polygon.size(); ++i) {
+        const auto& p = polygon[i];
+        const auto& q = polygon[(i + 1) % polygon.size()];
+        const float dx = q.first - p.first, dy = q.second - p.second;
+        const float length = std::hypot(dx, dy);
+        if (length > 0.0001f)
+            inset = std::min(inset, std::max(0.0f, winding * (dx * (cy - p.second) - dy * (cx - p.first)) /
+                                                        length * 0.5f));
+    }
+    for (size_t i = 0; i < polygon.size(); ++i) {
+        const auto& prev = polygon[(i + polygon.size() - 1) % polygon.size()];
+        const auto& p = polygon[i];
+        const auto& next = polygon[(i + 1) % polygon.size()];
+        const float ax = p.first - prev.first, ay = p.second - prev.second;
+        const float bx = next.first - p.first, by = next.second - p.second;
+        const float al = std::hypot(ax, ay), bl = std::hypot(bx, by);
+        if (al < 0.0001f || bl < 0.0001f) continue;
+        const float divisor = 1 + (ax * bx + ay * by) / (al * bl);
+        if (divisor < 0.0001f) continue;
+        points[i].first += inset * winding * (-ay / al - by / bl) / divisor;
+        points[i].second += inset * winding * (ax / al + bx / bl) / divisor;
+    }
+    std::vector<std::pair<float, float>> contour;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const auto& prev = points[(i + points.size() - 1) % points.size()];
+        const auto& p = points[i];
+        const auto& next = points[(i + 1) % points.size()];
+        float ax = p.first - prev.first, ay = p.second - prev.second;
+        float bx = next.first - p.first, by = next.second - p.second;
+        const float al = std::hypot(ax, ay), bl = std::hypot(bx, by);
+        if (al < 0.0001f || bl < 0.0001f) continue;
+        ax /= al;
+        ay /= al;
+        bx /= bl;
+        by /= bl;
+        const float turn = std::atan2(ax * by - ay * bx, ax * bx + ay * by);
+        const float tangentScale = std::tan(std::fabs(turn) * 0.5f);
+        if (turn * winding <= 0.0001f || radius <= 0 || tangentScale < 0.0001f) {
+            contour.push_back(p);
+            continue;
+        }
+        const float r = std::min(radius, std::min(al, bl) * 0.45f / tangentScale);
+        const float tangent = r * tangentScale;
+        const float x = p.first - ax * tangent - ay * winding * r;
+        const float y = p.second - ay * tangent + ax * winding * r;
+        const float start = std::atan2(-ax * winding, ay * winding);
+        const int steps = std::max(1, (int)std::ceil(std::fabs(turn) / (3.14159265f / 12)));
+        for (int j = 0; j <= steps; ++j) {
+            const float angle = start + turn * (float)j / steps;
+            contour.emplace_back(x + std::cos(angle) * r, y + std::sin(angle) * r);
+        }
+    }
+    return contour;
+}
+
+void drawTerrainContour(const std::vector<std::pair<float, float>>& contour, const Colour& colour, float z) {
+    for (size_t i = 1; i + 1 < contour.size(); ++i)
+        emitWorldTri(contour[0].first, contour[0].second, contour[i].first, contour[i].second, contour[i + 1].first,
+                     contour[i + 1].second, colour, z);
+}
+
 void drawLevelGrounds(gmMachine& machine) {
     if (!g_draw) return;
     const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
@@ -8875,8 +9299,10 @@ void drawLevelGrounds(gmMachine& machine) {
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         const gmVariable name = table->Get(&machine, "_hostProc");
-        if (name.m_type == GM_STRING &&
-            std::strstr(((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString(), "BrianMover")) continue;
+        if (name.m_type == GM_STRING) {
+            const char* type = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+            if (std::strstr(type, "BrianMover") || !std::strcmp(type, "Platformer_EntityPacks_BlockCannon")) continue;
+        }
         std::vector<std::pair<float, float>> corners;
         if (!groundPoly(machine, table, corners)) continue;
         gmVariable cdVar = table->Get(&machine, "configureData");
@@ -8890,22 +9316,29 @@ void drawLevelGrounds(gmMachine& machine) {
         const float z = groundZ + offset * conversion;
         const char* colourName = "ground_fill";
         if ((int)style == 1) colourName = "ground_noClimb_fill";
-        else if ((int)style == 2) colourName = "fire";
-        else if ((int)style == 3) colourName = "danger_fill";
+        else if ((int)style == 2 || (int)style == 3) colourName = "danger_fill";
         Colour colour{0.20f, 0.16f, 0.07f, 1.0f};
         if ((int)style == 0) colour = {0.93f, 0.94f, 0.90f, 1.0f};
         else if ((int)style == 2 || (int)style == 3) colour = {0.86f, 0.16f, 0.14f, 1.0f};
         schemeColour(colourName, colour);
-        for (size_t i = 1; i + 1 < corners.size(); ++i)
-            emitWorldTri(corners[0].first, corners[0].second, corners[i].first, corners[i].second, corners[i + 1].first,
-                         corners[i + 1].second, colour, z);
+        const float pixel = 39.0365f / 1280;
+        const float radius = 8 * pixel;
+        const float thickness = 2 * pixel;
+        Colour outline = colour;
+        if (((int)style == 2 || (int)style == 3) && schemeColour("danger_out", outline)) {
+            drawTerrainContour(terrainContour(corners, radius), outline, z);
+            drawTerrainContour(terrainContour(corners, radius - thickness, thickness), colour, z);
+        } else {
+            drawTerrainContour(terrainContour(corners, radius), colour, z);
+        }
     }
 }
 
 int runHostSelfTests(const char* only) {
     if (only && std::strcmp(only, "geometry") && std::strcmp(only, "motion") &&
-        std::strcmp(only, "contacts") && std::strcmp(only, "input")) {
-        std::fprintf(stderr, "unknown selftest: %s (geometry, motion, contacts, input)\n", only);
+        std::strcmp(only, "contacts") && std::strcmp(only, "input") && std::strcmp(only, "processes") &&
+        std::strcmp(only, "visuals") && std::strcmp(only, "music")) {
+        std::fprintf(stderr, "unknown selftest: %s (geometry, motion, contacts, input, processes, visuals, music)\n", only);
         return 1;
     }
     gmMachine machine;
@@ -8941,6 +9374,147 @@ int runHostSelfTests(const char* only) {
         return errors == 0 && !logged;
     };
     auto selected = [&](const char* name) { return !only || !std::strcmp(only, name); };
+    if (selected("music")) {
+        machine.RegisterLibraryFunction("INSTRUMENT", gm_instrument);
+        machine.RegisterLibraryFunction("loadSound", gm_audioLoad, "Audio");
+        machine.RegisterLibraryFunction("SEQUENCE_FromTable", gm_sequenceFromTable);
+        machine.RegisterLibraryFunction("SEQUENCE_ToTable", gm_sequenceToTable);
+        Sample sample;
+        sample.rate = 48000;
+        sample.mono.assign(1024, 0.5f);
+        g_samples["fixture/fx/C4V1.wav"] = sample;
+        g_sampleDirs["fixture/fx"] = {{60, 1, "fixture/fx/C4V1.wav"}};
+        if (!script(R"(
+            global fixtureInstrument = INSTRUMENT("fixture/fx");
+            global fixtureEntity = { getAudibilityPerc=function() { return 0.5; } };
+            global fixtureSequence = { size=256, marker=7 };
+            SEQUENCE_FromTable({ 699049, 174761, size=2 }, fixtureSequence);
+            global fixturePacked = SEQUENCE_ToTable(fixtureSequence, {});
+        )")) return 1;
+        gmVariable info;
+        info.Nullify();
+        const gmVariable note(60.0f);
+        const gmVariable instrument = machine.GetGlobals()->Get(&machine, "fixtureInstrument");
+        check(!failed(callMethod(machine, instrument, "getSampleInfo", &note, 1, &info)) && info.m_type == GM_TABLE,
+              "host calls receive native instrument sample metadata");
+        check(fieldFloat(table("fixtureSequence"), &machine, "size", 0) == 32 &&
+              table("fixtureSequence")->Get(0).m_value.m_int == 1 &&
+              table("fixtureSequence")->Get(1).m_value.m_int == 2 &&
+              table("fixtureSequence")->Get(10).m_value.m_int == 0 &&
+              table("fixturePacked")->Get(0).m_value.m_int == 699049 &&
+              table("fixturePacked")->Get(1).m_value.m_int == 174761,
+              "saved two-bit sequences decode on/sustain/off steps and round-trip without metadata");
+        g_audio.stopAll();
+        const float savedMaster = g_audio.master();
+        g_audio.setMaster(0.25f);
+        std::vector<float> mixed(64 * 2);
+        if (!script("Audio.loadSound(\"fixture/fx/C4V1.wav\");")) return 1;
+        g_audio.mix(mixed.data(), 64);
+        check(std::all_of(mixed.begin(), mixed.end(), [&](float v) { return near(v, 0); }),
+              "loading FX samples does not start audible playback");
+        const int muted = playSampleFile("fixture/fx/C4V1.wav", 60, 0, 0);
+        g_audio.mix(mixed.data(), 64);
+        check(muted && g_audio.alive(muted) &&
+              std::all_of(mixed.begin(), mixed.end(), [&](float v) { return near(v, 0); }),
+              "muted checkpoint voices remain valid but silent until unmuted");
+        g_audio.setVolume(muted, 0.5f);
+        g_audio.mix(mixed.data(), 64);
+        check(near(mixed[0], 0.0625f), "unmuting applies the configured master gain from the first sample");
+        g_audio.stopAll();
+        bindMethod(&machine, table("fixtureEntity"), "playInstrumentWithMixer", gm_playInstrumentWithMixer);
+        if (!script("global fixtureVoice = fixtureEntity.playInstrumentWithMixer(0, fixtureInstrument, 60, 1);")) return 1;
+        g_audio.mix(mixed.data(), 64);
+        check(fieldFloat(machine.GetGlobals(), &machine, "fixtureVoice", 0) > 0 && near(mixed[0], 0.0625f),
+              "instrument playback produces real PCM at the entity's audibility and master gain");
+        g_audio.stopAll();
+        g_audio.setMaster(savedMaster);
+        g_samples.erase("fixture/fx/C4V1.wav");
+        g_sampleDirs.erase("fixture/fx");
+    }
+    if (selected("visuals")) {
+        std::vector<uint8_t> generated{255,0,0,255, 0,0,255,128, 0,255,0,255};
+        colourGeneratedTexture(generated, {0.8f,0.4f,0.2f,1}, {0.2f,0.1f,0.05f,1});
+        check(generated[0] == 204 && generated[4] == 51 &&
+              generated[3] == 255 && generated[7] == 128 && generated[11] == 0,
+              "piston texture masks become scheme fill, dark outline, and transparent gaps instead of RGB placeholders");
+        const std::vector<std::pair<float, float>> box{{-502,-80}, {-500,-80}, {-500,-78}, {-502,-78}};
+        const auto rounded = terrainContour(box, 0.25f);
+        const auto inner = terrainContour(box, 0.19f, 0.06f);
+        check(rounded.size() > box.size() && near(rounded[0].first, -502) && near(rounded[0].second, -79.75f),
+              "terrain corners have tangent arcs at world coordinates instead of square physics vertices");
+        bool inside = !inner.empty();
+        for (const auto& p : inner)
+            inside = inside && p.first >= -501.941f && p.first <= -500.059f &&
+                               p.second >= -79.941f && p.second <= -78.059f;
+        check(inside && near(box[0].first, -502) && near(box[0].second, -80),
+              "outlined terrain insets its fill without changing collision vertices");
+        auto reversed = box;
+        std::reverse(reversed.begin(), reversed.end());
+        const auto clockwise = terrainContour(reversed, 0.25f);
+        bool finite = clockwise.size() == rounded.size();
+        const auto thin = terrainContour({{0,0}, {0.01f,0}, {0,0.02f}}, 0.25f, 0.06f);
+        for (const auto& p : thin) finite = finite && std::isfinite(p.first) && std::isfinite(p.second);
+        check(finite && !thin.empty(), "rounded terrain handles either winding and thin triangles");
+        const auto savedColours = g_colours;
+        const auto savedIds = g_colourIds;
+        const auto savedNames = g_colourNames;
+        const int savedScheme = g_colourScheme;
+        rememberColour("s150_player_out", {0.3f, 0.23f, 0.2f, 1});
+        rememberColour("s150_player_fill", {0.84f, 0.76f, 0.63f, 1});
+        activateColourScheme(150);
+        Colour outer{}, fill{}, ordinary{};
+        g_drawingPlayer = true;
+        schemeColour("player_out", outer);
+        schemeColour("player_fill", fill);
+        g_drawingPlayer = false;
+        schemeColour("player_out", ordinary);
+        check(near(outer.r, 1) && near(fill.r, 0.84f) && near(ordinary.r, 0.3f),
+              "player drawing uses a white aura and eye but retains the scheme's center and other palette roles");
+        rememberColour("s150_danger_fill", {0.86f, 0.34f, 0.32f, 1});
+        rememberColour("s150_danger_out", {0.43f, 0.17f, 0.16f, 1});
+        if (!script(R"(
+            global visualHazard = {
+                _hostProc = "Platformer_EntityPacks_GroundResizeNoRotate",
+                configureData = { posX = 0.0, posY = 0.0, w = 2.0, h = 2.0, style = 2 }
+            };
+            global __ss_all = { visualHazard };
+        )")) return 1;
+        Draw renderer;
+        Draw* savedDraw = g_draw;
+        g_draw = &renderer;
+        auto* platformList = root("visualPlatformList");
+        bindDrawSurface(&machine, platformList);
+        machine.RegisterLibraryFunction("roundedPlatform", gm_drawFilledRoundRect);
+        machine.RegisterLibraryFunction("platformColour", gm_schemeSetInterpolated);
+        if (!script(R"(
+            visualPlatformList.drawShape(roundedPlatform(null, 0.0, 0.0, 0.0, 2.0, 2.0, 0.17, 8));
+        )")) return 1;
+        float platformArea = 0;
+        for (const auto& tri : dlist(0).tris)
+            platformArea += std::fabs((tri.v[1].x - tri.v[0].x) * (tri.v[2].y - tri.v[0].y) -
+                                      (tri.v[2].x - tri.v[0].x) * (tri.v[1].y - tri.v[0].y)) * 0.5f;
+        check(platformArea > 3.5f, "rounded moving-platform fans cover the closing sector instead of leaving a missing wedge");
+        if (!script("platformColour(0.0, \"danger_fill\", \"danger_out\", 0.75, visualPlatformList);")) return 1;
+        const auto restingColour = listOf(platformList).colors.back();
+        if (!script("platformColour(1.0, \"danger_fill\", \"danger_out\", 0.75, visualPlatformList);")) return 1;
+        const auto pulseColour = listOf(platformList).colors.back();
+        check(near(restingColour[0], 0.43f) && near(pulseColour[0], 0.86f) && near(pulseColour[3], 0.75f),
+              "platform centres rest dark and pulse toward the bright colour without losing alpha");
+        dlist(0).tris.clear();
+        drawLevelGrounds(machine);
+        bool hasFill = false, hasOutline = false;
+        for (const auto& tri : dlist(0).tris) {
+            hasFill = hasFill || (near(tri.v[0].r, 0.86f) && near(tri.v[0].g, 0.34f));
+            hasOutline = hasOutline || (near(tri.v[0].r, 0.43f) && near(tri.v[0].g, 0.17f));
+        }
+        check(hasFill && hasOutline, "saved fire-style obstacles use the muted danger fill and dark outline");
+        dlist(0).tris.clear();
+        g_draw = savedDraw;
+        g_colours = savedColours;
+        g_colourIds = savedIds;
+        g_colourNames = savedNames;
+        g_colourScheme = savedScheme;
+    }
     auto* physics = root("physics");
     bindPhysics(&machine, physics);
     if (!script(R"(
@@ -9009,7 +9583,7 @@ int runHostSelfTests(const char* only) {
         g_draw = &draw;
         dlist(0).tris.clear();
         drawLevelGrounds(machine);
-        check(dlist(0).tris.size() == 65 && near(dlist(0).tris[0].v[0].x, -507.0f),
+        check(dlist(0).tris.size() > 65 && near(dlist(0).tris[0].v[0].x, -507.0f),
               "ground drawing emits configured rectangle, circle, and triangle geometry");
         dlist(0).tris.clear();
         if (!script(R"(
@@ -9028,9 +9602,19 @@ int runHostSelfTests(const char* only) {
             global __ss_all = { ground, fire, danger, renderPlatform };
         )")) return 1;
         drawLevelGrounds(machine);
-        check(dlist(0).tris.size() == 6, "moving-platform physics boxes are not painted as terrain");
-        check(dlist(0).tris[0].z > dlist(0).tris[2].z && dlist(0).tris[0].z > dlist(0).tris[4].z,
-              "ordinary ground occludes overlapping fire and danger rectangles");
+        const size_t withPlatform = dlist(0).tris.size();
+        const float terrainZ = dlist(0).tris[0].z;
+        bool behind = true, foundHazard = false;
+        for (const auto& tri : dlist(0).tris) {
+            if (near(tri.z, terrainZ)) continue;
+            behind = behind && tri.z < terrainZ;
+            foundHazard = true;
+        }
+        check(behind && foundHazard, "ordinary ground occludes overlapping fire and danger rectangles");
+        dlist(0).tris.clear();
+        if (!script("global __ss_all = { ground, fire, danger };")) return 1;
+        drawLevelGrounds(machine);
+        check(dlist(0).tris.size() == withPlatform, "moving-platform physics boxes are not painted as terrain");
         dlist(0).tris.clear();
         auto* layerList = root("layerList");
         bindDrawSurface(&machine, layerList);
@@ -9135,6 +9719,35 @@ int runHostSelfTests(const char* only) {
         check(fieldFloat(table("platformBody"), &machine, "x", 0) <= 4.451f &&
               fieldFloat(table("platform"), &machine, "collisions", 0) > 0,
               "moving platforms stop at thin walls and notify the retail turnaround callback");
+        if (!script(R"(
+            global cannonBody = platformPhysics.getBody(platformPhysics.createBody());
+            def.reset();
+            def.addBox(2.0, 3.0, 0.0, 1.5, 0.0);
+            cannonBody.appendShapes(def);
+            cannonBody.setPos(10.0, 4.0);
+            global cannon = {
+                _hostProc = "Platformer_EntityPacks_BlockCannon",
+                PhysicsData = platformPhysics, mainpb = cannonBody,
+                configureData = { posX = -10.0, posY = -40.0 }
+            };
+            global __ss_all = { player, cannon };
+            moverBody.setPos(10.0, 7.6);
+            moverBody.setVel(0.0, -0.02);
+        )")) return 1;
+        check(groundPoly(machine, table("cannon"), corners) && corners.size() == 4 &&
+              near(corners[0].first, 9) && near(corners[0].second, 4) && near(corners[2].second, 7),
+              "launcher support uses its actual main body and the bottom-anchored box offset");
+        stepHostMotion(machine, 25.0f);
+        check(near(fieldFloat(mover, &machine, "y", 0), 7.25f) &&
+              near(fieldFloat(mover, &machine, "vy", -1), 0) && !g_playerContacts.empty(),
+              "a falling player lands on the solid launcher and loses downward velocity");
+        if (!script("global __ss_all = { cannon };")) return 1;
+        Draw renderer;
+        g_draw = &renderer;
+        dlist(0).tris.clear();
+        drawLevelGrounds(machine);
+        check(dlist(0).tris.empty(), "launcher collision boxes do not paint over their sprite");
+        g_draw = nullptr;
     }
 
     if (selected("contacts")) {
@@ -9301,6 +9914,15 @@ int runHostSelfTests(const char* only) {
         dispatchPlayerTouches(machine);
         dispatchPlayerTouches(machine);
         check(fieldFloat(table("goal"), &machine, "events", 0) == 1, "goal recognizes the player body on the other side of its sensor contact exactly once");
+        if (!script(R"(
+            shell._hostBehavior = player;
+            shell.got = 0;
+            player.got = 1;
+            player.isGot = function() { return this.got; };
+            assert(shell.isGot() == 1);
+            shell.got = 0;
+            assert(player.isGot() == 0);
+        )")) return 1;
         g_touches.clear();
         if (!script(R"(
             moverBody.setPos(0.0, 0.0);
@@ -9332,6 +9954,111 @@ int runHostSelfTests(const char* only) {
         check(!keyDown(keyOf(nullptr, "KEYBOARD_Z")) && !keyDown(keyOf(nullptr, "JOYSTICK0_BUTTON2")),
               "rolling ends after the final rolling button is released");
     }
+    if (selected("processes")) {
+        machine.RegisterLibraryFunction("startNewProcessList", gm_startNewProcessList, "GameSystem");
+        machine.RegisterLibraryFunction("getProcess", gm_getProcess, "GameSystem");
+        if (!script(R"(
+            global fixtureMain = function(p) {
+                return { Process=p, keys=0, onKeyPress=function(kc) { this.keys+=1; } };
+            };
+            global fixtureOverlay = function(p) {
+                return {
+                    Process=p, inits=0, updates=0, draws=0, keys=0,
+                    init=function() {
+                        this.inits+=1;
+                        this.Process.setIsStealsInputFocus(1);
+                        return this.inits >= 2;
+                    },
+                    update=function(dt) { this.updates+=1; },
+                    postDraw=function() { this.draws+=1; },
+                    onKeyPress=function(kc) { this.keys+=1; }
+                };
+            };
+        )")) return 1;
+        const gmVariable main = startProcess(machine, "fixtureMain", true);
+        const gmVariable overlay = startProcess(machine, "fixtureOverlay", false);
+        check(main.m_type == GM_TABLE && overlay.m_type == GM_TABLE, "process fixtures start through the native lifecycle");
+        if (main.m_type != GM_TABLE || overlay.m_type != GM_TABLE) return 1;
+        auto* panel = (gmTableObject*)GM_MOBJECT(&machine, overlay.m_value.m_ref);
+        if (!script(R"(
+            local p = __ss_procs.fixtureMain;
+            global fixtureProcessFound = GameSystem.getProcess(p.Process.getObjectID()) == p;
+        )")) return 1;
+        check(fieldFloat(machine.GetGlobals(), &machine, "fixtureProcessFound", 0) != 0,
+              "music actions can look up their parent by the numeric process shell ID");
+        const gmVariable dt(16.666f);
+        stepAdditionalProcesses(machine, main, "init", nullptr, 0);
+        stepAdditionalProcesses(machine, main, "update", &dt, 1);
+        check(fieldFloat(panel, &machine, "updates", -1) == 0, "unfinished process initialization blocks updates");
+        stepAdditionalProcesses(machine, main, "init", nullptr, 0);
+        stepAdditionalProcesses(machine, main, "init", nullptr, 0);
+        stepAdditionalProcesses(machine, main, "update", &dt, 1);
+        stepAdditionalProcesses(machine, main, "postDraw", nullptr, 0);
+        const gmVariable shell = panel->Get(&machine, "Process");
+        check(fieldFloat(panel, &machine, "inits", 0) == 2 && fieldFloat(panel, &machine, "updates", 0) == 1 &&
+              fieldFloat(panel, &machine, "draws", 0) == 1 && shell.m_type == GM_TABLE &&
+              fieldFloat((gmTableObject*)GM_MOBJECT(&machine, shell.m_value.m_ref), &machine, "_hostInited", 0) == 1,
+              "ready overlay processes initialize once and receive update and drawing callbacks");
+        const gmVariable disabled(0);
+        callMethod(machine, shell, "setIsEnabled", &disabled, 1, nullptr);
+        stepAdditionalProcesses(machine, main, "update", &dt, 1);
+        stepAdditionalProcesses(machine, main, "postDraw", nullptr, 0);
+        check(fieldFloat(panel, &machine, "updates", 0) == 1 && fieldFloat(panel, &machine, "draws", 0) == 1,
+              "disabled processes do not update or draw through their native shells");
+        const gmVariable enabled(1);
+        callMethod(machine, shell, "setIsEnabled", &enabled, 1, nullptr);
+        gmMachine* previousMachine = g_machine;
+        g_machine = &machine;
+        Draw panelRenderer;
+        Draw* previousDraw = g_draw;
+        g_draw = &panelRenderer;
+        const gmVariable cachedDraw = makeDrawList(&machine, true);
+        const gmVariable panelDraw = makeDrawList(&machine, false);
+        machine.GetGlobals()->Set(&machine, "fixtureCachedDraw", cachedDraw);
+        machine.GetGlobals()->Set(&machine, "fixturePanelDraw", panelDraw);
+        auto* cachedList = (gmTableObject*)GM_MOBJECT(&machine, cachedDraw.m_value.m_ref);
+        auto* panelList = (gmTableObject*)GM_MOBJECT(&machine, panelDraw.m_value.m_ref);
+        listOf(cachedList).mats.back().tz = 3;
+        emitQuad(cachedList, 0, 0, 1, 1);
+        listOf(panelList).mats.back().tx = 5;
+        listOf(panelList).mats.back().tz = -2;
+        if (!script(R"(
+            __ss_procs.fixtureOverlay.postDraw=function() {
+                fixturePanelDraw.callDrawList(fixtureCachedDraw);
+            };
+        )")) return 1;
+        stepAdditionalProcesses(machine, main, "postDraw", nullptr, 0);
+        stepAdditionalProcesses(machine, main, "postDraw", nullptr, 0);
+        const auto& triangles = listOf(panelList).tris;
+        check(triangles.size() == 4 && near(triangles[0].v[0].x, 5) && near(triangles[0].z, 1) &&
+              triangles[0].processLayer > 0 && listOf(cachedList).tris.size() == 2,
+              "modal panels replay cached graphics with parent depth above gameplay on every frame");
+        g_draw = previousDraw;
+        dispatchProcessKey("KEYBOARD_ENTER", true);
+        g_machine = previousMachine;
+        check(fieldFloat(panel, &machine, "keys", 0) == 1 &&
+              fieldFloat((gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref), &machine, "keys", -1) == 0,
+              "modal results input does not reach the underlying gameplay process");
+        callMethod(machine, shell, "terminate", nullptr, 0, nullptr);
+        pruneTerminatedProcesses(machine);
+        const gmVariable registry = machine.GetGlobals()->Get(&machine, "__ss_procs");
+        check(g_processStack.size() == 1 &&
+              ((gmTableObject*)GM_MOBJECT(&machine, registry.m_value.m_ref))->Get(&machine, "fixtureOverlay").m_type == GM_NULL,
+              "terminating an overlay removes it from scheduling and process lookup");
+        startProcess(machine, "fixtureOverlay", false);
+        if (!script(R"(
+            global changingPanel = __ss_procs.fixtureOverlay;
+            changingPanel.onKeyPress=function(kc) { GameSystem.startNewProcessList("fixtureMain"); };
+        )")) return 1;
+        g_machine = &machine;
+        dispatchProcessKey("KEYBOARD_ENTER", true);
+        g_machine = previousMachine;
+        const gmVariable next = machine.GetGlobals()->Get(&machine, "__ss_active");
+        check(next.m_type == GM_TABLE && next.m_value.m_ref != main.m_value.m_ref && g_processStack.size() == 1,
+              "a continuation can replace the process stack safely during input dispatch");
+        g_processStack.clear();
+        rootProcessStack(machine);
+    }
     g_playerContacts.clear();
     g_playerPhysics = nullptr;
     std::fprintf(stdout, "host selftests: %s (%d failures)\n", only ? only : "all", failures);
@@ -9353,22 +10080,155 @@ std::string findPsarc(const std::string& given) {
 }
 
 void checkCampaignGameplay(gmMachine& machine, int frame, int& failures) {
-    gmTableObject* all = entityAllTable(&machine);
-    if (!all) return;
+    const int elapsed = frame;
+    // Stay on screen fifteen for another musical cycle before the gameplay checks.
+    if (frame > 240) frame -= 80;
+    else if (frame > 160) frame = 150;
     auto check = [&](bool ok, const char* message) {
         if (!ok) {
             std::fprintf(stderr, "FAIL: %s\n", message);
             ++failures;
         }
     };
+    if (elapsed >= 125 && elapsed <= 240) {
+        static bool extended[2]{};
+        std::vector<gmVariable> stompers;
+        collectEntitiesByType(&machine, "Platformer_EntityPacks_Stomper", stompers);
+        for (const gmVariable& value : stompers) {
+            auto* stomper = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            const gmVariable config = stomper->Get(&machine, "configureData");
+            if (config.m_type != GM_TABLE) continue;
+            const int uid = (int)fieldFloat((gmTableObject*)GM_MOBJECT(&machine, config.m_value.m_ref), &machine, "uid", 0);
+            const int index = uid == 3246 ? 0 : uid == 3520 ? 1 : -1;
+            if (index < 0) continue;
+            const gmVariable housing = stomper->Get(&machine, "mainpb");
+            const gmVariable piston = stomper->Get(&machine, "killerpb");
+            if (housing.m_type != GM_TABLE || piston.m_type != GM_TABLE) continue;
+            auto* killerBody = (gmTableObject*)GM_MOBJECT(&machine, piston.m_value.m_ref);
+            const float bottom = fieldFloat(killerBody, &machine, "y", 0) - fieldFloat(stomper, &machine, "killerHeight", 0) / 2;
+            extended[index] = extended[index] ||
+                (fieldFloat(stomper, &machine, "perc", 0) > 0.9f && std::fabs(bottom + 71.98f) < 0.03f);
+        }
+        if (elapsed == 240)
+            check(extended[0] && extended[1], "both retail pistons extend toward the floor on their alternating music steps");
+    }
+    if (frame == 20) {
+        machine.GetGlobals()->Set(&machine, "__ss_campaignMain", levelMain(&machine));
+        const int errors = machine.ExecuteString(R"(
+            local m = __ss_campaignMain;
+            global __ss_campaignMusicClock = m.stepForever > 0 &&
+                GameSystem.getProcess(m.stepAct.parentProcessID) == m;
+            global __ss_campaignCannonSize = 0;
+            foreach (e in __ss_all) {
+                if (!?e.configureData) { continue; }
+                if (e.configureData.uid == 3251) {
+                    __ss_campaignCannonSize = MATH_ABS(e.width - 2.43978) < 0.01 &&
+                        MATH_ABS(e.height - 2.92774) < 0.01;
+                }
+            }
+        )", nullptr, true, "campaign-selftest.gm");
+        check(errors == 0 && fieldFloat(machine.GetGlobals(), &machine, "__ss_campaignMusicClock", 0) != 0,
+              "the retail music clock advances and resolves its parent process");
+        check(errors == 0 && fieldFloat(machine.GetGlobals(), &machine, "__ss_campaignCannonSize", 0) != 0,
+              "the retail launcher uses the reference source-pixel dimensions instead of an inflated sprite");
+    }
+    if (frame == 700) {
+        machine.GetGlobals()->Set(&machine, "__ss_campaignMain", levelMain(&machine));
+        const int errors = machine.ExecuteString(R"(
+            local results = GameSystem.getProcess("Platformer_WinScreenProcess");
+            global __ss_campaignResults = ?results && results.isInited() && results.canExit &&
+                results.notesCollected > 0 &&
+                results.currentNoteNumber == __ss_campaignMain.getNumNotePlantsGot() &&
+                results.notesTotal == __ss_campaignMain.getNumNotePlants() &&
+                results.acceptButton.isVisible() && !results.acceptButton.isDisabled();
+            GameSystem.trace("campaign results: ready ", __ss_campaignResults);
+            if (?results) {
+                GameSystem.trace("campaign counter: collected ", results.notesCollected,
+                    " counted ", results.currentNoteNumber, " total ", results.notesTotal,
+                    " exit ", results.canExit, " inited ", results.isInited());
+            }
+        )", nullptr, true, "campaign-selftest.gm");
+        check(errors == 0 && fieldFloat(machine.GetGlobals(), &machine, "__ss_campaignResults", 0) != 0,
+              "retail results screen finishes counting notes and enables continuation");
+    }
+    if (frame == 710 || frame == 711) hostKey(SDL_SCANCODE_RETURN, frame == 710);
+    if (frame == 780) {
+        const gmVariable procs = machine.GetGlobals()->Get(&machine, "__ss_procs");
+        auto* registry = procs.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, procs.m_value.m_ref) : nullptr;
+        check(registry && registry->Get(&machine, "Platformer_WinScreenProcess").m_type == GM_NULL &&
+              (registry->Get(&machine, "Platformer_MenuLauncher").m_type == GM_TABLE ||
+               registry->Get(&machine, "Platformer_MainMenu5").m_type == GM_TABLE),
+              "accepting retail results leaves the completed level for the continuation process");
+    }
+    if (frame > 440) return;
+    static int notesPlayedBeforeCollection = 0;
+    if (frame == 310) notesPlayedBeforeCollection = g_noteMusicPlays;
+    if (frame == 420) {
+        const int errors = machine.ExecuteString(R"(
+            local n = __ss_campaignNote;
+            local m = __ss_campaignMain;
+            global __ss_campaignNoteSounds = n.got && n.getAudibilityPerc() > 0 &&
+                ?m.getCurrentScreen().musicTriggerEntities[n.getObjectID()] && ?n.voiceID;
+        )", nullptr, true, "campaign-selftest.gm");
+        const auto sample = g_samples.find("Platformer/sounds/multisampled/rhodes7th/C4V1.wav");
+        check(errors == 0 && fieldFloat(machine.GetGlobals(), &machine, "__ss_campaignNoteSounds", 0) != 0 &&
+              sample != g_samples.end() &&
+              std::any_of(sample->second.mono.begin(), sample->second.mono.end(), [](float value) { return std::fabs(value) > 0.001f; }),
+              "a collected retail note selects and decodes audible instrument PCM");
+        std::fprintf(stdout, "campaign music: collected-note sample starts %d\n", g_noteMusicPlays - notesPlayedBeforeCollection);
+        check(g_noteMusicPlays > notesPlayedBeforeCollection, "collected retail notes play samples on the shared music clock");
+    }
+    if (frame == 0) {
+        machine.GetGlobals()->Set(&machine, "__ss_campaignMain", levelMain(&machine));
+        const int errors = machine.ExecuteString(R"(
+            local m = __ss_campaignMain;
+            GameSystem.trace("campaign palette: current ", m.getCurrentScreenX(), " ", m.getCurrentScreenY(),
+                " saved ", m.getScreenData(-13,-4).colourSchemeID,
+                " camera ", m.camera.axis[0].targetScreen, " ", m.camera.axis[1].targetScreen);
+        )", nullptr, true, "campaign-selftest.gm");
+        check(errors == 0 && g_colourScheme == 150, "tutorial starts with its saved gold palette");
+    }
+    gmTableObject* all = entityAllTable(&machine);
+    if (!all) return;
     float testX = 59.5f, testY = -75.0f;
+    if (frame >= 31 && frame <= 120) {
+        const int sx = frame <= 60 ? -12 : frame <= 90 ? -11 : -10;
+        testX = (sx + 0.5f) * 39.0365f;
+        testY = -68.0f;
+        if (frame == 60 || frame == 90 || frame == 120)
+            check(g_colourScheme == (sx == -10 ? 152 : 150),
+                  "tutorial screen changes select their saved gold or beige palette");
+    }
     const bool walking = frame > 190 && frame <= 300;
     hostKey(SDL_SCANCODE_LEFT, walking);
+    if (frame >= 310 && frame <= 420) {
+        for (int i = 0; i < all->Count(); ++i) {
+            const gmVariable value = all->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* note = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            const gmVariable config = note->Get(&machine, "configureData");
+            if (config.m_type != GM_TABLE) continue;
+            auto* data = (gmTableObject*)GM_MOBJECT(&machine, config.m_value.m_ref);
+            if (fieldFloat(data, &machine, "uid", 0) != 3090) continue;
+            testX = fieldFloat(data, &machine, "posX", testX);
+            testY = fieldFloat(data, &machine, "posY", testY);
+            if (frame == 340) {
+                machine.GetGlobals()->Set(&machine, "__ss_campaignMain", levelMain(&machine));
+                machine.GetGlobals()->Set(&machine, "__ss_campaignNote", value);
+                const int errors = machine.ExecuteString(
+                    "global __ss_campaignNotes = __ss_campaignMain.getNumNotePlantsGot();",
+                    nullptr, true, "campaign-selftest.gm");
+                check(errors == 0 && fieldFloat(machine.GetGlobals(), &machine, "__ss_campaignNotes", 0) > 0,
+                      "tutorial note collision contributes to the real collected-note tally");
+            }
+            break;
+        }
+    }
     if (frame > 160 && frame <= 300) {
         testX = -118.0f;
         testY = -68.32f;
     }
-    if (frame > 300) {
+    if (frame > 430) {
         std::vector<gmVariable> goals;
         collectEntitiesByType(&machine, "Platformer_EntityPacks_WinThing", goals);
         check(goals.size() == 1, "tutorial has one goal trigger");
@@ -9382,7 +10242,7 @@ void checkCampaignGameplay(gmMachine& machine, int frame, int& failures) {
         if (shapes.empty()) return;
         testX = shapes.back().x;
         testY = shapes.back().y;
-        if (frame == 400) {
+        if (frame == 440) {
             check(fieldFloat(goal, &machine, "notifiedWon", 0) != 0, "goal collision invokes the retail win trigger");
             machine.GetGlobals()->Set(&machine, "__ss_campaignMain", levelMain(&machine));
             const int errors = machine.ExecuteString("global __ss_campaignWon = __ss_campaignMain.isWon();", nullptr, true, "campaign-selftest.gm");
@@ -9475,7 +10335,7 @@ int main(int argc, char** argv) {
                 ++i;
                 campaignTest = true;
                 level = "campaignTutorial";
-                frames = 820;
+                frames = 1280;
             } else return runHostSelfTests(i + 1 < argc ? argv[i + 1] : nullptr);
         }
         else if (arg == "--psarc" && i + 1 < argc) psarc = argv[++i];
@@ -9527,6 +10387,9 @@ int main(int argc, char** argv) {
     }
     machine.RegisterLibraryFunction("SYSTEM_GetOSID", gm_getOsid);
     machine.RegisterLibraryFunction("_", gm_localize);
+    machine.RegisterLibraryFunction("STRINGHELPER_MakeTimeString", gm_timeString);
+    machine.RegisterLibraryFunction("STRINGHELPER_MakeTimeTable", gm_timeString);
+    machine.RegisterLibraryFunction("Localization_LocalizeFilename", gm_localizeFilename);
     machine.RegisterLibraryFunction("trace", gm_trace, "GameSystem");
     machine.RegisterLibraryFunction("getRandomInteger", gm_randInt, "GameSystem");
     machine.RegisterLibraryFunction("getRandomReal", gm_randReal, "GameSystem");
@@ -9700,14 +10563,15 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("SEQUENCERACTION", gm_stubTable);
     machine.RegisterLibraryFunction("ENVELOPE", gm_envelope);
     machine.GetGlobals()->Set(&machine, "SW", gmVariable(39.0365f / 64.0f));
-    machine.GetGlobals()->Set(&machine, "PX2SW", gmVariable(39.0365f / 1280.0f));
+    // Retail sprite geometry uses a 960x540 reference, independently of the host window.
+    machine.GetGlobals()->Set(&machine, "PX2SW", gmVariable(39.0365f / 960.0f));
     machine.GetGlobals()->Set(&machine, "PI", gmVariable(3.141592653589793f));
     machine.GetGlobals()->Set(&machine, "TWOPI", gmVariable(6.283185307179586f));
     machine.GetGlobals()->Set(&machine, "PIBYTWO", gmVariable(1.5707963267948966f));
     machine.GetGlobals()->Set(&machine, "PLAYER_Z", gmVariable(0.0f));
     machine.GetGlobals()->Set(&machine, "GROUND_Z", gmVariable(1.0f));
     machine.GetGlobals()->Set(&machine, "FIREGROUND_Z", gmVariable(1.2f));
-    machine.GetGlobals()->Set(&machine, "PLAYER_MODE_NOTE_Z", gmVariable(4.0f));
+    machine.GetGlobals()->Set(&machine, "PLAYER_MODE_NOTE_Z", gmVariable(-1.0f));
     machine.GetGlobals()->Set(&machine, "FRONT_Z", gmVariable(5.0f));
     machine.GetGlobals()->Set(&machine, "BG_Z", gmVariable(-2.0f));
     machine.GetGlobals()->Set(&machine, "ZINCER", gmVariable(0.001f));
@@ -9723,9 +10587,12 @@ int main(int argc, char** argv) {
     machine.GetGlobals()->Set(&machine, "TEXTALIGN_RIGHT", gmVariable(2));
     machine.GetGlobals()->Set(&machine, "SELECTED_ENTITY_DESCRIPTION", gmVariable(1));
     machine.GetGlobals()->Set(&machine, "BACK_CONVERSION", gmVariable(0.008f));
-    machine.RegisterLibraryFunction("SEQUENCE_FromTable", gm_dlNop);
+    machine.GetGlobals()->Set(&machine, "STEP_OFF", gmVariable(0));
+    machine.GetGlobals()->Set(&machine, "STEP_ON", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "STEP_SUSTAIN", gmVariable(2));
+    machine.RegisterLibraryFunction("SEQUENCE_FromTable", gm_sequenceFromTable);
     machine.RegisterLibraryFunction("SEQUENCE_FromString", gm_dlNop);
-    machine.RegisterLibraryFunction("SEQUENCE_ToTable", gm_dlNop);
+    machine.RegisterLibraryFunction("SEQUENCE_ToTable", gm_sequenceToTable);
     machine.RegisterLibraryFunction("SEQUENCE_ToString", gm_dlNop);
     machine.GetGlobals()->Set(&machine, "SIXTEENTH_NOTE", gmVariable(2));
     machine.GetGlobals()->Set(&machine, "EIGHTH_NOTE", gmVariable(4));
@@ -9768,6 +10635,7 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledPolygon", gm_drawFilledPolygon);
     machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledCircle", gm_drawFilledCircle);
     machine.RegisterLibraryFunction("VIDEOHELPER_DrawFilledDonut", gm_drawFilledDonut);
+    machine.RegisterLibraryFunction("VIDEOHELPER_CreateTextBubble", gm_createTextBubble);
     machine.RegisterLibraryFunction("getTexture", gm_getTexture, "Video");
     machine.RegisterLibraryFunction("loadTexture", gm_videoLoadTexture, "Video");
     machine.RegisterLibraryFunction("unloadTextureByHandle", gm_videoUnloadTextureByHandle, "Video");
@@ -9797,14 +10665,16 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("PHYSICSSHAPECOLLECTIONDEF", gm_shapeDef);
     machine.RegisterLibraryFunction("loadScript", gm_loadScript, "GameMonkeyScript", &vfs);
 
-    const auto popup = vfs.readText("Platformer/CoryPopup.gm");
-    if (!popup) {
-        std::fprintf(stderr, "failed to read Platformer/CoryPopup.gm\n");
-        return 1;
-    }
-    if (machine.ExecuteString(popup->c_str(), nullptr, true, "Platformer/CoryPopup.gm")) {
-        dumpLog(machine);
-        return 1;
+    for (const char* dependency : {"Platformer/CoryPopup.gm", "Platformer/ScrollingString.gm"}) {
+        const auto source = vfs.readText(dependency);
+        if (!source) {
+            std::fprintf(stderr, "failed to read %s\n", dependency);
+            return 1;
+        }
+        if (machine.ExecuteString(source->c_str(), nullptr, true, dependency)) {
+            dumpLog(machine);
+            return 1;
+        }
     }
     if (dumpLog(machine)) return campaignTest ? 1 : 0;
 
@@ -9851,6 +10721,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_draw = &draw;
+    g_audio.setMaster(g_masterVolume);
     if (!g_audio.open()) std::fprintf(stderr, "audio open failed: %s\n", SDL_GetError());
     uploadPendingAnimFrames();
 
@@ -9858,7 +10729,7 @@ int main(int argc, char** argv) {
     SDL_SetGamepadEventsEnabled(true);
     SDL_UpdateJoysticks();
     logJoystickScan();
-    SDL_Gamepad* pad = openBestGamepad();
+    SDL_Gamepad* pad = campaignTest ? nullptr : openBestGamepad();
 
     gmVariable active = machine.GetGlobals()->Get(&machine, "__ss_boot");
     if (!level.empty()) {
@@ -9898,6 +10769,7 @@ int main(int argc, char** argv) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) quit = true;
+            else if (campaignTest) continue;
             else if (event.type == SDL_EVENT_KEY_DOWN) hostKey((int)event.key.scancode, true);
             else if (event.type == SDL_EVENT_KEY_UP) hostKey((int)event.key.scancode, false);
             else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) hostPadButton((int)event.gbutton.button, true);
@@ -9924,20 +10796,22 @@ int main(int argc, char** argv) {
                 pad = openBestGamepad();
             }
         }
-        SDL_UpdateJoysticks();
-        refreshGamepad(pad);
-        if (pad) {
-            notePad("gamepad", SDL_GetGamepadName(pad));
-            pollGamepadButtons(pad);
-            pollGamepadAxes(pad);
-        } else {
-            openRawJoystick();
-            if (g_rawJoy) {
-                notePad("joystick", SDL_GetJoystickName(g_rawJoy));
-                pollRawJoystick(g_rawJoy);
-            } else if (openLinuxPad()) {
-                notePad("js", g_linuxPad.name);
-                pollLinuxPad();
+        if (!campaignTest) {
+            SDL_UpdateJoysticks();
+            refreshGamepad(pad);
+            if (pad) {
+                notePad("gamepad", SDL_GetGamepadName(pad));
+                pollGamepadButtons(pad);
+                pollGamepadAxes(pad);
+            } else {
+                openRawJoystick();
+                if (g_rawJoy) {
+                    notePad("joystick", SDL_GetJoystickName(g_rawJoy));
+                    pollRawJoystick(g_rawJoy);
+                } else if (openLinuxPad()) {
+                    notePad("js", g_linuxPad.name);
+                    pollLinuxPad();
+                }
             }
         }
         const Uint64 now = SDL_GetTicks();
@@ -9952,9 +10826,13 @@ int main(int argc, char** argv) {
         stepSequencer(machine, dt);
         ensureVideoLibrary(machine);
         machine.Execute((gmuint32)dt);
+        pruneTerminatedProcesses(machine);
         {
             gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_active");
-            if (rooted.m_type == GM_TABLE) active = rooted;
+            if (rooted.m_type == GM_TABLE) {
+                if (active.m_type != GM_TABLE || active.m_value.m_ref != rooted.m_value.m_ref) inited = false;
+                active = rooted;
+            }
         }
         patchMainLoadingScreen(machine, active);
         hostDismissLoadingOverlay(machine, active);
@@ -9965,7 +10843,8 @@ int main(int argc, char** argv) {
         if (!inited) {
             gmVariable initResult;
             const gmThread::State initState = callMethod(machine, active, "init", nullptr, 0, &initResult);
-            if (failed(initState) || dumpLog(machine)) stop = true;
+            dumpLog(machine);
+            if (failed(initState)) stop = true;
             else {
                 inited = initFinished(initResult);
                 if (inited && active.m_type == GM_TABLE) {
@@ -9975,6 +10854,7 @@ int main(int argc, char** argv) {
             }
         }
         if (!stop) {
+            if (inited) stepAdditionalProcesses(machine, active, "init", nullptr, 0);
             logLevelEntitySummary(machine, active);
             {
                 gmVariable groundOwner = levelMain(&machine);
@@ -9995,22 +10875,27 @@ int main(int argc, char** argv) {
             patchAllEntityConfigureData(machine);
             patchMainLoadingScreen(machine, active);
             // Keep the spawn animation on-screen before teleporting the campaign player.
-            if (campaignTest && ran >= 400 && levelStarted(machine, active)) {
+            if (campaignTest && ran >= 400 && (ran > 880 || levelStarted(machine, active))) {
                 checkCampaignGameplay(machine, ran - 400, campaignFailures);
-                if (ran == 800) campaignChecked = true;
+                if (ran == 1180) campaignChecked = true;
             }
             // Draw before update so update can clear loadingScreen after it was rendered this frame.
             runStep("preDraw", nullptr, 0, false);
+            if (!stop) stepAdditionalProcesses(machine, active, "preDraw", nullptr, 0);
             if (!stop) drawScriptedPlayers(machine, active);
             runStep("draw", nullptr, 0, false);
+            if (!stop) stepAdditionalProcesses(machine, active, "draw", nullptr, 0);
             if (!stop && levelStarted(machine, active)) drawLevelGrounds(machine);
             if (!stop) stepScriptedEntityDraw(machine, active);
             runStep("postDraw", nullptr, 0, false);
+            if (!stop) stepAdditionalProcesses(machine, active, "postDraw", nullptr, 0);
             if (!stop) {
                 runStep("update", &dtArg, 1, false);
                 ensureJumpNormal(machine);
                 stepGameplayBehaviors(machine, active, "update", &dtArg, 1);
                 stepGameplayBehaviors(machine, active, "postUpdate", &dtArg, 1);
+                stepAdditionalProcesses(machine, active, "update", &dtArg, 1);
+                stepAdditionalProcesses(machine, active, "postUpdate", &dtArg, 1);
                 if (levelStarted(machine, active)) {
                     g_inputEnabled = true;
                     stepHostMotion(machine, (float)dt);
@@ -10041,6 +10926,10 @@ int main(int argc, char** argv) {
     SDL_Quit();
     if (campaignTest) {
         if (!campaignChecked) ++campaignFailures;
+        if (g_scriptExceptions) {
+            std::fprintf(stderr, "FAIL: campaign raised %d script exceptions\n", g_scriptExceptions);
+            ++campaignFailures;
+        }
         std::fprintf(stdout, "host selftests: campaign (%d failures)\n", campaignFailures);
     }
     return campaignFailures ? 1 : 0;

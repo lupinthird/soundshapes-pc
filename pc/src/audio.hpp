@@ -29,6 +29,7 @@ public:
     bool open();
     void close();
     void callback(void* stream, int additionalAmount);
+    void mix(float* stereo, int frames);
     Sample decode(const uint8_t* data, size_t size) const;
     int play(const Sample& sample, double note, float volume, float pan);
     void setVolume(int id, float volume);
@@ -40,11 +41,11 @@ public:
     void stopAll();
     bool alive(int id);
     void setMaster(float volume);
-    float master() const { return master_; }
+    float master() const;
 
 private:
     void* stream_ = nullptr;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::vector<Voice> voices_;
     int nextId_ = 1;
     float master_ = 1;
