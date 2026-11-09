@@ -2,6 +2,7 @@ gamedata/
 saves/
 pc/build/
 pc/soundshapes
+pc/screenshot_comparisons/
 *.o
 *.elf
 reference/
