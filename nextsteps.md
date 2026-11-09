@@ -6,6 +6,15 @@ Sound Shapes PS3 GameMonkey scripts and assets live in `gamedata/NPUA80543/USRDI
 
 Match RPCS3 (NPUA80543) when loading **`campaignTutorial`**: yellow tutorial look, **Welcome to Sound Shapes!**, and `TutorialMessage` copy from play json (`{DPAD} or {LS} to move.`, `{CROSS} or {TRIANGLE} to jump`, etc.). PC host today often shows different billboards/strings (Red things / Hold RUN, grey scheme) because native load/draw/localization paths are incomplete—not because OSID is wrong.
 
+## Newly reported TODOs
+
+- [x] Correct the tiny graphics inside screen-eight notes: unused pulse effects now start inactive instead of drawing miniature explosions; preserve the original note texture proportions.
+- [x] Keep the player visually idle when standing still relative to a moving platform.
+- [x] Verify ceiling adhesion when respawning at the ceiling-mounted checkpoint midway through the tutorial. The real checkpoint/respawn flow now reattaches overhead; retain regression coverage.
+- [x] Treat each enemy's original screen edges as boundary walls. The first red enemy on screen three stays in bounds and uses its retail music-quantized turnaround.
+- [x] Draw rolling/non-sticky mode as a ball with a tight-fitting black circular outline, without the pillowy white sticky-mode exterior.
+- [x] Confirm screen-fifteen launcher scale: the user reports it looks correct now; no further scale change is needed.
+
 ## Already in place (do not regress)
 
 - **`SYSTEM_GetOSID()` → 1 (`OSID_PS3`)** and globals `OSID_PS3`…`OSID_OSX` in `gm_run` main.
