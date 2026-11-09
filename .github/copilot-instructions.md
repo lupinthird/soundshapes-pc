@@ -50,7 +50,7 @@ embedded cases; `gm_run --selftest` supports the groups listed above and covers
 native geometry, motion, collision/identity, note touches, held-input behavior,
 and process initialization, modal drawing/input, termination, and stack replacement.
 The `visuals` group covers rounded terrain, inset hazard outlines, and the
-player's white aura/eye with its screen-specific center colour, complete
+player's sticky white aura/eye and rolling black outline with its screen-specific center colour, complete
 moving-platform fans, colour interpolation, and generated texture masks.
 The `music` group checks packed sequences, native instrument metadata,
 silent sample loading, muted voices, and actual PCM output with master gain.
@@ -61,9 +61,15 @@ anchor, and goal collision reaching the retail end-of-level state. It also
 collects a real note, checks the results counter and continuation button, and
 accepts the results to verify the retail continuation process. It also checks
 the saved palettes across the first four tutorial screens.
-Its 1280-frame run includes a longer screen-fifteen hold to observe both
+Its 1340-frame run includes a longer screen-fifteen hold to observe both
 alternating pistons reaching the floor, then verifies that a collected
 retail note starts a voice backed by decoded, non-silent instrument PCM.
+It also checks nearby-screen note retriggering, rolling/sticky platform carry,
+projectile impact/explosion/cache return, screen-three enemy wall contacts and
+music-quantized turnaround, actual ceiling-checkpoint respawn adhesion, and
+screen-eight note graphics before and after triggering. Native motion checks
+cover platform-relative visual speed and all four screen walls, including
+player passage and Main's wall living outside the level entity registry.
 Integration runs need
 `gamedata/NPUA80543/USRDIR/game_data.psarc`; both hosts accept `--psarc PATH`.
 For PS3 parity, compare `campaignTutorial` against RPCS3 using the same archive,
