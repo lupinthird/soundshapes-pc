@@ -11,6 +11,7 @@ struct FsaFrame {
     std::string name;
     int width = 0;
     int height = 0;
+    bool png = false;
     std::vector<uint8_t> rgba;
     std::vector<uint8_t> index;
 };

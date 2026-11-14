@@ -182,6 +182,11 @@ std::optional<std::vector<uint8_t>> Vfs::read(std::string_view path) const {
 std::optional<std::string> Vfs::readText(std::string_view path) const {
     auto b = read(path);
     if (!b) return std::nullopt;
+    if (lowerCopy(path).ends_with(".z") && b->size() >= 2 && (*b)[0] == 0x78) {
+        std::vector<uint8_t> inflated;
+        if (!inflateZlib(b->data(), b->size(), inflated)) return std::nullopt;
+        b = std::move(inflated);
+    }
     return std::string(b->begin(), b->end());
 }
 
