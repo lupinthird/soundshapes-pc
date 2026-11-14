@@ -211,7 +211,8 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     cmds_.push_back(std::move(c));
 }
 
-void Draw::flush(int width, int height, float left, float right, float bottom, float top) {
+void Draw::flush(int width, int height, float left, float right, float bottom, float top,
+                 std::vector<uint8_t>* capture) {
     if (!ready_) {
         cmds_.clear();
         return;
@@ -259,9 +260,14 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
     }
     cmds_.clear();
+    if (capture) {
+        capture->resize((size_t)width * height * 4);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
+    }
     if (const char* shot = std::getenv("SS_SHOT")) {
         static int shots = 0;
-        if (++shots == 40) {
+        const char* frame = std::getenv("SS_SHOT_FRAME");
+        if (++shots == (frame ? std::atoi(frame) : 40)) {
             std::vector<unsigned char> buf((size_t)width * (size_t)height * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());

@@ -27,7 +27,8 @@ public:
     void addClear(float r, float g, float b, float a);
     void addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
                       float distLo = 0, float distHi = 0);
-    void flush(int width, int height, float left, float right, float bottom, float top);
+    void flush(int width, int height, float left, float right, float bottom, float top,
+               std::vector<uint8_t>* capture = nullptr);
     bool ready() const { return ready_; }
 
 private:

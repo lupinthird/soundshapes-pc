@@ -143,7 +143,7 @@ Sample AudioMixer::decode(const uint8_t* data, size_t size) const {
     return {};
 }
 
-int AudioMixer::play(const Sample& sample, double note, float volume, float pan) {
+int AudioMixer::play(const Sample& sample, double note, float volume, float pan, double gateMs) {
     if (sample.mono.empty()) return 0;
     Voice v;
     v.id = nextId_++;
@@ -153,6 +153,8 @@ int AudioMixer::play(const Sample& sample, double note, float volume, float pan)
     v.pan = pan;
     double semis = note - 60.0;
     v.speed = std::pow(2.0, semis / 12.0) * ((double)sample.rate / (double)outRate_);
+    if (std::isfinite(gateMs) && gateMs > 0)
+        v.gateFrames = (int64_t)std::ceil(gateMs * outRate_ / 1000.0);
     std::lock_guard<std::mutex> lock(mu_);
     voices_.push_back(std::move(v));
     return voices_.back().id;
@@ -173,20 +175,48 @@ void AudioMixer::setPitch(int id, double note) {
     for (auto& v : voices_)
         if (v.id == id) v.speed = std::pow(2.0, (note - 60.0) / 12.0) * ((double)v.rate / (double)outRate_);
 }
+void AudioMixer::setPosition(int id, double milliseconds) {
+    if (!std::isfinite(milliseconds)) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& v : voices_)
+        if (v.id == id && v.alive)
+            v.pos = std::clamp(milliseconds * v.rate / 1000.0, 0.0, (double)v.mono.size());
+}
 void AudioMixer::setPaused(int id, bool paused) {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& v : voices_)
         if (v.id == id) v.paused = paused;
 }
 void AudioMixer::setLoop(int id, bool loop) {
+    setLoopCount(id, loop ? -1 : 0);
+}
+void AudioMixer::setLoopCount(int id, int repeats) {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& v : voices_)
-        if (v.id == id) v.loop = loop;
+        if (v.id == id) {
+            v.repeats = std::max(-1, repeats);
+            v.loop = v.repeats != 0;
+        }
 }
 bool AudioMixer::alive(int id) {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& v : voices_)
         if (v.id == id && v.alive) return true;
+    return false;
+}
+
+std::vector<int> AudioMixer::activeVoices() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<int> ids;
+    for (const auto& voice : voices_)
+        if (voice.alive) ids.push_back(voice.id);
+    return ids;
+}
+
+bool AudioMixer::isPaused(int id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& voice : voices_)
+        if (voice.id == id && voice.alive) return voice.paused;
     return false;
 }
 
@@ -227,13 +257,17 @@ void AudioMixer::mix(float* buf, int frames) {
             float left = master_ * v.volume * std::min(1.f, 1.f - v.pan);
             float right = master_ * v.volume * std::min(1.f, 1.f + v.pan);
             for (int i = 0; i < frames; ++i) {
-                if (v.pos >= (double)v.mono.size()) {
-                    if (v.loop) v.pos = 0;
+                while (v.pos >= (double)v.mono.size()) {
+                    if (v.loop) {
+                        v.pos -= v.mono.size();
+                        if (v.repeats > 0) v.loop = --v.repeats != 0;
+                    }
                     else {
                         v.alive = false;
                         break;
                     }
                 }
+                if (!v.alive) break;
                 size_t i0 = (size_t)v.pos;
                 size_t i1 = i0 + 1;
                 if (i1 >= v.mono.size()) i1 = v.loop ? 0 : i0;
@@ -242,6 +276,10 @@ void AudioMixer::mix(float* buf, int frames) {
                 buf[(size_t)i * 2] += s * left;
                 buf[(size_t)i * 2 + 1] += s * right;
                 v.pos += v.speed;
+                if (v.gateFrames > 0 && --v.gateFrames == 0) {
+                    v.alive = false;
+                    break;
+                }
             }
         }
         std::vector<Voice> keep;

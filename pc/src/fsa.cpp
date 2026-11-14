@@ -1,6 +1,7 @@
 #include "fsa.hpp"
 
 #include <cstring>
+#include <png.h>
 
 namespace {
 
@@ -122,6 +123,47 @@ bool unpackRaw(const uint8_t* payload, size_t payloadLen, FsaFrame& frame) {
     return false;
 }
 
+bool unpackPng(const uint8_t* payload, size_t size, FsaFrame& frame) {
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&image, payload, size)) return false;
+    if (!image.width || !image.height || image.width > 8192 || image.height > 8192) {
+        png_image_free(&image);
+        return false;
+    }
+    frame.width = (int)image.width;
+    frame.height = (int)image.height;
+    const bool indexed = (image.format & PNG_FORMAT_FLAG_COLORMAP) != 0;
+    image.format = indexed ? PNG_FORMAT_RGBA_COLORMAP : PNG_FORMAT_RGBA;
+    std::vector<uint8_t> pixels(PNG_IMAGE_SIZE(image));
+    std::vector<uint8_t> palette(indexed ? PNG_IMAGE_COLORMAP_SIZE(image) : 0);
+    if (!png_image_finish_read(&image, nullptr, pixels.data(), 0, indexed ? palette.data() : nullptr)) {
+        png_image_free(&image);
+        return false;
+    }
+    png_image_free(&image);
+    frame.png = true;
+    if (!indexed) {
+        frame.rgba = std::move(pixels);
+        return true;
+    }
+    // PNG frames store the same retail palette roles as BCI, in ordinary row-major order.
+    bool retailPalette = true;
+    for (const uint8_t index : pixels) retailPalette = retailPalette && index < 16;
+    if (retailPalette) {
+        frame.index = std::move(pixels);
+        for (auto& index : frame.index) index = (uint8_t)(index | (index << 4));
+        uint8_t pal[16][4];
+        indexedDefaultPalette(pal);
+        applyIndexedPalette(frame.rgba, frame.index, frame.width, frame.height, pal);
+    } else {
+        frame.rgba.resize(pixels.size() * 4);
+        for (size_t i = 0; i < pixels.size(); ++i)
+            std::memcpy(frame.rgba.data() + i * 4, palette.data() + pixels[i] * 4, 4);
+    }
+    return true;
+}
+
 } // namespace
 
 void indexedDefaultPalette(uint8_t pal[16][4]) {
@@ -225,7 +267,8 @@ FsaFile parseFsa(const uint8_t* data, size_t size) {
                 frame.index.clear();
                 paintSilhouette(frame);
             }
-        } else {
+        } else if (!((size_t)off + len <= payloadLen && len >= 8 &&
+                     png_sig_cmp(payload + off, 0, 8) == 0 && unpackPng(payload + off, len, frame))) {
             frame.width = 32;
             frame.height = 32;
             paintSilhouette(frame);

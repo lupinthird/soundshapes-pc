@@ -29,12 +29,15 @@ cmake --build pc/build --target soundshapes gm_smoke
 
 # Active-host regression checks, also asset-free and window-free
 ./pc/build/gm_run --selftest
-# Run just one group: geometry, motion, contacts, input, processes, visuals, or music
+# Run just one group: geometry, motion, contacts, input, processes, visuals, music, or saves
 ./pc/build/gm_run --selftest motion
 
 # Retail gameplay regression (requires game assets and a graphical session;
 # tests spawning, platforms, sticky walking, note counts, and goal/results flow)
 SDL_AUDIODRIVER=dummy ./pc/build/gm_run --selftest campaign
+
+# Retail PS3 menu regression (also requires game assets and a graphical session)
+SDL_AUDIODRIVER=dummy ./pc/build/gm_run --selftest menu
 
 # One-level integration check for the active host (requires a graphical session)
 (cd pc && ./build/gm_run --level campaignTutorial --frames 400)
@@ -54,10 +57,18 @@ player's sticky white aura/eye and rolling black outline with its screen-specifi
 moving-platform fans, colour interpolation, and generated texture masks.
 The `music` group checks packed sequences, native instrument metadata,
 silent sample loading, muted voices, and actual PCM output with master gain.
+Voice seeks use source-sample milliseconds, independently of playback pitch;
+retain fractional interpolation and clamp one-shot seeks outside the sample.
+The title script deliberately restarts voices every eight steps and seeks to
+the current song position. A no-op seek replays the intro instead of progressing.
+The `saves` group uses an isolated temporary directory to check queued JSON
+snapshots, disk reloads, failed-write preservation, cyclic-data rejection,
+registered global frame callbacks, and exact PS3 leaderboard score packing.
 The separate `campaign` group loads the real tutorial with a fixed simulation
 timestep. It checks both lava platforms for solid geometry, scripted drawing,
 and music-driven movement, sustained sticky walking with an advancing surface
-anchor, and goal collision reaching the retail end-of-level state. It also
+anchor, and goal collision reaching the retail end-of-level state while keeping the
+player hidden after the win script requests it. It also
 collects a real note, checks the results counter and continuation button, and
 accepts the results to verify the retail continuation process. It also checks
 the saved palettes across the first four tutorial screens.
@@ -70,6 +81,318 @@ music-quantized turnaround, actual ceiling-checkpoint respawn adhesion, and
 screen-eight note graphics before and after triggering. Native motion checks
 cover platform-relative visual speed and all four screen walls, including
 player passage and Main's wall living outside the level entity registry.
+The tutorial also checks banked/unbanked notes through repeated real
+death/respawn cycles and advancement to another checkpoint, plus first-piston
+lethality while standing on independently raycast ground beneath its head.
+Checkpoint snapshots require `isGetting` and the audibility visited-screen
+getter/setter; an explicit false flag must not become null, which skips restore.
+Audibility is computed without a cache, so `forceAudibilityRecalc` is a no-op.
+Touch detection must use live physics shapes, not a radius around the housing.
+Skip disabled entities and never replace empty/noncollidable physics with an
+anchor-radius touch. `removeBody` must retire old geometry and body-ID lookups
+before reconfiguration, including when scripts retain old handles.
+The retail configure wrapper only calls that cleanup when `saveable` and
+`isEditable()` are true. Implement editability against the canonical `editable`
+flag (default true), including `setIsEditable`; a null getter silently bypasses
+cleanup and leaves invisible lethal enemy bodies after resets.
+Disabled entities must not update or draw after retail body culling clears
+`mainpb`. Fixtures targeting culled entities must enter their saved screen before
+using live body handles. The tutorial repeats real third-screen guitar resets,
+checks that exactly three bodies remain, and survives at an old body position
+over twenty units from the newly visible enemy.
+Ordinary player collision callbacks are contact-entry events: repeating them every
+frame reactivates checkpoints and resets their state. Only the Stomper needs a
+repeated lethal-state check during persistent overlap; do not replay the player's
+general collision handler. Regression coverage includes natural respawn,
+idle survival, sticky movement out of a checkpoint and a subsequent screen change.
+Craig plants and elevators additionally need their own persistent `onEntityTouch`
+callbacks: contact can move from an edit/door sensor onto another solid shape
+without ending the entity overlap. Preserve the plant script's pulse debounce.
+Exact shape queries must respect both bodies' collision category/mask filters:
+the guitar enemy's ground-only feelers must never deliver player touches.
+An empty physical query must stay empty, not regain a hit through coarse anchor
+bounds or cached player-ground contacts. Resolve entity shells before deciding
+whether physical geometry is available. The tutorial exercises a harmless
+ground-feeler overlap and a lethal body overlap on the actual screen-four enemy.
+Piston kills also require `getVectorToNormalized` to supply a real death direction.
+Resolve entity shells through `_hostBehavior` and process shells through
+`__behavior`, never by scanning `__ss_all`. Ordinary table reads/writes and
+collision queries use this bridge; a registry search here makes walking-enemy
+screens quadratic and also stalls results animations. Link entities before
+their constructor/init callbacks, and keep shell reads current after behavior
+writes. Native process tests cover forwarding after a constructor replaces the
+entity registry, ordinary tables, and process-shell reads/writes.
+Entity creation runs the constructor, not `configure`: saved data and parent links
+must be assigned first. Shell synchronization must not invent UIDs for an empty
+constructor-time `configureData`; those IDs can collide with later saved entities
+and cause the loader to reuse the wrong type. Retail configuration assigns UIDs.
+The separate `menu` group displays the bundled PS3 startup screens before its
+6200 gameplay frames, boots the real PS3 entry, accepts viewport
+calibration, verifies first-run tutorial gating, then uses a completed-tutorial
+fixture to navigate campaign selection and launch Hills n' Spills. It accepts
+the loading prompt, waits for spawning, and checks rightward movement, flower PNG
+palette draws, sticky walking in both directions across a live flower head,
+takeoff from sticky flowers and steep ground, and second-screen swaying heads.
+It checks all five fourth-screen flowers through the actual draw filter, and
+attachment/walking on each second-screen swaying head. Preserve all four compound
+head shapes (box, two circles and bottom polygon); collision queries must exclude
+obsolete bodies left by reconfiguration. Screen activation, update and drawing
+must honour the saved multi-screen bounds rather than only the sensor-root screen.
+Later-screen checks verify stable warmed animation, palette, texture and draw-list
+counts. Indexed animation variants must remain distinct per asset/palette:
+instances share source frames, so skipping uploads while mutating shared texture
+handles corrupts deferred draws. Native adhesion must honour the retail
+`noPhysicsAfterJumpTime` takeoff interval.
+The menu also verifies all three guitar walkers remain active and moving, then
+reaches the real Hills goal and checks a completed results slide within 30
+frames of initialization, finished saving and enabled results controls. This
+fixture opts out of online score posting without changing campaign metadata.
+Guitar3 side collisions require the main body's `isContainsShape` lookup;
+preserve foreign/retired-shape rejection and both bodies' collision masks.
+Craig's first track is `craig1` (Personnel, CORPOREAL). Its drones require
+`Physics.getShapeByID` to return the actual mutable shape, with sensor changes
+visible to both contacts and `Physics.isShapeSensor`. Removed bodies must no
+longer resolve through shape IDs. The menu returns from Hills, selects the
+second album through the campaign process and reaches live Craig gameplay,
+observing real table-valued `cdList` during both loading-progress phases.
+Craig solid props need their actual non-sensor compound shapes in native support,
+including rotated offsets, both bodies' masks and live drone sensor changes.
+Respect the original `isHangable()` result; solid drones are not sticky, and
+sensor-only servers and wallpaper must not become support. Exclude a mover's own
+shapes. Keep existing native terrain support independent of culled script bodies.
+Craig2 cats need solid-foot terrain settling and non-player `onEntityCollide`
+dispatch to DoorGuard and PlatformController. Limit pairs to active cats and
+those controller types, use the cat's primary solid body, and reject sensors,
+retired bodies and masked contacts. Do not sweep every entity against every other
+entity or replay general player callbacks. Closed PolicedDoor and DoorGuard
+shapes also provide live native support; opening the door makes it sensor-only.
+The menu fixture accepts Craig2's loading prompt and follows both original
+screen-two cats from behind, checking actual guard knockdown/door opening and
+controller/platform movement without moving the cats or calling their triggers.
+CraigMainFrame initialization requires `MATRIX4`; reuse affine transforms for its
+reset/scale operations and draw-list `multMatrix`, copying rather than aliasing
+the source matrix.
+`Physics.raycast` returns unique entity behaviors in nearest-first order, with
+working empty iterators. Share exact geometry with `Physics.raycastOne`,
+`PhysicsData.raycast` and body raycasts; scoped queries must not hit another
+entity. Preserve sensor/start-inside flags, category filters and body exclusions.
+The menu checks real player adhesion to an original Craig plant and configures
+the original lift computer beneath a ceiling, checking the computed stream length.
+Collision info must implement `isShapeColliding` and `isBodyCollidingWithShape`
+against actual contact pairs in either orientation, including sensor contacts.
+Body-local `setIsShapeSensor` must update the same shape/registry as global shape
+lookup; the plant's third shape is only an edit sensor. Reset shape definitions'
+collision category to all categories, not a previous caller's zero category:
+the elevator guard does not set an explicit category.
+EntityManager object-ID and saved-UID lookup are distinct; return the canonical
+live behavior and reject deleted IDs. Non-player collision iterators must include
+the player, not just ground, so closing elevators can collect doorway occupants.
+The menu exercises original pot/bush pulse animations, sensor-to-guard contact,
+knockdown/opening, and the full closing/transport/arrival/control-release cycle.
+The source elevator's child is a CraigElevatorExit with `parentEntity` back-link,
+not another reciprocal child elevator. Room activation callbacks must run only on
+enabled-state changes; Main may already have culled bodies before the host's pass.
+The menu also draws an original CraigBoardroomDesk and bumps an original
+PlatformController, then checks the ControlledPlatform carrying a rolling player.
+Desk animations assign per-instance meshes with `setShape`; keep the GM shape
+rooted on the animation table, preserve plotted UVs and strip topology, and use
+the current palette/frame texture. `getTextureExt` is (1,1) for the host's unpadded
+frame textures; custom animation UVs need the same vertical flip as unit quads.
+ControlledPlatform is not Craig-prefixed but its live solid body is support.
+Append-only sensors must not overwrite an existing solid body's collision filters.
+Zero-category, zero-mask travel sensors register bounds, not contacts or ray hits.
+Advance controlled platforms before support caching and carry riders; anchored
+players integrate relative to that carry so vertical substeps do not move them twice.
+The original platform STOP state relies on `setMass(0)` clearing velocity; honor
+that static state so the returned platform cannot drift toward the ceiling.
+ComputerBoulder inherits GravitySquare's scripted `getMass`/`applyForce` gravity.
+Accumulate forces and consume them once per native timestep as F/m, in milliseconds;
+do not add blanket host gravity. Integrate the live solid box before player-support
+caching, resolve its actual polygon against terrain/props, retain its friction,
+and exclude its sensor-only spawn/dematerialization bodies. Keep the original
+player `onPush` path. The menu bumps the actual spawner and checks falling,
+landing, input-driven pushing, the platform's full return and a stationary hold.
+Solid dynamic crates also ride moving platforms using their actual polygons,
+not bounding circles or side contacts. Sweep carried displacement against obstacles,
+retain platform-relative integration, and preserve world velocity across stops and
+reversals without transporting twice. Static/sensor bodies and masked contacts
+must not acquire carry. The menu checks the real Craig1 crate through a full cycle.
+Crate angular response uses live-shape inertia, force application points, and
+clipped contact features; retain two-point flat support so ordinary landings stay
+upright. Respect rotation locks and expose actual rotational velocity to scripts.
+Only real, mask-filtered crate impacts dispatch non-player collision callbacks;
+leave the original controller's activation and bounce rules in charge.
+Filing-cabinet tones use muted end-of-sample pre-roll and next-beat unmuting.
+`Audio.setVoiceLoopCount(1)` means one additional wrap, not no repeat or an
+infinite loop. Preserve fractional source position on wrap and stop after the
+requested repeats. The menu checks real cabinet contact/pulse and audible PCM
+after its scheduled unmute; native music tests cover finite pre-roll/replay.
+`Audio.playSound` gate times are output milliseconds, including muted pre-roll.
+Expire voices at the requested output frame regardless of pitch, seeking or
+loop count; pausing must freeze the remaining gate. Beck restarts long samples
+every eight steps with nine-step gates and next-step unmuting. Ignoring those
+gates piles up delayed duplicates. Native music checks cover pitched/looping
+gates and pause; the menu checks actual Ahhh PCM and nine-step expiry.
+`craig1` has no saved lift computers; `craig2` does. Deferred saved-data
+configuration and native MATRIX4 support resolve the former DoorGuard and
+CraigMainFrame initialization failures.
+Craig has BCI animations without PS3-specific copies. Normalize these half-resolution
+frames to the same source-pixel reference as PS3 assets without resizing their
+decoded textures or changing existing PS3 sprite scale. The menu checks the real
+opening elevator's draw bounds and the clock and both ceiling lights. SauceBase
+drawing was moved into the retail engine: entities without script draw methods
+need native idle/pulse-layer drawing with registration, body transforms and palette
+colours. Dispatch script `drawStatic` callbacks through the depth-sorted draw pass.
+FSA frames can also contain embedded PNGs. Decode their actual pixels/transparency
+and preserve their IHDR dimensions without BCI width/height normalization;
+otherwise Craig2 PCs become placeholders with double-width collision boxes.
+The menu checks all 23 decorations in the first ceiling-crate room, including the
+48-by-48 PNG-backed computers, plus later mainframe styles and background piles.
+World background depth must accommodate authored `BG_Z+400*BACK_CONVERSION`
+offsets above wallpaper but behind notes, players and enemies. Keep modal process
+layer ordering independent of world depth.
+`VIDEOHELPER_DrawFilledDonut` supports both new-shape and cache-first calls.
+Honor center/depth, separate elliptical radii and thicknesses, and authored quality;
+update cached meshes in place even when callers ignore the return value.
+Album song grooves request 101 paired samples in a closed triangle strip, not a
+fixed 16-sided ring. Reuse unchanged-size vertex tables rather than allocating
+replacement shapes each frame. The menu checks all 22 real campaign song rings
+and their selected-track thickness updates.
+Sauce layer `colour1` is outline and `colour2` is fill, matching the original
+palette helper. An explicit animation play time of zero freezes looping idle
+art; an unset duration uses the default frame rate. Supply `getNumFrames` so
+retail frame-time-based animations retain their intended durations. CraigClock
+uses a zero-duration idle and a timed pulse; preserve its original pulse triggers.
+Textured shapes must preserve triangle/strip/fan/quad topology, UVs and vertex
+depth. Only animation meshes flip V; vine PNG meshes already use top-down UVs.
+Bind `setTextureByHandle`/`clearTexture` and honor generated palette substitution,
+so danger-vine stems and petals draw in their original red scheme.
+Wallpaper is decorative, not fallback terrain; drawing its physics box hides the
+bottle emblem beneath a large solid rectangle. Preserve its original thin stripes.
+Do not silently relax `tableCount` to accept null: the reported Main.gm:4735
+failure on the Craig route has not been reproduced. Missing level data must
+return null, not an empty table, so Main's original JSON/XML fallbacks and error
+popup run instead of configuring a level without `cdList`.
+Text `.z` assets can retain a file-level zlib stream after PSARC block decoding.
+Inflate that remaining stream in `Vfs::readText`, preserving already-decoded
+text and binary `read` behavior. The menu checks all 30 affected archive
+payloads and parses actual Beck/Colin entity tables; native `saves` tests cover
+compressed JSON/XML, large expansion, plain text, corruption and missing loads.
+The installed archive has no `carDLC_tutorial` data; decompression cannot supply
+absent DLC. Its original error popup now opens. The reported attachment/progress
+table errors are gone, but failed-load
+finalization still attempts player spawning without a spawn point
+(`Player.gm:353`); do not claim this path is entirely exception-free.
+Direct `--level` launches must initialize a session-only `LEVEL_DATA` table when
+none exists; HappyAfrica entities store shared caches there. Preserve existing
+campaign metadata, and do not invent a record name or campaign progress for
+direct launches. Missing session data caused the Beck Ahhh/HiHat constructor
+failures and subsequent native crash.
+Supply `MATHUTIL_DEGTORAD` for the original wrecking-ball constructor and rotation
+limits. The extended menu selects Beck Cities through its original campaign
+action, reaches gameplay and checks all five wrecking-ball configurations.
+Beck's BustedBuilding1/2 and TileableBuilding1 are solid ground using their
+original body shapes, not decorative bounds. Implement `ShapeDef.addEdges` as
+copied adjacent segments, closing only when requested; preserve concave roofs,
+body transforms, masks and sensors rather than replacing outlines with convex
+hulls. Circle support includes two-point edges. Native motion checks cover roof
+notches, underside closure, sticky wall attachment, masks and open chains; the
+menu lands the real player on all three original building variants. Activate
+the Hills goal's screen before placing the fixture player at its live sensor,
+so restored vine edges do not kill it during offscreen goal activation.
+HappyAfricaAhhh uses a live box sensor while hidden and switches it to solid in
+its BLOWING state. Include that entity's original body in ground support, honoring
+each sensor transition rather than supplying a permanently solid rectangle.
+Supply `MATHUTIL_GetClosestPointOnLineSegment(start, displacement, point)` with
+clamped projection and degenerate-segment handling; its appearance-time player
+warp requires it. Keep the existing infinite-line projection unclamped. The menu
+checks the actual fourth-screen cloud (UID 688), overlap warp, animated growth,
+landing and loss of support on disappearance.
+HappyAfricaPipe and HappyAfricaKalimbaPinwheel use their original solid tunnel
+outline and radio-tower head. Keep pipe entrance sensors and the tower's larger
+bounce sensor non-solid; do not make background houses/bridges or GrowingCircle
+hazards safe ground. The menu checks the actual pipe outline in an isolated
+collision fixture because its saved position is enclosed by building terrain and
+lethal spikes; normal gameplay retains those surrounding bodies.
+String-indexed entity fields must use the same shell/behavior bridge as dot
+access, including mirrored writes. Original animation installers use computed
+keys on either receiver; inconsistent indexing left Kalimba's selected animation
+and GrowingCircle's fire animation null. Preserve ordinary non-string table
+indexing. Native process tests cover both receivers; the menu checks all seven
+authored tower wave cues, advancing rendered frames and GrowingCircle fire.
+The small puffing chimneys are HappyAfricaMGuitarGoomba, not HappyAfricaPipe.
+Admit their original closed smokestack outlines as ground; the menu lands the
+real player on UID 483. Tunnel entry must keep checking sustained entrance contact
+when the player starts moving inward after first touching it. Supply pulse
+direction (`PULSEPERC.getDir`) for its original hide-on-entry update, and do not
+resolve solid support for a player body temporarily made a sensor. The menu
+checks delayed entry, hidden controlled waiting and beat-timed exit/camera change.
+Entity audibility must recognize saved occupied screens, not only the body
+center's screen, so visible edge-straddling GrowingCircle hazards start on music
+cues without first visiting an adjacent screen. Bind current-screen membership
+on behaviors as well as shells; preserve unvisited-note silence outside bounds.
+HappyAfricaChaseBass needs native solid terrain/screen-wall collision callbacks
+to enter its original turn state, plus a working animation `isReversed()` getter
+to complete both authored turn halves. Substep movement and stop at contact;
+preserve sensor/mask filtering, cooldown and rhythmic bursts. The menu checks
+wall contact, both animation halves and actual travel back away from the wall.
+`Video.createDrawList` caches must survive flushes before their first call.
+Otherwise the original QUADSHADOWED song-detail background disappears before the
+campaign panel opens. Retain its geometry until reset; the menu resolves the
+actual panel's shadow plus two opaque background triangles.
+Start uses the original pause process: freeze lower-process updates, entity input,
+physics, host animations, play time and sequencer phase, but continue pause UI
+updates, drawing and global callbacks. Pause only the voices selected by the
+retail script; menu sounds must remain audible, and previously paused voices
+must remain paused after resume. Invoke pause destructors exactly once on
+termination or stack replacement so suspended voices and sequencers are restored.
+Native music/process tests cover these invariants. The menu checks the real
+panel's slide, drawing and navigation, then resumes through Start and Cross.
+Entity draw lists and referenced child caches retain geometry across flushes.
+Queue only an eligible entity's root each draw, refresh its viewport, and never
+independently submit idle/pulse child caches. Resolve child calls at submission,
+including children compiled after their parent records the call. Immediate lists
+still clear at flush; inspect resolved cached graphics through drawListTriangles.
+The menu checks consecutive cached desk/computer/vine draws, the original
+clock's idle/pulse/idle sequence, and the saved mainframe-computer room.
+Sticky adhesion and tangent selection must follow logical input rather than
+axis-normal ordering at corners, rejecting tangents blocked by another contact.
+Preserve non-hangable styles, rolling behavior and the retail jump exclusion.
+Native motion tests cover floor/wall/ceiling transfers; the campaign fixture
+holds down across an actual tutorial ceiling-to-wall corner without jump/roll.
+Optional grief-report screenshot preparation remains a native no-op.
+Native support geometry is rebuilt after platform/secondary-body motion and
+reused only within that motion step. Never retain these raw pointers or poses
+across script updates or collections. A collision-entity query can reuse its
+own exact shapes during its scan; do not replace compound sensor/solid bounds
+with the main circle to cull contacts. Screen-wall queries reject non-wall
+body categories before constructing world shapes.
+Campaign entry must wait for a separate stage confirmation. Both retail groups
+ignore external device events so connected controllers cannot affect their input.
+Startup is native: `Main.gm` intentionally skips its obsolete splash states
+because the PS3 engine already displayed them. Keep startup ahead of script
+initialization/save requests, retain the health-warning minimum, consume held
+skip input before entering the menu, and bypass it for direct level loads.
+The native executable specifies five presentations: warning, publisher with
+copyright, Santa Monica, Queasy Games, and save warning. All use the fixed cream
+background and original vignette, independent of campaign completion. Queasy
+uses the checkpoint emblem plus text, not the obsolete `queasygamestemp.png`.
+There is no separate black copyright screen. Unskipped startup takes about
+13 seconds; studio screens require 300ms before a new accept press can skip.
+The menu checks actual startup framebuffer colours, logos, text placement and
+unchanged profile data, then compares
+real title-resync PCM against later decoded song offsets. It also checks both
+title images through the original save helper's B-side availability gate.
+The red title is normal; `winTitle.png` supplies the cream/cyan title and four
+characters when that gate succeeds, including its `gHACK_BSIDES_AVAILABLE`
+override, not only campaign completion. Do not force
+`WIN_ASIDES_CELEBRATION_PERC` or rewrite user progress to match that screenshot.
+The menu group uses in-memory saves; the campaign group uses an isolated
+temporary disk-backed profile, never the user's saves. The tutorial fixture
+must include campaign-menu `recordName`, `levelUnlocks` and `leaderboardURL`
+metadata: omitting the URL skips score packing even while offline and hides
+results-initialization failures. Verify goal-time run statistics reach disk
+and both the save state and disk icon finish before checking usable results.
 Integration runs need
 `gamedata/NPUA80543/USRDIR/game_data.psarc`; both hosts accept `--psarc PATH`.
 For PS3 parity, compare `campaignTutorial` against RPCS3 using the same archive,
@@ -94,6 +417,11 @@ includes minor bugs and missing behaviors.
   `gamemonkeyengine_win/gmsrc/src/gm`. It loads `Main.gm` through `Vfs`, registers
   retail native APIs, bridges script tables to host rendering/audio/physics,
   and drives process initialization, drawing, updates, and input.
+  Running without `--level` follows the PS3 startup/menu path. Preserve viewport
+  sizing and first-run tutorial gates. Global `GAME_Update`/draw callbacks drive
+  save completion and overlays; do not replace them with process-only updates.
+  Saves normally live beside the build directory in `pc/saves`; `--save-dir PATH`
+  selects an isolated directory without changing completion/unlock flags.
 - **Separate runtime:** `main.cpp` + `host.cpp` + `gm.cpp` build `soundshapes`.
   `App` owns a custom tree-walking VM and host services. Its `Value`/`NativeFn`
   API is not the bundled VM's `gmVariable`/`gmThread` API. `host.cpp` is a
