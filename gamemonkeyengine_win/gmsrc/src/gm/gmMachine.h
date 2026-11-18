@@ -533,6 +533,8 @@ public:
   inline gmStackFrame * Sys_AllocStackFrame() { return (gmStackFrame *) m_memStackFrames.Alloc(); }
   inline void Sys_FreeStackFrame(gmStackFrame * a_frame) { m_memStackFrames.Free(a_frame); }
   void Sys_FreeUniqueString(const char * a_string);
+  void Sys_ForgetCachedString(gmStringObject * a_string);
+  void CacheStringKey(int a_slot, const char * a_key, gmStringObject * a_string);
   inline void * Sys_Alloc(int a_size);
   inline void Sys_Free(void * a_mem) { m_fixedSet.Free(a_mem); }
 
@@ -606,6 +608,13 @@ protected:
 
   // String Table
   gmHash<const char *, gmStringObject> m_strings;
+
+  // Native callers repeatedly look up the same key literals. Cache the interned
+  // object by caller pointer; hits still verify the text, and string destruction
+  // clears its slot, so reused buffers and collected strings stay correct.
+  enum { KEY_CACHE_SIZE = 4096 };
+  struct KeyCacheEntry { const char * m_key; gmStringObject * m_object; };
+  KeyCacheEntry m_keyCache[KEY_CACHE_SIZE];
 
   // Types
   class Type

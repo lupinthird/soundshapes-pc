@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <mutex>
+#include <memory>
+#include <map>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 struct Sample {
@@ -13,7 +16,7 @@ struct Sample {
 
 struct Voice {
     int id = 0;
-    std::vector<float> mono;
+    const Sample* sample = nullptr;
     int rate = 44100;
     double pos = 0;
     double speed = 1;
@@ -26,14 +29,54 @@ struct Voice {
     bool alive = true;
 };
 
+// Wait-free single-producer/single-consumer ring.
+template <class T, size_t N>
+class SpscRing {
+    static_assert((N & (N - 1)) == 0, "ring size must be a power of two");
+public:
+    bool push(const T& value) {
+        const size_t head = head_.load(std::memory_order_relaxed);
+        if (head - tail_.load(std::memory_order_acquire) == N) return false;
+        items_[head & (N - 1)] = value;
+        head_.store(head + 1, std::memory_order_release);
+        return true;
+    }
+    bool pop(T& value) {
+        const size_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail == head_.load(std::memory_order_acquire)) return false;
+        value = items_[tail & (N - 1)];
+        tail_.store(tail + 1, std::memory_order_release);
+        return true;
+    }
+private:
+    std::array<T, N> items_{};
+    alignas(64) std::atomic<size_t> head_{0};
+    alignas(64) std::atomic<size_t> tail_{0};
+};
+
+// The audio thread owns all mixing state. Game-thread calls enqueue commands and
+// keep sample lifetimes, so the callback never locks, allocates or frees memory.
 class AudioMixer {
 public:
+    static constexpr size_t kMaxVoices = 512;
+
+    struct Profile {
+        uint64_t callbacks = 0;
+        uint64_t callbackMaxNS = 0;
+        uint64_t mixMaxNS = 0;
+        uint64_t commandsMax = 0;
+        uint64_t budgetOverruns = 0;
+        uint64_t peakVoices = 0;
+        uint64_t skippedCallbacks = 0;
+    };
+
     bool open();
     void close();
     void callback(void* stream, int additionalAmount);
     void mix(float* stereo, int frames);
     Sample decode(const uint8_t* data, size_t size) const;
     int play(const Sample& sample, double note, float volume, float pan, double gateMs = 0);
+    int play(std::shared_ptr<const Sample> sample, double note, float volume, float pan, double gateMs = 0);
     void setVolume(int id, float volume);
     void setPan(int id, float pan);
     void setPitch(int id, double note);
@@ -48,12 +91,52 @@ public:
     bool isPaused(int id) const;
     void setMaster(float volume);
     float master() const;
+    void setProfiling(bool enabled);
+    Profile takeProfile();
 
 private:
+    enum class Op : uint8_t { Play, Volume, Pan, Pitch, Position, Paused, LoopCount, Stop, StopAll, Master };
+    struct Command {
+        Op op = Op::Stop;
+        int id = 0;
+        const Sample* sample = nullptr;
+        double value = 0;
+        int64_t gateFrames = -1;
+        float volume = 0;
+        float pan = 0;
+        int count = 0;
+    };
+    struct Tracked {
+        std::shared_ptr<const Sample> sample;
+        bool alive = true;
+        bool paused = false;
+    };
+
+    void send(const Command& command);
+    void reclaim() const;
+    void mixLocked(float* stereo, int frames);
+    void apply(const Command& command);
+    void retire(Voice& voice);
+    void compact();
+    uint64_t drainCommands();
+
     void* stream_ = nullptr;
-    mutable std::mutex mu_;
-    std::vector<Voice> voices_;
-    int nextId_ = 1;
-    float master_ = 1;
     int outRate_ = 48000;
+    std::atomic<bool> consuming_{false};
+    SpscRing<Command, 16384> commands_;
+    SpscRing<int, kMaxVoices * 2> retired_;
+
+    // Game-thread mirror.
+    mutable std::map<int, Tracked> tracked_;
+    int nextId_ = 1;
+    float masterMirror_ = 1;
+
+    // Audio-thread state.
+    std::array<Voice, kMaxVoices> voices_{};
+    size_t voiceCount_ = 0;
+    float master_ = 1;
+
+    std::atomic<bool> profiling_{false};
+    std::atomic<uint64_t> callbacks_{0}, callbackMaxNS_{0}, mixMaxNS_{0};
+    std::atomic<uint64_t> commandsMax_{0}, budgetOverruns_{0}, peakVoices_{0}, skipped_{0};
 };

@@ -90,12 +90,13 @@ uniform int uTextured;
 uniform vec4 uDist;
 out vec4 frag;
 void main() {
-    vec4 c = vColor;
+    // Textures are premultiplied, so filtering never blends in transparent texels' RGB.
+    vec4 c = vec4(vColor.rgb * vColor.a, vColor.a);
     if (uTextured != 0) {
         vec4 texel = texture(uTex, vUV);
         if (uDist.y > uDist.x) {
-            float a = smoothstep(uDist.x, uDist.y, texel.r);
-            c = vec4(vColor.rgb, vColor.a * a);
+            float distance = texel.a > 0.0 ? texel.r / texel.a : 0.0;
+            c *= smoothstep(uDist.x, uDist.y, distance);
         } else {
             c *= texel;
         }
@@ -140,7 +141,8 @@ bool Draw::init(void* sdlWindow) {
     textures_.push_back(0);
     ready_ = true;
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_MULTISAMPLE);
     return true;
 }
 
@@ -150,8 +152,26 @@ void Draw::shutdown() {
     ready_ = false;
 }
 
+namespace {
+
+const uint8_t* premultiplied(const uint8_t* rgba, int w, int h, std::vector<uint8_t>& out) {
+    if (!rgba) return nullptr;
+    const size_t bytes = (size_t)w * (size_t)h * 4;
+    out.assign(rgba, rgba + bytes);
+    for (size_t i = 0; i < bytes; i += 4) {
+        const unsigned a = out[i + 3];
+        if (a == 255) continue;
+        for (int c = 0; c < 3; ++c) out[i + c] = (uint8_t)((out[i + c] * a + 127) / 255);
+    }
+    return out.data();
+}
+
+} // namespace
+
 int Draw::upload(const uint8_t* rgba, int w, int h) {
     if (!ready_ || w <= 0 || h <= 0) return 0;
+    std::vector<uint8_t> pixels;
+    rgba = premultiplied(rgba, w, h, pixels);
     unsigned tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -167,6 +187,8 @@ int Draw::upload(const uint8_t* rgba, int w, int h) {
 void Draw::replace(int id, const uint8_t* rgba, int w, int h) {
     if (!ready_ || !rgba || w <= 0 || h <= 0) return;
     if (id <= 0 || id >= (int)textures_.size() || !textures_[id]) return;
+    std::vector<uint8_t> pixels;
+    rgba = premultiplied(rgba, w, h, pixels);
     glBindTexture(GL_TEXTURE_2D, textures_[id]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 }

@@ -1,6 +1,10 @@
 #include "gmMachine.h"
+#include "gmTableObject.h"
+#include "gmStringObject.h"
 
 #include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace {
 
@@ -27,6 +31,23 @@ int main() {
 
     gmMachine machine;
     machine.SetDebugMode(true);
+
+    auto* globals = machine.GetGlobals();
+    globals->Set(&machine, "stampProbe", gmVariable(1.0f));
+    const auto unchangedStamp = globals->GetStamp();
+    globals->Set(&machine, "stampProbe", gmVariable(1.0f));
+    if (globals->GetStamp() != unchangedStamp) return 1;
+    globals->Set(&machine, "stampProbe", gmVariable(2.0f));
+    if (globals->GetStamp() == unchangedStamp) return 1;
+    const auto changedStamp = globals->GetStamp();
+    globals->Set(&machine, "stampProbe", gmVariable(GM_NULL, 0));
+    if (globals->GetStamp() == changedStamp) return 1;
+    char reusedKey[] = "cacheA";
+    globals->Set(&machine, "cachedString", gmVariable(machine.AllocStringObject(reusedKey)));
+    reusedKey[5] = 'B';
+    if (std::strcmp(machine.AllocStringObject(reusedKey)->GetString(), "cacheB")) return 1;
+    machine.CollectGarbage(true);
+    if (std::strcmp(machine.AllocStringObject(reusedKey)->GetString(), "cacheB")) return 1;
 
     const char* script =
         "print(`Hello world`);\n"
@@ -83,5 +104,36 @@ int main() {
         "print(`a->b`);\n";
     const int arrowErrors = machine.ExecuteString(arrow, nullptr, true, "arrow.gm");
     if (arrowErrors || drainLog(machine)) return 1;
+
+    const std::string payload(5000, 'x');
+    gmLog log;
+    log.LogEntry("%s:%d", payload.c_str(), 42);
+    log.LogEntry("following entry");
+    bool first = true;
+    const char* entry = log.GetEntry(first);
+    if (!entry || std::string(entry) != payload + ":42" + GM_NL) return 1;
+    entry = log.GetEntry(first);
+    if (!entry || std::string(entry) != std::string("following entry") + GM_NL) return 1;
+    if (log.GetEntry(first)) return 1;
+    log.Reset();
+    log.SetMemLimit(GMLOG_CHAINSIZE * 2);
+    log.LogEntry("%s", payload.c_str());
+    log.LogEntry("after limit reset");
+    first = true;
+    entry = log.GetEntry(first);
+    if (!entry || std::string(entry) != std::string("after limit reset") + GM_NL || log.GetEntry(first)) return 1;
+    log.ResetAndFreeMemory();
+
+    const std::string failingLine = std::string(5000, ' ') + "absentForDiagnostic(); // complete_source_tail";
+    if (machine.ExecuteString(failingLine.c_str(), nullptr, true, "long-line.gm")) return 1;
+    std::string diagnostics;
+    first = true;
+    while ((entry = machine.GetLog().GetEntry(first)) != nullptr) diagnostics += entry;
+    if (diagnostics.find(failingLine) == std::string::npos ||
+        diagnostics.find("attempt to call non function type") == std::string::npos) {
+        std::fprintf(stderr, "complete exception source line missing\n");
+        return 1;
+    }
+    machine.GetLog().Reset();
     return 0;
 }

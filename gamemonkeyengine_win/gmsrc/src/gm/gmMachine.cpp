@@ -205,6 +205,7 @@ gmMachine::gmMachine()
     m_cppOwnedGMObjs(GMMACHINE_CPPOWNEDGMOBJHASHSIZE)
 
 {
+  memset(m_keyCache, 0, sizeof(m_keyCache));
   m_line = NULL;
   m_call = NULL;
   m_return = NULL;
@@ -306,6 +307,7 @@ void gmMachine::ResetAndFreeMemory()
   // string table
   GM_ASSERT(m_strings.Count() == 0);
   m_strings.RemoveAll();
+  memset(m_keyCache, 0, sizeof(m_keyCache));
   
   // threads
   m_runningThreads.RemoveAll();
@@ -1485,12 +1487,52 @@ unsigned int gmMachine::GetSystemMemUsed() const
 
 
 
+void gmMachine::CacheStringKey(int a_slot, const char * a_key, gmStringObject * a_string)
+{
+  KeyCacheEntry & entry = m_keyCache[a_slot];
+  if(entry.m_object && entry.m_object != a_string) entry.m_object->m_keyCacheSlot = -1;
+  // Keep one slot per object so destruction can clear it directly.
+  if(a_string->m_keyCacheSlot >= 0 && a_string->m_keyCacheSlot != a_slot)
+  {
+    m_keyCache[a_string->m_keyCacheSlot].m_key = NULL;
+    m_keyCache[a_string->m_keyCacheSlot].m_object = NULL;
+  }
+  entry.m_key = a_key;
+  entry.m_object = a_string;
+  a_string->m_keyCacheSlot = a_slot;
+}
+
+
+
+void gmMachine::Sys_ForgetCachedString(gmStringObject * a_string)
+{
+  const int slot = a_string->m_keyCacheSlot;
+  if(slot >= 0 && m_keyCache[slot].m_object == a_string)
+  {
+    m_keyCache[slot].m_key = NULL;
+    m_keyCache[slot].m_object = NULL;
+  }
+  a_string->m_keyCacheSlot = -1;
+}
+
+
+
 gmStringObject * gmMachine::AllocStringObject(const char * a_string, int a_length)
 {
+  const unsigned long long keyBits = (unsigned long long)(size_t)a_string;
+  const int slot = (int)(((keyBits >> 3) ^ (keyBits >> 15)) & (KEY_CACHE_SIZE - 1));
+  KeyCacheEntry & cached = m_keyCache[slot];
+  if(cached.m_key == a_string && cached.m_object && strcmp(cached.m_object->GetString(), a_string) == 0)
+  {
+    m_gc->Revive(cached.m_object); // If string was in free list waiting to be finalized, revive it.
+    return cached.m_object;
+  }
+
   gmStringObject * newStringObj = m_strings.Find(a_string);
   if(newStringObj)
   {
     m_gc->Revive(newStringObj); // If string was in free list waiting to be finalized, revive it.
+    CacheStringKey(slot, a_string, newStringObj);
     return newStringObj;
   }
   
@@ -1517,6 +1559,7 @@ gmStringObject * gmMachine::AllocStringObject(const char * a_string, int a_lengt
 
   // insert into hash
   m_strings.Insert(newStringObj);
+  CacheStringKey(slot, a_string, newStringObj);
 
   m_currentMemoryUsage += sizeof(gmStringObject);
   return newStringObj;

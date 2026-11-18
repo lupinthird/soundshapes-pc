@@ -7,12 +7,13 @@
 #include <unordered_map>
 #include <vector>
 
-// Reads the PS3 package filesystem. game_data.psarc is a zlib PSARC v1.4
-// archive; an optional extracted directory overrides individual paths.
+// Directory mounts override PSARC mounts; within each kind, the last mount wins.
 class Vfs {
 public:
     bool mountPsarc(const std::string& path);
-    void mountDirectory(const std::string& dir);
+    bool mountDirectory(const std::string& dir);
+    bool mountAssets(const std::string& base, const std::vector<std::string>& patches,
+                     const std::vector<std::string>& directories, bool discoverPatch, std::string& error);
 
     bool exists(std::string_view path) const;
     std::optional<std::vector<uint8_t>> read(std::string_view path) const;
@@ -27,13 +28,17 @@ private:
         uint64_t offset = 0;
     };
 
-    std::vector<uint8_t> readEntry(size_t index) const;
+    struct Archive {
+        std::string path;
+        uint32_t blockSize = 65536;
+        std::vector<Entry> entries;
+        std::vector<uint16_t> blockSizes;
+        std::unordered_map<std::string, size_t> byLower;
+        std::vector<std::string> paths;
+    };
 
-    std::string psarcPath_;
-    uint32_t blockSize_ = 65536;
-    std::vector<Entry> entries_;
-    std::vector<uint16_t> blockSizes_;
-    std::unordered_map<std::string, size_t> byLower_;
-    std::vector<std::string> paths_;
-    std::string dirRoot_;
+    static std::optional<std::vector<uint8_t>> readEntry(const Archive& archive, size_t index);
+
+    std::vector<Archive> archives_;
+    std::vector<std::string> directories_;
 };

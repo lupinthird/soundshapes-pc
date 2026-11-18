@@ -36,10 +36,12 @@ public:
 protected:
 
   /// \brief Non-public constructor.  Create via gmMachine.
-  gmStringObject(const char * a_string, int a_length) { m_string = a_string; m_length = a_length; }
+  gmStringObject(const char * a_string, int a_length) { m_string = a_string; m_length = a_length; m_keyCacheSlot = -1; }
   friend class gmMachine;
 
 private:
+
+  int m_keyCacheSlot; ///< gmMachine key-pointer cache slot referring to this object, or -1
 
   const char * m_string;
   int m_length;

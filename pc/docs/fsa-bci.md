@@ -39,4 +39,25 @@ The payload length is the sum of the frame lengths. `Asteroid01.fsa` has two fra
 
 Checked against `Asteroid01.fsa` (36×70, 2520 pixels), the PS3 idle-blink frame (66×132, 8712 pixels), and a pulse frame (99×198, 19602 pixels). The byte at offset 4 is the height, including when that byte is also a printable character (`$`, `B`, `c`).
 
-The pixel stream is not zlib. A frame whose payload is raw 8-bit, raw RGBA, or 4-bit indexed is unpacked directly. Anything shorter is the game's own compressor. Those frames still allocate a texture of the declared size and fill it with an elliptical silhouette so animation playback has a handle to draw. Palette recoloring (`setTexturePaletteColour`, IDX4 in the executable) multiplies that texture at draw time.
+The pixel stream is not zlib. The current decoder in `pc/src/fsa.cpp` expands
+compressed indexed frames and retains their indices for palette changes; the
+earlier elliptical-silhouette fallback is no longer used.
+
+## Indexed colour palettes
+
+The repository's original `EBOOT.elf` implements animation palette selection
+through `0x1d14c8` -> `0x1cfdc0` -> `0xbc458` -> the palette builder at `0x49dc8`.
+The 16 entries are not an arbitrary opaque gradient:
+
+| Entries | RGB | Alpha |
+| --- | --- | --- |
+| 0 | Zero | Transparent |
+| 1..5 | Fill colour | 1, 5/6, 4/6, 3/6, 2/6 |
+| 6..10 | Outline/detail colour | 1, 5/6, 4/6, 3/6, 2/6 |
+| 11..15 | Fill towards outline at 1/6 through 5/6 | Opaque |
+
+RGB inputs are truncated to bytes before interpolation. Coverage uses repeated
+single-precision subtraction and truncation, so some alpha bytes are one below
+the exact fraction. `indexedColourPalette` reproduces this shared contract;
+`applyIndexedPalette` expands the two nibble samples per decoded pixel. Making
+coverage entries opaque creates false contours and dark fringes across assets.

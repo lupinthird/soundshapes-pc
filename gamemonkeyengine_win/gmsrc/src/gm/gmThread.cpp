@@ -16,6 +16,7 @@
 #include "gmFunctionObject.h"
 #include "gmOperators.h"
 #include "gmMachineLib.h"
+#include <string>
 
 // helper macros
 
@@ -29,7 +30,7 @@
 #define PUSHNULL top->m_type = GM_NULL; top->m_value.m_int = 0; ++top;
 
 // helper functions
-void gmGetLineFromString(const char * a_string, int a_line, char * a_buffer, int a_len)
+std::string gmGetLineFromString(const char * a_string, int a_line)
 {
   const char * cp = a_string, * eol;
   int line = 1;
@@ -38,15 +39,12 @@ void gmGetLineFromString(const char * a_string, int a_line, char * a_buffer, int
     while(*cp && *cp != '\n' && *cp != '\r') ++cp;
     if(*cp == '\n') { ++cp; while(*cp == '\r') ++cp; ++line; }
     else if(*cp == '\r') { ++cp; if(*cp == '\n') ++cp; ++line; }
-    if(*cp == '\0') { a_buffer[0] = '\0'; return; }
+    if(*cp == '\0') return std::string();
   }
 
   eol = cp;
   while(*eol && *eol != '\n' && *eol != '\r') ++eol;
-  int len = (int)(eol - cp);
-  len = ((a_len - 1) < len) ? (a_len - 1) : len;
-  memcpy(a_buffer, cp, len);
-  a_buffer[len] = '\0';
+  return std::string(cp, eol);
 }
 
 //
@@ -1285,9 +1283,8 @@ void gmThread::LogLineFile()
       const char * source, * filename;
       if(m_machine->GetSourceCode(id, source, filename))
       {
-        char buffer[80];
-        gmGetLineFromString(source, line, buffer, 80);
-        m_machine->GetLog().LogEntry(GM_NL"%s(%d) : %s", filename, line, buffer);
+        const std::string lineText = gmGetLineFromString(source, line);
+        m_machine->GetLog().LogEntry(GM_NL"%s(%d) : %s", filename, line, lineText.c_str());
       }
       else
       {

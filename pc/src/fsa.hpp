@@ -22,8 +22,10 @@ struct FsaFile {
 };
 
 // 16-colour default used until a colour scheme replaces it.
-// Index 0 is transparent, 1 is the body fill, 6 is the detail (eyes).
+// Index 0 is transparent; 1..5 and 6..10 are fill/detail coverage ramps.
 void indexedDefaultPalette(uint8_t pal[16][4]);
+
+void indexedColourPalette(uint8_t pal[16][4], const uint8_t fill[3], const uint8_t outline[3]);
 
 // Expands nibble pairs in `index` through `pal` into RGBA8.
 void applyIndexedPalette(std::vector<uint8_t>& rgba, const std::vector<uint8_t>& index, int w, int h,
