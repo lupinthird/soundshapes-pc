@@ -167,13 +167,26 @@ bool unpackPng(const uint8_t* payload, size_t size, FsaFrame& frame) {
 } // namespace
 
 void indexedDefaultPalette(uint8_t pal[16][4]) {
-    const uint8_t k[16][4] = {
-        {0, 0, 0, 0},       {255, 255, 255, 255}, {236, 236, 236, 255}, {210, 210, 210, 255},
-        {170, 170, 170, 255}, {96, 96, 96, 255}, {18, 18, 22, 255},     {40, 40, 46, 255},
-        {255, 255, 255, 255}, {255, 255, 255, 255}, {190, 190, 190, 255}, {255, 255, 255, 255},
-        {230, 230, 230, 255}, {24, 24, 28, 255}, {255, 255, 255, 255}, {12, 12, 16, 255},
-    };
-    std::memcpy(pal, k, sizeof k);
+    const uint8_t fill[3] = {255, 255, 255}, outline[3] = {0, 0, 0};
+    indexedColourPalette(pal, fill, outline);
+}
+
+void indexedColourPalette(uint8_t pal[16][4], const uint8_t fill[3], const uint8_t outline[3]) {
+    std::memset(pal, 0, 16 * 4);
+    // PS3 palette builder 0x49dc8: two coverage ramps and five opaque colour blends.
+    constexpr float step = 1.0f / 6;
+    float coverage = 1;
+    float blend = step;
+    for (int i = 0; i < 5; ++i) {
+        std::memcpy(pal[1 + i], fill, 3);
+        std::memcpy(pal[6 + i], outline, 3);
+        pal[1 + i][3] = pal[6 + i][3] = (uint8_t)(coverage * 255);
+        for (int channel = 0; channel < 3; ++channel)
+            pal[11 + i][channel] = (uint8_t)(fill[channel] + (outline[channel] - fill[channel]) * blend + 0.5f);
+        pal[11 + i][3] = 255;
+        coverage -= step;
+        blend += step;
+    }
 }
 
 void applyIndexedPalette(std::vector<uint8_t>& rgba, const std::vector<uint8_t>& index, int w, int h,

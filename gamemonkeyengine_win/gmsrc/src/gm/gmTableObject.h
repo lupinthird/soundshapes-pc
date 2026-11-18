@@ -73,6 +73,8 @@ public:
   }
 
   inline int Count() const { return m_slotsUsed; }
+  /// \brief Globally unique stamp of the table's last mutation; never reused by a later table.
+  inline unsigned long long GetStamp() const { return m_stamp; }
   gmTableObject * Duplicate(gmMachine * a_machine);
 
 
@@ -120,11 +122,17 @@ private:
   // This is a candidate for optimization. May want to specialize hash for variable types and platform.
   inline gmTableNode * GetAtHashPos(const gmVariable* a_key) const
   {
-    unsigned int hash = (unsigned int)a_key->m_value.m_ref; // Use lower 32 bits for now (NOTE: Alternate hashing method may improve performance)
+    unsigned int hash = (unsigned int)a_key->m_value.m_ref; // Integer keys use their value directly.
 
     if(a_key->IsReference())
     {
-      hash >>= 2; // Remove 4 byte pointer alignment (may not be optimal)
+      // 64-bit pool objects are 16+ byte aligned with a fixed stride, so the
+      // original ">> 2" left most low-order buckets unused and chains long.
+      // Mix every address bit into the bucket index instead.
+      unsigned long long bits = (unsigned long long)a_key->m_value.m_ref;
+      bits ^= bits >> 31;
+      bits *= 0x9e3779b97f4a7c15ULL;
+      hash = (unsigned int)(bits >> 32);
     }
 
     hash &= (unsigned int)(m_tableSize - 1); //mod/and to table size
@@ -140,6 +148,8 @@ private:
   gmTableNode * m_firstFree;
   int m_tableSize;
   int m_slotsUsed;
+  unsigned long long m_stamp;
+  static unsigned long long s_nextStamp;
 };
 
 #endif // _GMTABLEOBJECT_H_

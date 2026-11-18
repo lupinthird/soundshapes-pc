@@ -28,6 +28,9 @@ std::string findPsarc(const std::string& given) {
 
 int main(int argc, char** argv) {
     std::string psarc;
+    std::vector<std::string> patches;
+    std::vector<std::string> assetDirectories;
+    bool discoverPatch = true;
     std::string level;
     bool headless = false;
     bool selftest = false;
@@ -42,6 +45,9 @@ int main(int argc, char** argv) {
         else if (a == "--headless") headless = true;
         else if (a == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
         else if (a == "--psarc" && i + 1 < argc) psarc = argv[++i];
+        else if (a == "--patch" && i + 1 < argc) patches.emplace_back(argv[++i]);
+        else if (a == "--assets" && i + 1 < argc) assetDirectories.emplace_back(argv[++i]);
+        else if (a == "--no-auto-patch") discoverPatch = false;
         else if (a == "--level" && i + 1 < argc) level = argv[++i];
         else if (a == "--level-path" && i + 1 < argc) {
             /* stored after app init */
@@ -68,13 +74,14 @@ int main(int argc, char** argv) {
     app.autoPath = levelPath;
     app.autoMode = level.empty() ? "" : mode;
     hostInit(app);
-    if (!app.vfs.mountPsarc(findPsarc(psarc))) {
-        std::cerr << "failed to mount psarc\n";
+    std::string mountError;
+    if (!app.vfs.mountAssets(findPsarc(psarc), patches, assetDirectories, discoverPatch, mountError)) {
+        std::cerr << mountError << "\n";
         hostShutdown(app);
         SDL_Quit();
         return 1;
     }
-    std::cout << "psarc files " << app.vfs.list().size() << "\n";
+    std::cout << "asset files " << app.vfs.list().size() << "\n";
 
     SDL_Window* window = nullptr;
     if (!headless) {

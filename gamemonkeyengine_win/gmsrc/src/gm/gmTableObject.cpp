@@ -15,8 +15,11 @@
 #include "gmThread.h"
 
 
+unsigned long long gmTableObject::s_nextStamp = 1;
+
 gmTableObject::gmTableObject()
 {
+  m_stamp = s_nextStamp++;
   m_nodes = NULL;
   m_firstFree = NULL;
   m_tableSize = 0;
@@ -86,6 +89,7 @@ void gmTableObject::Mark(gmMachine * a_machine, gmuint32 a_mark)
 
 void gmTableObject::Destruct(gmMachine * a_machine)
 {
+  m_stamp = s_nextStamp++;
   if(m_nodes)
   {
     a_machine->Sys_Free(m_nodes);
@@ -240,6 +244,7 @@ void gmTableObject::Set(gmMachine * a_machine, const gmVariable &a_key, const gm
           foundNode->m_key.m_type = GM_NULL;
         }
         --m_slotsUsed;
+        m_stamp = s_nextStamp++;
         return;
       }
 #if GM_USE_INCGC
@@ -252,6 +257,13 @@ void gmTableObject::Set(gmMachine * a_machine, const gmVariable &a_key, const gm
         }
       }
 #endif //GM_USE_INCGC
+      // Rewriting an identical value is not a mutation; keep the stamp for host-side caches.
+      if(foundNode->m_value.m_type != a_value.m_type ||
+         (a_value.IsReference() ? foundNode->m_value.m_value.m_ref != a_value.m_value.m_ref :
+                                 foundNode->m_value.m_value.m_int != a_value.m_value.m_int))
+      {
+        m_stamp = s_nextStamp++;
+      }
       foundNode->m_value = a_value;
       return;
     }
@@ -290,6 +302,7 @@ void gmTableObject::Set(gmMachine * a_machine, const gmVariable &a_key, const gm
   }
 
   // Fill new value
+  m_stamp = s_nextStamp++;
   origHashNode->m_key = a_key;
   origHashNode->m_value = a_value;
 

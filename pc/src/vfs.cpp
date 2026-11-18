@@ -1,7 +1,10 @@
 #include "vfs.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <unordered_set>
 #include <zlib.h>
 
 namespace {
@@ -35,6 +38,32 @@ std::string normalize(std::string_view path) {
     }
     while (!o.empty() && o.front() == '/') o.erase(o.begin());
     return o;
+}
+
+std::optional<std::filesystem::path> directoryFile(const std::string& root, const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path exact = fs::path(root) / path;
+    if (fs::exists(exact, ec) || ec) return exact;
+    fs::path resolved(root);
+    for (const auto& part : fs::path(path)) {
+        const auto next = resolved / part;
+        if (fs::exists(next, ec) || ec) {
+            resolved = next;
+            continue;
+        }
+        bool found = false;
+        for (fs::directory_iterator it(resolved, ec), end; !ec && it != end; it.increment(ec)) {
+            if (lowerCopy(it->path().filename().string()) == lowerCopy(part.string())) {
+                resolved = it->path();
+                found = true;
+                break;
+            }
+        }
+        if (ec) return exact;
+        if (!found) return std::nullopt;
+    }
+    return resolved;
 }
 
 bool inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>& out) {
@@ -71,76 +100,122 @@ bool Vfs::mountPsarc(const std::string& path) {
     const uint32_t tocLen = be32(hdr + 12);
     const uint32_t entrySize = be32(hdr + 16);
     const uint32_t nfiles = be32(hdr + 20);
-    blockSize_ = be32(hdr + 24);
-    if (entrySize < 30 || nfiles == 0 || blockSize_ == 0) return false;
+    Archive archive;
+    archive.path = path;
+    archive.blockSize = be32(hdr + 24);
+    if (entrySize < 30 || nfiles == 0 || archive.blockSize == 0) return false;
+    const uint64_t blockTableOff = 32 + uint64_t(nfiles) * entrySize;
+    in.seekg(0, std::ios::end);
+    const auto fileSize = in.tellg();
+    if (fileSize < 0 || blockTableOff > tocLen || tocLen > uint64_t(fileSize)) return false;
+    in.seekg(32);
 
-    std::vector<uint8_t> toc(nfiles * entrySize);
+    std::vector<uint8_t> toc(size_t(nfiles) * entrySize);
     in.read(reinterpret_cast<char*>(toc.data()), (std::streamsize)toc.size());
     if (!in) return false;
 
-    entries_.clear();
-    entries_.reserve(nfiles);
+    archive.entries.reserve(nfiles);
     for (uint32_t i = 0; i < nfiles; ++i) {
         const uint8_t* e = toc.data() + i * entrySize;
         Entry ent;
         ent.blockIndex = be32(e + 16);
         ent.uncompressed = beN(e + 20, 5);
         ent.offset = beN(e + 25, 5);
-        entries_.push_back(ent);
+        if (ent.offset > uint64_t(fileSize)) return false;
+        archive.entries.push_back(ent);
     }
 
-    const uint32_t blockTableOff = 32 + nfiles * entrySize;
-    if (tocLen < blockTableOff) return false;
     const uint32_t blockBytes = tocLen - blockTableOff;
+    if (blockBytes % 2 != 0) return false;
     std::vector<uint8_t> btab(blockBytes);
     in.read(reinterpret_cast<char*>(btab.data()), (std::streamsize)btab.size());
     if (!in) return false;
-    blockSizes_.resize(btab.size() / 2);
-    for (size_t i = 0; i < blockSizes_.size(); ++i)
-        blockSizes_[i] = (uint16_t)((btab[i * 2] << 8) | btab[i * 2 + 1]);
+    archive.blockSizes.resize(btab.size() / 2);
+    for (size_t i = 0; i < archive.blockSizes.size(); ++i)
+        archive.blockSizes[i] = (uint16_t)((btab[i * 2] << 8) | btab[i * 2 + 1]);
 
-    psarcPath_ = path;
-    auto manifest = readEntry(0);
-    std::string text(manifest.begin(), manifest.end());
-    paths_.clear();
-    byLower_.clear();
+    auto manifest = readEntry(archive, 0);
+    if (!manifest) return false;
+    std::string text(manifest->begin(), manifest->end());
     std::string line;
     size_t idx = 1;
     for (size_t i = 0; i <= text.size(); ++i) {
         if (i == text.size() || text[i] == '\n') {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (!line.empty()) {
-                paths_.push_back(line);
-                byLower_[lowerCopy(line)] = idx++;
+                if (idx >= archive.entries.size()) return false;
+                const auto normalized = normalize(line);
+                archive.paths.push_back(normalized);
+                archive.byLower[lowerCopy(normalized)] = idx++;
             }
             line.clear();
         } else {
             line.push_back(text[i]);
         }
     }
-    return !paths_.empty();
+    if (archive.paths.empty() || idx != archive.entries.size()) return false;
+    archives_.push_back(std::move(archive));
+    return true;
 }
 
-void Vfs::mountDirectory(const std::string& dir) { dirRoot_ = dir; }
+bool Vfs::mountDirectory(const std::string& dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return false;
+    directories_.push_back(dir);
+    return true;
+}
 
-std::vector<uint8_t> Vfs::readEntry(size_t index) const {
+bool Vfs::mountAssets(const std::string& base, const std::vector<std::string>& patches,
+                      const std::vector<std::string>& directories, bool discoverPatch, std::string& error) {
+    Vfs mounted;
+    auto mount = [&](const std::string& path) {
+        if (mounted.mountPsarc(path)) return true;
+        error = "failed to mount PSARC: " + path;
+        return false;
+    };
+    error.clear();
+    if (!mount(base)) return false;
+    if (patches.empty() && discoverPatch) {
+        const auto patch = std::filesystem::path(base).parent_path() / "patch_data001.psarc";
+        std::error_code ec;
+        const bool present = std::filesystem::exists(patch, ec);
+        if (ec) {
+            error = "failed to inspect patch archive: " + patch.string();
+            return false;
+        }
+        if (present && !mount(patch.string())) return false;
+    }
+    for (const auto& patch : patches)
+        if (!mount(patch)) return false;
+    for (const auto& dir : directories) {
+        if (!mounted.mountDirectory(dir)) {
+            error = "failed to mount asset directory: " + dir;
+            return false;
+        }
+    }
+    *this = std::move(mounted);
+    return true;
+}
+
+std::optional<std::vector<uint8_t>> Vfs::readEntry(const Archive& archive, size_t index) {
     std::vector<uint8_t> out;
-    if (index >= entries_.size() || psarcPath_.empty()) return out;
-    const Entry& ent = entries_[index];
-    std::ifstream in(psarcPath_, std::ios::binary);
-    if (!in) return out;
+    if (index >= archive.entries.size()) return std::nullopt;
+    const Entry& ent = archive.entries[index];
+    std::ifstream in(archive.path, std::ios::binary);
+    if (!in) return std::nullopt;
     in.seekg((std::streamoff)ent.offset);
     size_t bi = ent.blockIndex;
-    const size_t blockEnd = index + 1 < entries_.size() ? entries_[index + 1].blockIndex : blockSizes_.size();
+    const size_t blockEnd = index + 1 < archive.entries.size() ?
+        archive.entries[index + 1].blockIndex : archive.blockSizes.size();
     int blocksRead = 0;
     bool lastWasZlib = false;
     while (out.size() < ent.uncompressed && bi < blockEnd) {
-        if (bi >= blockSizes_.size()) break;
-        uint16_t csz = blockSizes_[bi++];
-        const size_t toRead = csz == 0 ? blockSize_ : csz;
+        if (bi >= archive.blockSizes.size()) return std::nullopt;
+        uint16_t csz = archive.blockSizes[bi++];
+        const size_t toRead = csz == 0 ? archive.blockSize : csz;
         std::vector<uint8_t> chunk(toRead);
         in.read(reinterpret_cast<char*>(chunk.data()), (std::streamsize)toRead);
-        if (!in) break;
+        if (!in) return std::nullopt;
         ++blocksRead;
         std::vector<uint8_t> inflated;
         if (csz != 0 && inflateZlib(chunk.data(), chunk.size(), inflated)) {
@@ -151,6 +226,7 @@ std::vector<uint8_t> Vfs::readEntry(size_t index) const {
             lastWasZlib = false;
         }
     }
+    if (out.size() < ent.uncompressed && !(blocksRead == 1 && lastWasZlib)) return std::nullopt;
     // A one-block zlib member is the whole file. Some TOC lengths store that
     // block's compressed size instead, so trimming would cut the payload.
     if (out.size() > ent.uncompressed && !(blocksRead == 1 && lastWasZlib)) out.resize((size_t)ent.uncompressed);
@@ -158,25 +234,38 @@ std::vector<uint8_t> Vfs::readEntry(size_t index) const {
 }
 
 bool Vfs::exists(std::string_view path) const {
-    const std::string key = lowerCopy(normalize(path));
-    if (!dirRoot_.empty()) {
-        std::ifstream in(dirRoot_ + "/" + normalize(path), std::ios::binary);
-        if (in) return true;
+    const std::string norm = normalize(path);
+    for (auto dir = directories_.rbegin(); dir != directories_.rend(); ++dir) {
+        const auto file = directoryFile(*dir, norm);
+        if (file) {
+            std::error_code ec;
+            return std::filesystem::is_regular_file(*file, ec);
+        }
     }
-    return byLower_.find(key) != byLower_.end();
+    const auto key = lowerCopy(norm);
+    for (auto archive = archives_.rbegin(); archive != archives_.rend(); ++archive)
+        if (archive->byLower.contains(key)) return true;
+    return false;
 }
 
 std::optional<std::vector<uint8_t>> Vfs::read(std::string_view path) const {
     const std::string norm = normalize(path);
-    if (!dirRoot_.empty()) {
-        std::ifstream in(dirRoot_ + "/" + norm, std::ios::binary);
-        if (in) {
-            return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        }
+    for (auto dir = directories_.rbegin(); dir != directories_.rend(); ++dir) {
+        const auto file = directoryFile(*dir, norm);
+        if (!file) continue;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(*file, ec)) return std::nullopt;
+        std::ifstream in(*file, std::ios::binary);
+        if (!in) return std::nullopt;
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+        return in.bad() ? std::nullopt : std::optional(std::move(bytes));
     }
-    auto it = byLower_.find(lowerCopy(norm));
-    if (it == byLower_.end()) return std::nullopt;
-    return readEntry(it->second);
+    const auto key = lowerCopy(norm);
+    for (auto archive = archives_.rbegin(); archive != archives_.rend(); ++archive) {
+        const auto it = archive->byLower.find(key);
+        if (it != archive->byLower.end()) return readEntry(*archive, it->second);
+    }
+    return std::nullopt;
 }
 
 std::optional<std::string> Vfs::readText(std::string_view path) const {
@@ -190,4 +279,23 @@ std::optional<std::string> Vfs::readText(std::string_view path) const {
     return std::string(b->begin(), b->end());
 }
 
-std::vector<std::string> Vfs::list() const { return paths_; }
+std::vector<std::string> Vfs::list() const {
+    std::vector<std::string> paths;
+    std::unordered_set<std::string> seen;
+    auto append = [&](const std::string& path) {
+        if (seen.insert(lowerCopy(path)).second) paths.push_back(path);
+    };
+    for (auto dir = directories_.rbegin(); dir != directories_.rend(); ++dir) {
+        std::vector<std::string> files;
+        std::error_code ec;
+        for (std::filesystem::recursive_directory_iterator it(*dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->is_regular_file(ec))
+                files.push_back(it->path().lexically_relative(*dir).generic_string());
+        }
+        std::sort(files.begin(), files.end());
+        for (const auto& file : files) append(file);
+    }
+    for (auto archive = archives_.rbegin(); archive != archives_.rend(); ++archive)
+        for (const auto& path : archive->paths) append(path);
+    return paths;
+}

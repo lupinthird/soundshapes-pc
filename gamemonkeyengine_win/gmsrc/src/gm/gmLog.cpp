@@ -12,6 +12,7 @@
 #include "gmConfig.h"
 #include "gmLog.h"
 #include "gmMem.h"
+#include <cstdio>
 
 gmLog::gmLog() :
   m_mem(1, GMLOG_CHAINSIZE)
@@ -21,31 +22,36 @@ gmLog::gmLog() :
   m_curr = NULL;
 
   m_memApproxLimit = -1;
+  m_textBytes = 0;
 }
 
 
 
 gmLog::~gmLog()
 {
+  Reset();
 }
 
 
 
 void gmLog::Reset()
 {
+  for(Entry * entry = m_first; entry; entry = entry->m_next)
+  {
+    delete[] entry->m_text;
+  }
   m_first = NULL;
   m_last = NULL;
   m_curr = NULL;
   m_mem.Reset();
+  m_textBytes = 0;
 }
 
 
 
 void gmLog::ResetAndFreeMemory()
 {
-  m_first = NULL;
-  m_last = NULL;
-  m_curr = NULL;
+  Reset();
   m_mem.ResetAndFreeMemory();
 }
 
@@ -54,26 +60,30 @@ void gmLog::ResetAndFreeMemory()
 void GM_CDECL gmLog::LogEntry(const char * a_format, ...)
 {
   va_list ap;
-  char buffer[GMLOG_CHAINSIZE];
-
   va_start(ap, a_format);
-	_gmvsnprintf(buffer, GMLOG_CHAINSIZE, a_format, ap);
-	va_end(ap);
-  strcat(buffer, GM_NL);
+  const int length = std::vsnprintf(NULL, 0, a_format, ap);
+  va_end(ap);
+  if(length < 0) return;
 
-  if( (m_memApproxLimit > 0) && (m_mem.GetSystemMemUsed() > (unsigned int)m_memApproxLimit) )
+  if( (m_memApproxLimit > 0) &&
+      (m_mem.GetSystemMemUsed() + m_textBytes > (std::size_t)m_memApproxLimit) )
   {
-    m_mem.Reset();
+    Reset();
   }
 
   // add to entry list
   Entry * entry = (Entry *) m_mem.AllocBytes(sizeof(Entry) + sizeof(int), GM_DEFAULT_ALLOC_ALIGNMENT);
   if(entry != NULL)
   {
-    char * text = (char *) m_mem.AllocBytes( (int)strlen(buffer) + 1, GM_DEFAULT_ALLOC_ALIGNMENT);
+    const std::size_t bytes = (std::size_t)length + sizeof(GM_NL);
+    char * text = GM_NEW(char[bytes]);
     if(text)
     {
-      strcpy(text, buffer);
+      va_start(ap, a_format);
+      std::vsnprintf(text, (std::size_t)length + 1, a_format, ap);
+      va_end(ap);
+      memcpy(text + length, GM_NL, sizeof(GM_NL));
+      m_textBytes += bytes;
       entry->m_text = text;
       entry->m_next = NULL;
       if(m_last)

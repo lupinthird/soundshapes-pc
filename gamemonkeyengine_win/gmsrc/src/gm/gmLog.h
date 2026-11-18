@@ -14,6 +14,7 @@
 
 #include "gmConfig.h"
 #include "gmMemChain.h"
+#include <cstddef>
 
 /// \class gmLog is a log class for the compiler.  The log is passed between the parser, analyser, and code generator.
 ///        the log class will batch the errors into a list of error strings.
@@ -29,7 +30,7 @@ public:
   /// \brief ResetAndFreeMemory()
   void ResetAndFreeMemory();
 
-  /// \brief LogEntry() will log an entry to the log.  the length of log must not exceed GMLOG_CHAINSIZE
+  /// \brief LogEntry() will log a complete formatted entry.
   /// \param a_format
   void GM_CDECL LogEntry(const char * a_format, ...);
 
@@ -54,6 +55,7 @@ private:
   Entry * m_last;                                 ///< Message list last ptr
   Entry * m_curr;                                 ///< Current message 
   int m_memApproxLimit;                           ///< Approximate memory limit
+  std::size_t m_textBytes;
 
   gmMemChain m_mem;
 };

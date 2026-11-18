@@ -15,6 +15,7 @@
 
 void gmStringObject::Destruct(gmMachine * a_machine) 
 {
+  a_machine->Sys_ForgetCachedString(this);
   a_machine->Sys_FreeUniqueString(m_string);
 #if GM_USE_INCGC
   a_machine->DestructDeleteObject(this);

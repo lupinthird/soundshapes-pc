@@ -3,10 +3,17 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
 namespace {
+
+void recordMaximum(std::atomic<uint64_t>& target, uint64_t value) {
+    uint64_t previous = target.load(std::memory_order_relaxed);
+    while (previous < value &&
+           !target.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {}
+}
 
 uint16_t ru16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 uint32_t ru32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -145,146 +152,265 @@ Sample AudioMixer::decode(const uint8_t* data, size_t size) const {
 
 int AudioMixer::play(const Sample& sample, double note, float volume, float pan, double gateMs) {
     if (sample.mono.empty()) return 0;
-    Voice v;
-    v.id = nextId_++;
-    v.mono = sample.mono;
-    v.rate = sample.rate;
-    v.volume = volume;
-    v.pan = pan;
-    double semis = note - 60.0;
-    v.speed = std::pow(2.0, semis / 12.0) * ((double)sample.rate / (double)outRate_);
+    return play(std::make_shared<const Sample>(sample), note, volume, pan, gateMs);
+}
+
+void AudioMixer::send(const Command& command) {
+    // Without a device, drain on the game thread. With a live device only
+    // the callback consumes commands, so producer bursts cannot interrupt PCM.
+    while (!commands_.push(command)) {
+        if (!stream_ && !consuming_.exchange(true, std::memory_order_acquire)) {
+            drainCommands();
+            consuming_.store(false, std::memory_order_release);
+        } else {
+            SDL_Delay(0);
+        }
+        reclaim();
+    }
+}
+
+void AudioMixer::reclaim() const {
+    int id = 0;
+    while (const_cast<SpscRing<int, kMaxVoices * 2>&>(retired_).pop(id)) tracked_.erase(id);
+}
+
+int AudioMixer::play(std::shared_ptr<const Sample> sample, double note, float volume, float pan, double gateMs) {
+    if (!sample || sample->mono.empty()) return 0;
+    reclaim();
+    if (tracked_.size() >= kMaxVoices) return 0;
+    Command c;
+    c.op = Op::Play;
+    c.id = nextId_++;
+    c.sample = sample.get();
+    c.value = std::pow(2.0, (note - 60.0) / 12.0) * ((double)sample->rate / (double)outRate_);
+    c.volume = volume;
+    c.pan = pan;
     if (std::isfinite(gateMs) && gateMs > 0)
-        v.gateFrames = (int64_t)std::ceil(gateMs * outRate_ / 1000.0);
-    std::lock_guard<std::mutex> lock(mu_);
-    voices_.push_back(std::move(v));
-    return voices_.back().id;
+        c.gateFrames = (int64_t)std::ceil(gateMs * outRate_ / 1000.0);
+    tracked_[c.id] = Tracked{std::move(sample)};
+    send(c);
+    return c.id;
 }
 
 void AudioMixer::setVolume(int id, float volume) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id) v.volume = volume;
+    Command c; c.op = Op::Volume; c.id = id; c.volume = volume; send(c);
 }
 void AudioMixer::setPan(int id, float pan) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id) v.pan = pan;
+    Command c; c.op = Op::Pan; c.id = id; c.pan = pan; send(c);
 }
 void AudioMixer::setPitch(int id, double note) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id) v.speed = std::pow(2.0, (note - 60.0) / 12.0) * ((double)v.rate / (double)outRate_);
+    Command c; c.op = Op::Pitch; c.id = id; c.value = std::pow(2.0, (note - 60.0) / 12.0); send(c);
 }
 void AudioMixer::setPosition(int id, double milliseconds) {
     if (!std::isfinite(milliseconds)) return;
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id && v.alive)
-            v.pos = std::clamp(milliseconds * v.rate / 1000.0, 0.0, (double)v.mono.size());
+    Command c; c.op = Op::Position; c.id = id; c.value = milliseconds; send(c);
 }
 void AudioMixer::setPaused(int id, bool paused) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id) v.paused = paused;
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found != tracked_.end() && found->second.alive) found->second.paused = paused;
+    Command c; c.op = Op::Paused; c.id = id; c.count = paused; send(c);
 }
 void AudioMixer::setLoop(int id, bool loop) {
     setLoopCount(id, loop ? -1 : 0);
 }
 void AudioMixer::setLoopCount(int id, int repeats) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id) {
-            v.repeats = std::max(-1, repeats);
-            v.loop = v.repeats != 0;
-        }
+    Command c; c.op = Op::LoopCount; c.id = id; c.count = std::max(-1, repeats); send(c);
 }
 bool AudioMixer::alive(int id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id && v.alive) return true;
-    return false;
+    reclaim();
+    auto found = tracked_.find(id);
+    return found != tracked_.end() && found->second.alive;
 }
 
 std::vector<int> AudioMixer::activeVoices() const {
-    std::lock_guard<std::mutex> lock(mu_);
+    reclaim();
     std::vector<int> ids;
-    for (const auto& voice : voices_)
-        if (voice.alive) ids.push_back(voice.id);
+    for (const auto& [id, voice] : tracked_)
+        if (voice.alive) ids.push_back(id);
     return ids;
 }
 
 bool AudioMixer::isPaused(int id) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (const auto& voice : voices_)
-        if (voice.id == id && voice.alive) return voice.paused;
-    return false;
+    reclaim();
+    auto found = tracked_.find(id);
+    return found != tracked_.end() && found->second.alive && found->second.paused;
 }
 
 void AudioMixer::stop(int id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_)
-        if (v.id == id) v.alive = false;
+    auto found = tracked_.find(id);
+    if (found != tracked_.end()) found->second.alive = false;
+    Command c; c.op = Op::Stop; c.id = id; send(c);
 }
 void AudioMixer::stopAll() {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& v : voices_) v.alive = false;
+    for (auto& [id, voice] : tracked_) voice.alive = false;
+    Command c; c.op = Op::StopAll; send(c);
 }
 void AudioMixer::setMaster(float volume) {
-    std::lock_guard<std::mutex> lock(mu_);
-    master_ = volume;
+    masterMirror_ = volume;
+    Command c; c.op = Op::Master; c.volume = volume; send(c);
 }
 
 float AudioMixer::master() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return master_;
+    return masterMirror_;
+}
+
+void AudioMixer::setProfiling(bool enabled) {
+    profiling_.store(enabled, std::memory_order_relaxed);
+}
+
+AudioMixer::Profile AudioMixer::takeProfile() {
+    return {
+        callbacks_.exchange(0, std::memory_order_relaxed),
+        callbackMaxNS_.exchange(0, std::memory_order_relaxed),
+        mixMaxNS_.exchange(0, std::memory_order_relaxed),
+        commandsMax_.exchange(0, std::memory_order_relaxed),
+        budgetOverruns_.exchange(0, std::memory_order_relaxed),
+        peakVoices_.exchange(0, std::memory_order_relaxed),
+        skipped_.exchange(0, std::memory_order_relaxed)
+    };
 }
 
 void AudioMixer::callback(void* stream, int additionalAmount) {
-    const int frames = additionalAmount / (int)(sizeof(float) * 2);
-    if (frames <= 0) return;
-    std::vector<float> buf((size_t)frames * 2, 0.f);
-    mix(buf.data(), frames);
-    SDL_PutAudioStreamData(static_cast<SDL_AudioStream*>(stream), buf.data(), (int)(buf.size() * sizeof(float)));
+    int frames = additionalAmount / (int)(sizeof(float) * 2);
+    const bool profiling = profiling_.load(std::memory_order_relaxed);
+    const uint64_t start = profiling ? SDL_GetTicksNS() : 0;
+    const uint64_t budget = frames > 0 ? (uint64_t)frames * 1000000000ULL / outRate_ : 0;
+    std::array<float, 1024 * 2> buf;
+    // A direct mix() call (selftests only) owns the voices; emit silence rather than wait.
+    const bool owned = !consuming_.exchange(true, std::memory_order_acquire);
+    if (!owned) skipped_.fetch_add(1, std::memory_order_relaxed);
+    while (frames > 0) {
+        const int chunk = std::min(frames, 1024);
+        if (owned) mixLocked(buf.data(), chunk);
+        else std::fill(buf.begin(), buf.begin() + chunk * 2, 0.f);
+        SDL_PutAudioStreamData(static_cast<SDL_AudioStream*>(stream), buf.data(), chunk * (int)(sizeof(float) * 2));
+        frames -= chunk;
+    }
+    if (owned) consuming_.store(false, std::memory_order_release);
+    if (profiling && budget) {
+        const uint64_t elapsed = SDL_GetTicksNS() - start;
+        callbacks_.fetch_add(1, std::memory_order_relaxed);
+        recordMaximum(callbackMaxNS_, elapsed);
+        if (elapsed > budget) budgetOverruns_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void AudioMixer::mix(float* buf, int frames) {
+    while (consuming_.exchange(true, std::memory_order_acquire)) SDL_Delay(0);
+    mixLocked(buf, frames);
+    consuming_.store(false, std::memory_order_release);
+}
+
+void AudioMixer::retire(Voice& voice) {
+    voice.alive = false;
+    // Capacity is twice the voice table, and the game thread never tracks more
+    // than kMaxVoices ids, so this cannot fail.
+    retired_.push(voice.id);
+}
+
+void AudioMixer::compact() {
+    size_t kept = 0;
+    for (size_t n = 0; n < voiceCount_; ++n)
+        if (voices_[n].alive) {
+            if (kept != n) voices_[kept] = voices_[n];
+            ++kept;
+        }
+    voiceCount_ = kept;
+}
+
+uint64_t AudioMixer::drainCommands() {
+    uint64_t applied = 0;
+    Command command;
+    while (commands_.pop(command)) {
+        apply(command);
+        ++applied;
+    }
+    return applied;
+}
+
+void AudioMixer::apply(const Command& c) {
+    if (c.op == Op::Play) {
+        if (voiceCount_ == kMaxVoices) compact();
+        Voice& v = voices_[voiceCount_++];
+        v = Voice{};
+        v.id = c.id;
+        v.sample = c.sample;
+        v.rate = c.sample->rate;
+        v.speed = c.value;
+        v.volume = c.volume;
+        v.pan = c.pan;
+        v.gateFrames = c.gateFrames;
+        return;
+    }
+    if (c.op == Op::Master) { master_ = c.volume; return; }
+    if (c.op == Op::StopAll) {
+        for (size_t i = 0; i < voiceCount_; ++i)
+            if (voices_[i].alive) retire(voices_[i]);
+        return;
+    }
+    for (size_t i = 0; i < voiceCount_; ++i) {
+        Voice& v = voices_[i];
+        if (v.id != c.id) continue;
+        if (!v.alive) return;
+        switch (c.op) {
+        case Op::Volume: v.volume = c.volume; break;
+        case Op::Pan: v.pan = c.pan; break;
+        case Op::Pitch: v.speed = c.value * ((double)v.rate / (double)outRate_); break;
+        case Op::Position:
+            v.pos = std::clamp(c.value * v.rate / 1000.0, 0.0, (double)v.sample->mono.size());
+            break;
+        case Op::Paused: v.paused = c.count != 0; break;
+        case Op::LoopCount: v.repeats = c.count; v.loop = v.repeats != 0; break;
+        case Op::Stop: retire(v); break;
+        default: break;
+        }
+        return;
+    }
+}
+
+void AudioMixer::mixLocked(float* buf, int frames) {
     if (!buf || frames <= 0) return;
     std::fill(buf, buf + (size_t)frames * 2, 0.f);
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto& v : voices_) {
-            if (!v.alive || v.paused || v.mono.empty()) continue;
-            float left = master_ * v.volume * std::min(1.f, 1.f - v.pan);
-            float right = master_ * v.volume * std::min(1.f, 1.f + v.pan);
-            for (int i = 0; i < frames; ++i) {
-                while (v.pos >= (double)v.mono.size()) {
-                    if (v.loop) {
-                        v.pos -= v.mono.size();
-                        if (v.repeats > 0) v.loop = --v.repeats != 0;
-                    }
-                    else {
-                        v.alive = false;
-                        break;
-                    }
+    const bool profiling = profiling_.load(std::memory_order_relaxed);
+    const uint64_t start = profiling ? SDL_GetTicksNS() : 0;
+    const uint64_t applied = drainCommands();
+    if (profiling) {
+        recordMaximum(commandsMax_, applied);
+        recordMaximum(peakVoices_, voiceCount_);
+    }
+    for (size_t n = 0; n < voiceCount_; ++n) {
+        Voice& v = voices_[n];
+        if (!v.alive || v.paused) continue;
+        const auto& mono = v.sample->mono;
+        float left = master_ * v.volume * std::min(1.f, 1.f - v.pan);
+        float right = master_ * v.volume * std::min(1.f, 1.f + v.pan);
+        for (int i = 0; i < frames; ++i) {
+            while (v.pos >= (double)mono.size()) {
+                if (v.loop) {
+                    v.pos -= mono.size();
+                    if (v.repeats > 0) v.loop = --v.repeats != 0;
                 }
-                if (!v.alive) break;
-                size_t i0 = (size_t)v.pos;
-                size_t i1 = i0 + 1;
-                if (i1 >= v.mono.size()) i1 = v.loop ? 0 : i0;
-                float frac = (float)(v.pos - (double)i0);
-                float s = v.mono[i0] * (1.f - frac) + v.mono[i1] * frac;
-                buf[(size_t)i * 2] += s * left;
-                buf[(size_t)i * 2 + 1] += s * right;
-                v.pos += v.speed;
-                if (v.gateFrames > 0 && --v.gateFrames == 0) {
-                    v.alive = false;
+                else {
+                    retire(v);
                     break;
                 }
             }
+            if (!v.alive) break;
+            size_t i0 = (size_t)v.pos;
+            size_t i1 = i0 + 1;
+            if (i1 >= mono.size()) i1 = v.loop ? 0 : i0;
+            float frac = (float)(v.pos - (double)i0);
+            float s = mono[i0] * (1.f - frac) + mono[i1] * frac;
+            buf[(size_t)i * 2] += s * left;
+            buf[(size_t)i * 2 + 1] += s * right;
+            v.pos += v.speed;
+            if (v.gateFrames > 0 && --v.gateFrames == 0) {
+                retire(v);
+                break;
+            }
         }
-        std::vector<Voice> keep;
-        for (auto& v : voices_)
-            if (v.alive) keep.push_back(std::move(v));
-        voices_.swap(keep);
     }
+    compact();
+    if (profiling) recordMaximum(mixMaxNS_, SDL_GetTicksNS() - start);
 }
