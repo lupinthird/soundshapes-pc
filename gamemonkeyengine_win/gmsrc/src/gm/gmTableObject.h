@@ -75,6 +75,13 @@ public:
   inline int Count() const { return m_slotsUsed; }
   /// \brief Globally unique stamp of the table's last mutation; never reused by a later table.
   inline unsigned long long GetStamp() const { return m_stamp; }
+  /// \brief Host hook invoked when a watched table mutates or is destructed. The
+  /// hook receives a still-live table and may clear its watched flag. During
+  /// destruction, values it references may already have been collected.
+  typedef void (*WatchHook)(gmTableObject * a_table, bool a_destructing);
+  static WatchHook s_watchHook;
+  inline void SetWatched(bool a_watched) { m_watched = a_watched; }
+  inline bool IsWatched() const { return m_watched; }
   gmTableObject * Duplicate(gmMachine * a_machine);
 
 
@@ -148,7 +155,14 @@ private:
   gmTableNode * m_firstFree;
   int m_tableSize;
   int m_slotsUsed;
+  inline void Touch(bool a_destructing = false)
+  {
+    m_stamp = s_nextStamp++;
+    if(m_watched && s_watchHook) s_watchHook(this, a_destructing);
+  }
+
   unsigned long long m_stamp;
+  bool m_watched;
   static unsigned long long s_nextStamp;
 };
 

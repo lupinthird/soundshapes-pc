@@ -289,11 +289,14 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     if (const char* shot = std::getenv("SS_SHOT")) {
         static int shots = 0;
         const char* frame = std::getenv("SS_SHOT_FRAME");
-        if (++shots == (frame ? std::atoi(frame) : 40)) {
+        ++shots; bool hit = false; std::string path = shot;
+        for (const char* f = frame ? frame : "40"; *f; ) { if (std::atoi(f) == shots) hit = true; while (*f && *f != ',') ++f; if (*f) ++f; }
+        if (auto pos = path.find("%d"); pos != std::string::npos) path.replace(pos, 2, std::to_string(shots));
+        if (hit) {
             std::vector<unsigned char> buf((size_t)width * (size_t)height * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
-            std::ofstream out(shot, std::ios::binary);
+            std::ofstream out(path, std::ios::binary);
             out << "P6\n" << width << " " << height << "\n255\n";
             for (int y = height - 1; y >= 0; --y)
                 out.write(reinterpret_cast<char*>(buf.data() + (size_t)y * width * 3), (std::streamsize)width * 3);
