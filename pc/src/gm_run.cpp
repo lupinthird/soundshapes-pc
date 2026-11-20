@@ -153,6 +153,59 @@ int setupJoint(gmThread* thread, bool pin) {
 int GM_CDECL gm_jointSetup(gmThread* thread) { return setupJoint(thread, false); }
 int GM_CDECL gm_jointSetupPin(gmThread* thread) { return setupJoint(thread, true); }
 
+constexpr int kDistanceJointType = 3;
+
+// Box2D b2DistanceJointDef::Initialize: the rest length is the distance between the world anchors.
+int GM_CDECL gm_jointSetupDistance(gmThread* thread) {
+    auto* joint = thisTable(thread);
+    auto* machine = thread->GetMachine();
+    if (thread->GetNumParams() < 4 || !joint || thread->ParamType(0) != GM_TABLE || thread->ParamType(1) != GM_TABLE)
+        return GM_EXCEPTION;
+    if ((int)fieldFloat(joint, machine, "type", -1) != kDistanceJointType) {
+        std::fprintf(stderr, "ERROR: setupDistanceJoint failed because this joint is not a distance joint\n");
+        return GM_OK;
+    }
+    if (fieldFloat(joint, machine, "_retired", 0) != 0) return GM_EXCEPTION;
+    auto* a = thread->ParamTable(0);
+    auto* b = thread->ParamTable(1);
+    if (fieldFloat(a, machine, "_hostRetired", 0) != 0 || fieldFloat(b, machine, "_hostRetired", 0) != 0)
+        return GM_EXCEPTION;
+    float anchors[2][2];
+    if (!vecXY(machine, thread->Param(2), anchors[0][0], anchors[0][1]) ||
+        !vecXY(machine, thread->Param(3), anchors[1][0], anchors[1][1])) return GM_EXCEPTION;
+    joint->Set(machine, "_a", gmVariable(a));
+    joint->Set(machine, "_b", gmVariable(b));
+    for (int i = 0; i < 2; ++i) {
+        auto* body = i ? b : a;
+        const float angle = fieldFloat(body, machine, "ang", 0);
+        const float dx = anchors[i][0] - fieldFloat(body, machine, "x", 0);
+        const float dy = anchors[i][1] - fieldFloat(body, machine, "y", 0);
+        joint->Set(machine, i ? "_bx" : "_ax", gmVariable(dx * std::cos(angle) + dy * std::sin(angle)));
+        joint->Set(machine, i ? "_by" : "_ay", gmVariable(-dx * std::sin(angle) + dy * std::cos(angle)));
+    }
+    joint->Set(machine, "_distance", gmVariable(std::hypot(anchors[1][0] - anchors[0][0],
+        anchors[1][1] - anchors[0][1])));
+    joint->Set(machine, "_ready", gmVariable(1));
+    return GM_OK;
+}
+
+int GM_CDECL gm_jointSetBodiesCollidable(gmThread* thread) {
+    if (auto* joint = thisTable(thread))
+        joint->Set(thread->GetMachine(), "bodiesCollidable", gmVariable(thread->ParamInt(0, 0) ? 1 : 0));
+    return GM_OK;
+}
+
+int GM_CDECL gm_jointIsBodiesCollidable(gmThread* thread) {
+    thread->PushInt(fieldFloat(thisTable(thread), thread->GetMachine(), "bodiesCollidable", 0) != 0 ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_jointSetHighAccuracy(gmThread* thread) {
+    if (auto* joint = thisTable(thread))
+        joint->Set(thread->GetMachine(), "needsHighAccuracy", gmVariable(thread->ParamInt(0, 0) ? 1 : 0));
+    return GM_OK;
+}
+
 int GM_CDECL gm_createJoint(gmThread* thread) {
     auto* machine = thread->GetMachine();
     auto* joint = machine->AllocTableObject();
@@ -162,6 +215,10 @@ int GM_CDECL gm_createJoint(gmThread* thread) {
     bindMethod(machine, joint, "getObjectID", gm_jointID);
     bindMethod(machine, joint, "setupJoint", gm_jointSetup);
     bindMethod(machine, joint, "setupPinJoint", gm_jointSetupPin);
+    bindMethod(machine, joint, "setupDistanceJoint", gm_jointSetupDistance);
+    bindMethod(machine, joint, "setIsBodiesCollidable", gm_jointSetBodiesCollidable);
+    bindMethod(machine, joint, "isBodiesCollidable", gm_jointIsBodiesCollidable);
+    bindMethod(machine, joint, "setIsNeedsHighAccuracy", gm_jointSetHighAccuracy);
     bindMethod(machine, joint, "setRevoluteAngularConstraint", gm_jointConstraint);
     bindMethod(machine, joint, "setPinAngularConstraint", gm_jointConstraint);
     auto* joints = jointRegistry(machine);
@@ -4893,6 +4950,18 @@ int GM_CDECL gm_bodyIsCollidable(gmThread* a_thread) {
 
 void playerSurfaceVelocity(gmMachine* machine, gmTableObject* player, float& vx, float& vy);
 
+bool pushBodyVectorRef(gmThread* a_thread, gmTableObject* body, bool position);
+
+int GM_CDECL gm_bodyGetPosRef(gmThread* a_thread) {
+    pushBodyVectorRef(a_thread, thisTable(a_thread), true);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyGetVelRef(gmThread* a_thread) {
+    pushBodyVectorRef(a_thread, thisTable(a_thread), false);
+    return GM_OK;
+}
+
 int GM_CDECL gm_bodyGetVel(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     gmMachine* machine = a_thread->GetMachine();
@@ -5275,6 +5344,32 @@ int GM_CDECL gm_bodyGetCollisionMask(gmThread* thread) {
     return GM_OK;
 }
 
+int registerBodyID(gmMachine* machine, gmTableObject* body) {
+    gmVariable id = body->Get(machine, "objectID");
+    if (id.m_type != GM_INT) {
+        static int nextBodyId = 1;
+        id = gmVariable(nextBodyId++);
+        body->Set(machine, "objectID", id);
+    }
+    if (fieldFloat(body, machine, "_hostRetired", 0.0f) != 0.0f) return id.m_value.m_int;
+    gmTableObject* previous = nullptr;
+    const auto existing = g_bodiesById.find(id.m_value.m_int);
+    if (existing != g_bodiesById.end()) previous = existing->second;
+    g_bodiesById[id.m_value.m_int] = body;
+    // The id is what scripts keep (anchorBodyID, PHYSICSBODY_GetBodyByID). The
+    // table itself may be replaced on reset, and a screen change then collects
+    // the old one; keep the registered table rooted until removeBody retires it.
+    if (previous && previous != body) machine->RemoveCPPOwnedGMObject(previous);
+    if (!machine->IsCPPOwnedGMObject(body)) machine->AddCPPOwnedGMObject(body);
+    return id.m_value.m_int;
+}
+
+int GM_CDECL gm_bodyObjectID(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    a_thread->PushInt(self ? registerBodyID(a_thread->GetMachine(), self) : 0);
+    return GM_OK;
+}
+
 gmVariable makeBody(gmMachine* machine) {
     gmTableObject* body = machine->AllocTableObject();
     body->Set(machine, "x", gmVariable(0.0f));
@@ -5297,6 +5392,7 @@ gmVariable makeBody(gmMachine* machine) {
     bindMethod(machine, body, "getCollisionCategory", gm_bodyGetCategory);
     bindMethod(machine, body, "setCategoriesToCollideWith", gm_bodySetCollisionMask);
     bindMethod(machine, body, "getCategoriesToCollideWith", gm_bodyGetCollisionMask);
+    bindMethod(machine, body, "getObjectID", gm_bodyObjectID);
     bindMethod(machine, body, "getShapeObjectID", gm_bodyShapeID);
     bindMethod(machine, body, "isContainsShape", gm_bodyContainsShape);
     bindMethod(machine, body, "getDir", gm_bodyGetDir);
@@ -5305,6 +5401,8 @@ gmVariable makeBody(gmMachine* machine) {
     bindMethod(machine, body, "getPos", gm_bodyGetPos);
     bindMethod(machine, body, "getRadius", gm_bodyGetRadius);
     bindMethod(machine, body, "getVel", gm_bodyGetVel);
+    bindMethod(machine, body, "getPosRef", gm_bodyGetPosRef);
+    bindMethod(machine, body, "getVelRef", gm_bodyGetVelRef);
     bindMethod(machine, body, "getSpeed", gm_bodyGetSpeed);
     bindMethod(machine, body, "setVel", gm_bodySetVel);
     bindMethod(machine, body, "setIsCollidable", gm_bodySetCollidable);
@@ -5574,6 +5672,16 @@ int GM_CDECL gm_physicsGetVel(gmThread* a_thread) {
     const float vx = body ? fieldFloat(body, machine, "vx", 0.0f) : 0.0f;
     const float vy = body ? fieldFloat(body, machine, "vy", 0.0f) : 0.0f;
     a_thread->Push(makeVec(machine, vx, vy));
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsGetPosRef(gmThread* a_thread) {
+    pushBodyVectorRef(a_thread, physicsBody(a_thread), true);
+    return GM_OK;
+}
+
+int GM_CDECL gm_physicsGetVelRef(gmThread* a_thread) {
+    pushBodyVectorRef(a_thread, physicsBody(a_thread), false);
     return GM_OK;
 }
 
@@ -6047,25 +6155,11 @@ gmTableObject* contactGroundBody(gmMachine* machine, int shapeID = 0) {
     }
     auto* body = (gmTableObject*)GM_MOBJECT(machine, bodyVar.m_value.m_ref);
     body->Set(machine, "_hostEntity", gmVariable(ground));
-    bindMethod(machine, body, "getObjectID", gm_getObjectID);
+    bindMethod(machine, body, "getObjectID", gm_bodyObjectID);
     bindMethod(machine, body, "doesRotationResponse", gm_bodyRotationResponse);
     bindMethod(machine, body, "getRotateVel", gm_bodyGetRotateVel);
     bindMethod(machine, body, "getEntity", gm_bodyGetEntity);
-    gmVariable id = body->Get(machine, "objectID");
-    if (id.m_type != GM_INT) {
-        static int nextBodyId = 1;
-        id = gmVariable(nextBodyId++);
-        body->Set(machine, "objectID", id);
-    }
-    gmTableObject* previous = nullptr;
-    const auto existing = g_bodiesById.find(id.m_value.m_int);
-    if (existing != g_bodiesById.end()) previous = existing->second;
-    g_bodiesById[id.m_value.m_int] = body;
-    // The id is what scripts keep (anchorBodyID). The table itself is replaced
-    // on reset, and a screen change then collects the old one. GetBodyByID
-    // would hand that freed table back and the next getdot segfaults.
-    if (previous && previous != body) machine->RemoveCPPOwnedGMObject(previous);
-    if (!machine->IsCPPOwnedGMObject(body)) machine->AddCPPOwnedGMObject(body);
+    registerBodyID(machine, body);
     return body;
 }
 
@@ -6292,6 +6386,8 @@ void bindPhysics(gmMachine* machine, gmTableObject* physics) {
     bindMethod(machine, physics, "setPos", gm_physicsSetPos);
     bindMethod(machine, physics, "setSpeed", gm_physicsSetSpeed);
     bindMethod(machine, physics, "getVel", gm_physicsGetVel);
+    bindMethod(machine, physics, "getPosRef", gm_physicsGetPosRef);
+    bindMethod(machine, physics, "getVelRef", gm_physicsGetVelRef);
     bindMethod(machine, physics, "setVel", gm_physicsSetVel);
     bindMethod(machine, physics, "getNumBodies", gm_physicsNumBodies);
     bindMethod(machine, physics, "getCollidingEntities", gm_collidingEntities);
@@ -9109,9 +9205,64 @@ int GM_CDECL gm_setIsInputEnabled(gmThread* a_thread) {
     return GM_OK;
 }
 
+// Retail LFO family (EBOOT 0x18810..0x19950): value advances by ms*rate clamped to
+// [0,1], where setRate(periodMs) stores 2/periodMs. getValue maps the raw value
+// through the (cx,cy) contour and then into [min,max].
+enum LfoKind { LFO_SAW = 0, LFO_PULSE = 1, LFO_TRIANGLE = 2 };
+
+float lfoStep(gmTableObject* self, gmMachine* machine, float ms) {
+    return std::clamp(ms * fieldFloat(self, machine, "_rate", 0.001f), 0.0f, 1.0f);
+}
+
 int GM_CDECL gm_lfoSetRate(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    if (self) setFloatField(self, a_thread->GetMachine(), "rate", a_thread->ParamFloatOrInt(0, 700.0f));
+    float period = a_thread->ParamFloatOrInt(0, 1.0f);
+    if (period <= 0.0f) period = 1.0f;
+    if (self) setFloatField(self, a_thread->GetMachine(), "_rate", 2.0f / period);
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoGetRate(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    const float rate = self ? fieldFloat(self, a_thread->GetMachine(), "_rate", 0.001f) : 0.001f;
+    a_thread->PushFloat(rate > 0.0f ? 2.0f / rate : 0.0f);
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoSetRange(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    setFloatField(self, a_thread->GetMachine(), "_min", a_thread->ParamFloatOrInt(0, 0.0f));
+    setFloatField(self, a_thread->GetMachine(), "_max", a_thread->ParamFloatOrInt(1, 1.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoSetContour(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    setFloatField(self, a_thread->GetMachine(), "_cx", a_thread->ParamFloatOrInt(0, 0.5f));
+    setFloatField(self, a_thread->GetMachine(), "_cy", a_thread->ParamFloatOrInt(1, 0.5f));
+    return GM_OK;
+}
+
+void lfoSetPhase(gmTableObject* self, gmMachine* machine, float phase) {
+    if ((int)fieldFloat(self, machine, "_kind", LFO_TRIANGLE) == LFO_PULSE) {
+        setFloatField(self, machine, "_value", phase <= 0.5f ? 0.0f : 1.0f);
+        setFloatField(self, machine, "_phase", phase <= 0.5f ? phase * 2.0f : phase * 2.0f - 1.0f);
+    } else {
+        setFloatField(self, machine, "_value", std::clamp(phase, 0.0f, 1.0f));
+    }
+}
+
+int GM_CDECL gm_lfoSetPhase(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) lfoSetPhase(self, a_thread->GetMachine(), a_thread->ParamFloatOrInt(0, 0.0f));
+    return GM_OK;
+}
+
+int GM_CDECL gm_lfoSetRandomPhase(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (self) lfoSetPhase(self, a_thread->GetMachine(), std::rand() / (float)RAND_MAX);
     return GM_OK;
 }
 
@@ -9119,37 +9270,75 @@ int GM_CDECL gm_lfoUpdate(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     if (!self) return GM_OK;
     gmMachine* machine = a_thread->GetMachine();
-    const float rate = fieldFloat(self, machine, "rate", 700.0f);
-    float phase = fieldFloat(self, machine, "phase", 0.0f) + a_thread->ParamFloatOrInt(0, 0.0f);
-    if (rate > 0.0f) {
-        phase = std::fmod(phase, rate);
-        if (phase < 0.0f) phase += rate;
+    const float dt = lfoStep(self, machine, a_thread->ParamFloatOrInt(0, 0.0f));
+    float value = fieldFloat(self, machine, "_value", 0.0f);
+    switch ((int)fieldFloat(self, machine, "_kind", LFO_TRIANGLE)) {
+    case LFO_SAW:
+        value += dt * 0.5f;
+        if (value > 1.0f) value -= 1.0f;
+        break;
+    case LFO_PULSE: {
+        float phase = fieldFloat(self, machine, "_phase", 0.0f) + dt;
+        if (phase > 1.0f) {
+            phase -= 1.0f;
+            value = value <= 0.0f ? 1.0f : 0.0f;
+        }
+        setFloatField(self, machine, "_phase", phase);
+        break;
     }
-    const float t = rate > 0.0f ? phase / rate : 0.0f;
-    const float value = t < 0.5f ? t * 2.0f : (1.0f - t) * 2.0f;
-    setFloatField(self, machine, "phase", phase);
-    setFloatField(self, machine, "value", value);
+    default: {
+        const float dir = fieldFloat(self, machine, "_dir", 1.0f);
+        value += dt * dir;
+        if (value > 1.0f) {
+            setFloatField(self, machine, "_dir", -dir);
+            value = 2.0f - value;
+        } else if (value < 0.0f) {
+            setFloatField(self, machine, "_dir", -dir);
+            value = std::fabs(value);
+        }
+    }
+    }
+    setFloatField(self, machine, "_value", value);
     return GM_OK;
+}
+
+float lfoValue(gmTableObject* self, gmMachine* machine) {
+    const float lo = fieldFloat(self, machine, "_min", 0.0f);
+    const float hi = fieldFloat(self, machine, "_max", 1.0f);
+    const float cx = fieldFloat(self, machine, "_cx", 0.5f);
+    const float cy = fieldFloat(self, machine, "_cy", 0.5f);
+    const float x = fieldFloat(self, machine, "_value", 0.0f);
+    if (cx == 0.0f) return lo;
+    if (1.0f - cx == 0.0f) return hi;
+    const float shaped = x >= cx ? cy + (x - cx) / (1.0f - cx) * (1.0f - cy) : x / cx * cy;
+    return lo + (hi - lo) * shaped;
 }
 
 int GM_CDECL gm_lfoGetValue(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    a_thread->PushFloat(self ? fieldFloat(self, a_thread->GetMachine(), "value", 0.0f) : 0.0f);
+    a_thread->PushFloat(self ? lfoValue(self, a_thread->GetMachine()) : 0.0f);
     return GM_OK;
 }
 
-int GM_CDECL gm_triangleLfo(gmThread* a_thread) {
+int makeLfo(gmThread* a_thread, LfoKind kind) {
     gmMachine* machine = a_thread->GetMachine();
     gmTableObject* lfo = machine->AllocTableObject();
-    setFloatField(lfo, machine, "rate", 700.0f);
-    setFloatField(lfo, machine, "phase", 0.0f);
-    setFloatField(lfo, machine, "value", 0.0f);
+    setFloatField(lfo, machine, "_kind", (float)kind);
     bindMethod(machine, lfo, "setRate", gm_lfoSetRate);
+    bindMethod(machine, lfo, "getRate", gm_lfoGetRate);
+    bindMethod(machine, lfo, "setRange", gm_lfoSetRange);
+    bindMethod(machine, lfo, "setContour", gm_lfoSetContour);
+    bindMethod(machine, lfo, "setPhase", gm_lfoSetPhase);
+    bindMethod(machine, lfo, "setRandomPhase", gm_lfoSetRandomPhase);
     bindMethod(machine, lfo, "update", gm_lfoUpdate);
     bindMethod(machine, lfo, "getValue", gm_lfoGetValue);
     a_thread->PushTable(lfo);
     return GM_OK;
 }
+
+int GM_CDECL gm_triangleLfo(gmThread* a_thread) { return makeLfo(a_thread, LFO_TRIANGLE); }
+int GM_CDECL gm_sawLfo(gmThread* a_thread) { return makeLfo(a_thread, LFO_SAW); }
+int GM_CDECL gm_pulseLfo(gmThread* a_thread) { return makeLfo(a_thread, LFO_PULSE); }
 
 int GM_CDECL gm_randInt(gmThread* a_thread) {
     int lo = (int)a_thread->ParamFloatOrInt(0, 0.0f);
@@ -10465,7 +10654,335 @@ bool polygonMasksAllow(gmMachine* machine, gmTableObject* body, const HostGround
         (int)fieldFloat(body, machine, "category", -1) != 0;
 }
 
+struct EntityGeometryEntry {
+    HostBounds bounds{INFINITY, INFINITY, -INFINITY, -INFINITY};
+    bool hasGround = false, groundOk = false;
+    HostGround ground;
+    // Spatial-index membership, meaningful only for the current index generation.
+    unsigned generation = 0;
+    int slot = -1;
+    bool indexed = false, large = false;
+    std::vector<long long> cells;
+};
+
+// Cached entity geometry is invalidated by the engine's table watch hook:
+// every table an entry was derived from is watched, and a mutation or
+// destruction of any of them discards the entry before its next use.
+struct EntityGeometryIndex {
+    std::unordered_map<const gmTableObject*, EntityGeometryEntry> entries;
+    std::unordered_map<gmTableObject*, std::vector<const gmTableObject*>> watchers;
+    std::vector<gmTableObject*>* dirty = new std::vector<gmTableObject*>();
+    gmTableObject* all = nullptr;
+    bool stale = true;
+    unsigned generation = 1;
+    std::vector<gmTableObject*> slots;
+    std::unordered_map<long long, std::vector<int>> cells;
+    std::vector<int> large, pending;
+};
+
+EntityGeometryIndex& geometryIndex() {
+    static auto* index = new EntityGeometryIndex();
+    return *index;
+}
+
+constexpr float kGeometryCell = 8.0f;
+constexpr int kGeometryLargeCells = 64;
+
+struct BodyVectorRef {
+    gmMachine* machine;
+    gmTableObject* body;
+    bool position;
+};
+std::unordered_map<gmTableObject*, BodyVectorRef> g_bodyVectorRefs;
+bool g_bodyVectorRefSyncing = false;
+
+void geometryWatchHook(gmTableObject* table, bool destructing) {
+    // getPosRef/getVelRef vectors stay watched so script component writes reach their body.
+    if (auto ref = g_bodyVectorRefs.find(table); ref != g_bodyVectorRefs.end()) {
+        if (destructing) g_bodyVectorRefs.erase(ref);
+        else if (!g_bodyVectorRefSyncing) {
+            const BodyVectorRef& target = ref->second;
+            target.body->Set(target.machine, target.position ? "x" : "vx", gmVariable(fieldFloat(table, target.machine, "x", 0)));
+            target.body->Set(target.machine, target.position ? "y" : "vy", gmVariable(fieldFloat(table, target.machine, "y", 0)));
+        }
+        return;
+    }
+    table->SetWatched(false);
+    geometryIndex().dirty->push_back(table);
+}
+
+void resetGeometryIndex() {
+    EntityGeometryIndex& index = geometryIndex();
+    index.entries.clear();
+    index.watchers.clear();
+    index.dirty->clear();
+    index.all = nullptr;
+    index.stale = true;
+    ++index.generation;
+    index.slots.clear();
+    index.cells.clear();
+    index.large.clear();
+    index.pending.clear();
+    gmTableObject::s_watchHook = geometryWatchHook;
+}
+
+// PS3 position/velocity references alias the body; writes through x/y update it.
+bool pushBodyVectorRef(gmThread* a_thread, gmTableObject* body, bool position) {
+    gmMachine* machine = a_thread->GetMachine();
+    if (!body) {
+        a_thread->PushNull();
+        return false;
+    }
+    const char* key = position ? "_hostPosRef" : "_hostVelRef";
+    gmVariable value = body->Get(machine, key);
+    gmTableObject* ref = value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref) : nullptr;
+    if (!ref || !g_bodyVectorRefs.contains(ref)) {
+        value = makeVec(machine, 0, 0);
+        ref = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        body->Set(machine, key, value);
+        ref->Set(machine, "_hostRefBody", gmVariable(body));
+        g_bodyVectorRefs[ref] = {machine, body, position};
+        ref->SetWatched(true);
+    }
+    g_bodyVectorRefSyncing = true;
+    ref->Set(machine, "x", gmVariable(fieldFloat(body, machine, position ? "x" : "vx", 0)));
+    ref->Set(machine, "y", gmVariable(fieldFloat(body, machine, position ? "y" : "vy", 0)));
+    g_bodyVectorRefSyncing = false;
+    a_thread->PushTable(ref);
+    return true;
+}
+
+void watchGeometryTable(gmTableObject* table, const gmTableObject* key) {
+    auto& keys = geometryIndex().watchers[table];
+    if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+    table->SetWatched(true);
+}
+
+void unindexGeometry(EntityGeometryEntry& entry) {
+    EntityGeometryIndex& index = geometryIndex();
+    if (!entry.indexed || entry.generation != index.generation) return;
+    auto erase = [&](std::vector<int>& slots) { std::erase(slots, entry.slot); };
+    if (entry.large) erase(index.large);
+    for (const long long cell : entry.cells) {
+        auto found = index.cells.find(cell);
+        if (found != index.cells.end()) erase(found->second);
+    }
+    entry.indexed = false;
+    entry.cells.clear();
+}
+
+void processGeometryDirty() {
+    EntityGeometryIndex& index = geometryIndex();
+    if (index.dirty->empty()) return;
+    std::vector<gmTableObject*> dirty;
+    dirty.swap(*index.dirty);
+    for (gmTableObject* table : dirty) {
+        auto watched = index.watchers.find(table);
+        if (watched == index.watchers.end()) continue;
+        for (const gmTableObject* key : watched->second) {
+            if (!key) {
+                index.stale = true;
+                continue;
+            }
+            auto entry = index.entries.find(key);
+            if (entry == index.entries.end()) continue;
+            unindexGeometry(entry->second);
+            if (entry->second.generation == index.generation && entry->second.slot >= 0)
+                index.pending.push_back(entry->second.slot);
+            index.entries.erase(entry);
+        }
+        index.watchers.erase(watched);
+    }
+}
+
+bool groundGeometryUncached(gmMachine& machine, gmTableObject* entity, HostGround& ground, bool queryHangability);
+
+// Records every table that entity geometry is derived from, parent first.
+EntityGeometryEntry& entityGeometryEntry(gmMachine* machine, gmTableObject* entity) {
+    processGeometryDirty();
+    EntityGeometryIndex& index = geometryIndex();
+    auto found = index.entries.find(entity);
+    if (found != index.entries.end()) return found->second;
+    EntityGeometryEntry& entry = index.entries[entity];
+    std::vector<gmTableObject*> seen;
+    auto dep = [&](gmTableObject* table) {
+        if (!table || std::find(seen.begin(), seen.end(), table) != seen.end()) return false;
+        seen.push_back(table);
+        watchGeometryTable(table, entity);
+        return true;
+    };
+    auto tableField = [&](gmTableObject* table, const char* key) -> gmTableObject* {
+        const gmVariable value = table->Get(machine, key);
+        return value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref) : nullptr;
+    };
+    auto extend = [&](float x, float y, float radius) {
+        entry.bounds[0] = std::min(entry.bounds[0], x - radius);
+        entry.bounds[1] = std::min(entry.bounds[1], y - radius);
+        entry.bounds[2] = std::max(entry.bounds[2], x + radius);
+        entry.bounds[3] = std::max(entry.bounds[3], y + radius);
+    };
+    auto addBody = [&](gmTableObject* body) {
+        if (!dep(body)) return;
+        gmTableObject* items = tableField(body, "_hostShapes");
+        if (!dep(items)) return;
+        const float angle = fieldFloat(body, machine, "ang", 0);
+        const float px = fieldFloat(body, machine, "x", 0), py = fieldFloat(body, machine, "y", 0);
+        for (int i = 0; i < items->Count(); ++i) {
+            const gmVariable value = items->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* item = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+            dep(item);
+            const float ox = fieldFloat(item, machine, "x", 0), oy = fieldFloat(item, machine, "y", 0);
+            const float sx = px + ox * std::cos(angle) - oy * std::sin(angle);
+            const float sy = py + ox * std::sin(angle) + oy * std::cos(angle);
+            const float rotation = angle + fieldFloat(item, machine, "rot", 0);
+            const float c = std::cos(rotation), s = std::sin(rotation);
+            extend(sx, sy, std::max(0.0f, fieldFloat(item, machine, "r", 0)));
+            if (gmTableObject* poly = tableField(item, "poly")) {
+                dep(poly);
+                for (int p = 0; p < poly->Count(); ++p) {
+                    const gmVariable point = poly->Get(p);
+                    float lx = 0, ly = 0;
+                    if (!vecXY(machine, point, lx, ly)) continue;
+                    dep((gmTableObject*)GM_MOBJECT(machine, point.m_value.m_ref));
+                    extend(sx + lx * c - ly * s, sy + lx * s + ly * c, 0);
+                }
+            } else if (fieldFloat(item, machine, "box", 0) != 0) {
+                const float w = fieldFloat(item, machine, "w", 0) * 0.5f;
+                const float h = fieldFloat(item, machine, "h", 0) * 0.5f;
+                for (const auto& [lx, ly] : {std::pair{-w, -h}, {w, -h}, {w, h}, {-w, h}})
+                    extend(sx + lx * c - ly * s, sy + lx * s + ly * c, 0);
+            }
+        }
+    };
+    std::vector<gmTableObject*> owners;
+    auto addOwner = [&](gmTableObject* owner) {
+        if (!dep(owner)) return;
+        owners.push_back(owner);
+        dep(tableField(owner, "configureData"));
+        if (gmTableObject* behavior = tableField(owner, "_hostBehavior"); behavior && dep(behavior)) {
+            owners.push_back(behavior);
+            dep(tableField(behavior, "configureData"));
+        }
+    };
+    addOwner(entity);
+    for (size_t i = 0; i < owners.size(); ++i) {
+        gmTableObject* owner = owners[i];
+        if (gmTableObject* physics = tableField(owner, "PhysicsData"); physics && dep(physics)) {
+            if (gmTableObject* host = tableField(physics, "_hostOwner")) addOwner(host);
+            if (gmTableObject* bodies = tableField(physics, "bodies"); bodies && dep(bodies)) {
+                for (int b = 0; b < bodies->Count(); ++b) {
+                    const gmVariable body = bodies->Get(b);
+                    if (body.m_type == GM_TABLE) addBody((gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref));
+                }
+            }
+            addBody(tableField(physics, "body"));
+        }
+        for (const char* key : {"mainpb", "headpb", "stempb"}) addBody(tableField(owner, key));
+    }
+    for (gmTableObject* owner : owners) {
+        const GroundPolyCacheEntry& poly = groundPolyEntry(*machine, owner);
+        for (const auto& polyDep : poly.deps) dep(polyDep.first);
+        if (poly.result && !poly.corners.empty()) {
+            extend(poly.minX, poly.minY, 0);
+            extend(poly.maxX, poly.maxY, 0);
+        }
+    }
+    return entry;
+}
+
+void indexGeometrySlot(gmMachine* machine, int slot) {
+    EntityGeometryIndex& index = geometryIndex();
+    if (slot < 0 || slot >= (int)index.slots.size() || !index.slots[slot]) return;
+    EntityGeometryEntry& entry = entityGeometryEntry(machine, index.slots[slot]);
+    if (entry.generation == index.generation && entry.indexed) return;
+    entry.generation = index.generation;
+    entry.slot = slot;
+    entry.indexed = true;
+    entry.large = false;
+    entry.cells.clear();
+    const HostBounds& b = entry.bounds;
+    if (!(b[0] <= b[2]) || !(b[1] <= b[3])) return;
+    const long long x0 = (long long)std::floor(b[0] / kGeometryCell), x1 = (long long)std::floor(b[2] / kGeometryCell);
+    const long long y0 = (long long)std::floor(b[1] / kGeometryCell), y1 = (long long)std::floor(b[3] / kGeometryCell);
+    if (!std::isfinite(b[0]) || !std::isfinite(b[2]) || (x1 - x0 + 1) * (y1 - y0 + 1) > kGeometryLargeCells) {
+        entry.large = true;
+        index.large.push_back(slot);
+        return;
+    }
+    for (long long x = x0; x <= x1; ++x)
+        for (long long y = y0; y <= y1; ++y) {
+            const long long cell = (x << 32) ^ (y & 0xffffffffLL);
+            entry.cells.push_back(cell);
+            index.cells[cell].push_back(slot);
+        }
+}
+
+// Slots of __ss_all whose cached geometry bounds may overlap the query, in
+// registry order. Returns false when the registry is unavailable.
+bool geometryCandidates(gmMachine* machine, const HostBounds& query, std::vector<int>& out) {
+    out.clear();
+    gmTableObject* all = entityAllTable(machine);
+    if (!all) return false;
+    processGeometryDirty();
+    EntityGeometryIndex& index = geometryIndex();
+    if (index.stale || index.all != all) {
+        index.stale = false;
+        index.all = all;
+        ++index.generation;
+        index.cells.clear();
+        index.large.clear();
+        index.pending.clear();
+        index.slots.clear();
+        watchGeometryTable(all, nullptr);
+        for (int i = 0; i < all->Count(); ++i) {
+            const gmVariable value = all->Get(i);
+            index.slots.push_back(value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref) : nullptr);
+        }
+        for (int i = 0; i < (int)index.slots.size(); ++i) indexGeometrySlot(machine, i);
+    }
+    // Rebuilding entries can itself process later mutations; drain until stable.
+    while (!index.pending.empty() || !index.dirty->empty()) {
+        processGeometryDirty();
+        if (index.stale) return geometryCandidates(machine, query, out);
+        std::vector<int> pending;
+        pending.swap(index.pending);
+        for (const int slot : pending) indexGeometrySlot(machine, slot);
+    }
+    auto consider = [&](int slot) {
+        if (slot < 0 || slot >= (int)index.slots.size() || !index.slots[slot]) return;
+        const auto found = index.entries.find(index.slots[slot]);
+        if (found != index.entries.end() && boundsOverlap(query, found->second.bounds)) out.push_back(slot);
+    };
+    for (const int slot : index.large) consider(slot);
+    const long long x0 = (long long)std::floor(query[0] / kGeometryCell), x1 = (long long)std::floor(query[2] / kGeometryCell);
+    const long long y0 = (long long)std::floor(query[1] / kGeometryCell), y1 = (long long)std::floor(query[3] / kGeometryCell);
+    for (long long x = x0; x <= x1; ++x)
+        for (long long y = y0; y <= y1; ++y) {
+            const auto found = index.cells.find((x << 32) ^ (y & 0xffffffffLL));
+            if (found == index.cells.end()) continue;
+            for (const int slot : found->second) consider(slot);
+        }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return true;
+}
+
 bool groundGeometry(gmMachine& machine, gmTableObject* entity, HostGround& ground, bool queryHangability = true) {
+    EntityGeometryEntry& entry = entityGeometryEntry(&machine, entity);
+    if (!entry.hasGround) {
+        entry.groundOk = groundGeometryUncached(machine, entity, entry.ground, true);
+        entry.hasGround = true;
+    }
+    ground = entry.ground;
+    if (!queryHangability) {
+        ground.hangable = true;
+        ground.hangablePending = false;
+    }
+    return entry.groundOk;
+}
+
+bool groundGeometryUncached(gmMachine& machine, gmTableObject* entity, HostGround& ground, bool queryHangability) {
     ground.entity = entity;
     auto finish = [&]() {
         ground.bounds = geometryBounds(ground.polygon, ground.shapes);
@@ -10851,9 +11368,20 @@ int collectTouchingGrounds(gmMachine* machine, gmTableObject* physics, gmTableOb
     if (!all) return 0;
     std::vector<HostShape> queryShapes;
     physicsShapes(machine, physics, queryShapes);
+    // Broadphase: replayed contact snapshots do not depend on geometry.
+    const bool cull = machine->GetGlobals()->Get(machine, "__ss_contactSnapshot").m_type != GM_TABLE;
+    HostBounds query = geometryBounds({}, queryShapes);
+    query[0] = std::min(query[0], x - radius) - 0.1f;
+    query[1] = std::min(query[1], y - radius) - 0.1f;
+    query[2] = std::max(query[2], x + radius) + 0.1f;
+    query[3] = std::max(query[3], y + radius) + 0.1f;
+    std::vector<int> candidates;
+    if (!cull || !geometryCandidates(machine, query, candidates)) {
+        candidates.resize(all->Count());
+        std::iota(candidates.begin(), candidates.end(), 0);
+    }
     int count = 0;
-    const int total = all->Count();
-    for (int index = 0; index < total; ++index) {
+    for (const int index : candidates) {
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* ground = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
@@ -10945,8 +11473,9 @@ int raycastQuery(gmThread* a_thread, RaycastScope scope, bool iterator) {
     const int count = a_thread->GetNumParams();
     const bool alreadyColliding = world && count > 2 && a_thread->ParamFloatOrInt(2, 0) != 0;
     const bool sensors = world && count > 3 && a_thread->ParamFloatOrInt(3, 0) != 0;
-    const int exclude = world && count > 6 ? (int)a_thread->ParamFloatOrInt(6, 0) : 0;
-    const int include = world && count > 7 && !a_thread->Param(7).IsNull() ? (int)a_thread->ParamFloatOrInt(7, ~0) : ~0;
+    // Retail rays carry their own collision filter: (category, categoriesToCollideWith).
+    const int rayCategory = world && count > 6 && !a_thread->Param(6).IsNull() ? (int)a_thread->ParamFloatOrInt(6, ~0) : ~0;
+    const int rayMask = world && count > 7 && !a_thread->Param(7).IsNull() ? (int)a_thread->ParamFloatOrInt(7, ~0) : ~0;
     const int resultIndex = world ? 4 : 2;
     gmTableObject* result = count > resultIndex && a_thread->ParamType(resultIndex) == GM_TABLE ?
         a_thread->ParamTable(resultIndex) : nullptr;
@@ -11003,7 +11532,8 @@ int raycastQuery(gmThread* a_thread, RaycastScope scope, bool iterator) {
             if (!sensors && shape.sensor) continue;
             if (!polygonMayHit(shape.polygon)) continue;
             const int category = shape.body ? (int)fieldFloat(shape.body, machine, "category", -1) : 4;
-            if (!(include & category) || (exclude & category)) continue;
+            const int mask = shape.body ? (int)fieldFloat(shape.body, machine, "collideWith", -1) : -1;
+            if (!(rayMask & category) || !(mask & rayCategory)) continue;
             bool excluded = false;
             for (int i = 0; excludedBodies && i < excludedBodies->Count(); ++i) {
                 const gmVariable value = excludedBodies->Get(i);
@@ -11638,6 +12168,7 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         gmTableObject* entity;
         float inverseMass, inverseInertia;
         bool vehicle = false;
+        bool worldPinned = false;
     };
     struct Joint { gmTableObject* table; int a, b; };
     std::unordered_map<gmTableObject*, gmTableObject*> owners;
@@ -11681,6 +12212,21 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
     }
     std::unordered_set<gmTableObject*> integrated;
     if (joints.empty()) return integrated;
+    // A world pin through a body's own centre leaves it no translational freedom. Solving that as an
+    // infinitely stiff constraint avoids light anchors absorbing the corrections meant for heavy bodies.
+    for (const auto& joint : joints) {
+        if (joint.b >= 0 || fieldFloat(joint.table, &machine, "_distance", -1) >= 0) continue;
+        if (std::hypot(fieldFloat(joint.table, &machine, "_ax", 0), fieldFloat(joint.table, &machine, "_ay", 0)) > 1e-4f)
+            continue;
+        Body& body = bodies[joint.a];
+        body.worldPinned = true;
+        body.inverseMass = 0;
+        body.table->Set(&machine, "vx", gmVariable(0.0f));
+        body.table->Set(&machine, "vy", gmVariable(0.0f));
+        if (fieldFloat(joint.table, &machine, "angularConstraint", 0) != 0 &&
+            fieldFloat(joint.table, &machine, "lower", 0) == fieldFloat(joint.table, &machine, "upper", 0))
+            body.inverseInertia = 0;
+    }
     std::vector<HostGround> grounds;
     for (int i = 0; i < all->Count(); ++i) {
         const gmVariable value = all->Get(i);
@@ -11740,6 +12286,35 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         const float ray = ax * std::sin(angleA) + ay * std::cos(angleA);
         const float rbx = bx * std::cos(angleB) - by * std::sin(angleB);
         const float rby = bx * std::sin(angleB) + by * std::cos(angleB);
+        const float restLength = fieldFloat(joint.table, &machine, "_distance", -1);
+        if (restLength >= 0) {
+            const float px = fieldFloat(b.table, &machine, "x", 0) + rbx - fieldFloat(a.table, &machine, "x", 0) - rax;
+            const float py = fieldFloat(b.table, &machine, "y", 0) + rby - fieldFloat(a.table, &machine, "y", 0) - ray;
+            const float length = std::hypot(px, py);
+            if (length <= 1e-6f) return;
+            const float nx = px / length, ny = py / length;
+            const float crossA = rax * ny - ray * nx, crossB = rbx * ny - rby * nx;
+            const float mass = a.inverseMass + b.inverseMass +
+                a.inverseInertia * crossA * crossA + b.inverseInertia * crossB * crossB;
+            if (mass <= 1e-12f) return;
+            float error;
+            if (velocity) {
+                const float wa = fieldFloat(a.table, &machine, "rotateVel", 0);
+                const float wb = fieldFloat(b.table, &machine, "rotateVel", 0);
+                error = (fieldFloat(b.table, &machine, "vx", 0) - wb * rby - fieldFloat(a.table, &machine, "vx", 0) + wa * ray) * nx +
+                    (fieldFloat(b.table, &machine, "vy", 0) + wb * rbx - fieldFloat(a.table, &machine, "vy", 0) - wa * rax) * ny;
+            } else {
+                error = length - restLength;
+            }
+            const float impulse = error / mass;
+            add(a.table, velocity ? "vx" : "x", impulse * nx * a.inverseMass);
+            add(a.table, velocity ? "vy" : "y", impulse * ny * a.inverseMass);
+            add(a.table, velocity ? "rotateVel" : "ang", impulse * crossA * a.inverseInertia);
+            add(b.table, velocity ? "vx" : "x", -impulse * nx * b.inverseMass);
+            add(b.table, velocity ? "vy" : "y", -impulse * ny * b.inverseMass);
+            add(b.table, velocity ? "rotateVel" : "ang", -impulse * crossB * b.inverseInertia);
+            return;
+        }
         float dx, dy;
         if (velocity) {
             const float wa = fieldFloat(a.table, &machine, "rotateVel", 0), wb = fieldFloat(b.table, &machine, "rotateVel", 0);
@@ -11767,9 +12342,11 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         for (int iteration = 0; iteration < 12; ++iteration)
             for (const auto& joint : joints) solve(joint, true);
         for (const auto& body : bodies) {
-            if (body.inverseMass == 0) continue;
-            add(body.table, "x", fieldFloat(body.table, &machine, "vx", 0) * dtMs / steps);
-            add(body.table, "y", fieldFloat(body.table, &machine, "vy", 0) * dtMs / steps);
+            if (body.inverseMass == 0 && !(body.worldPinned && body.inverseInertia > 0)) continue;
+            if (body.inverseMass > 0) {
+                add(body.table, "x", fieldFloat(body.table, &machine, "vx", 0) * dtMs / steps);
+                add(body.table, "y", fieldFloat(body.table, &machine, "vy", 0) * dtMs / steps);
+            }
             const float max = fieldFloat(body.table, &machine, "maxRotateSpeed", 1);
             add(body.table, "ang", std::clamp(fieldFloat(body.table, &machine, "rotateVel", 0), -max, max) * dtMs / steps);
         }
@@ -13000,6 +13577,7 @@ int runHostSelfTests(const char* only) {
         return 1;
     }
     gmMachine machine;
+    resetGeometryIndex();
     machine.SetDebugMode(true);
     machine.RegisterLibraryFunction("PHYSICSSHAPECOLLECTIONDEF", gm_shapeDef);
     machine.RegisterLibraryFunction("MATRIX4", gm_createMatrix);
@@ -16103,10 +16681,24 @@ int runHostSelfTests(const char* only) {
             global __ss_all = { player, floor };
             global ray = {};
             assert(!Physics.raycastOne({x=-0.5,y=0.5}, {x=-0.502,y=0.5}, false, false, ray, null, 1));
+            local rayMoverCategory = moverBody.getCollisionCategory();
+            local rayMoverMask = moverBody.getCategoriesToCollideWith();
+            moverBody.setCollisionCategory(1);
+            moverBody.setCategoriesToCollideWith(-1);
+            // Arguments 6/7 are the ray's own category and mask, filtered both ways.
+            assert(Physics.raycastOne({x=0.0,y=2.0}, {x=0.0,y=-2.0}, false, false, ray, null, 1));
+            assert(ray.entity.getObjectID() == shell.getObjectID());
+            moverBody.setCategoriesToCollideWith(-2);
             assert(Physics.raycastOne({x=0.0,y=2.0}, {x=0.0,y=-2.0}, false, false, ray, null, 1));
             assert(ray.entity.configureData.posY == -1.0);
-            assert(Physics.raycastOne({x=0.0,y=2.0}, {x=0.0,y=-2.0}, false, false, ray, null, 0, 1));
+            moverBody.setCategoriesToCollideWith(-1);
+            assert(Physics.raycastOne({x=0.0,y=2.0}, {x=0.0,y=-2.0}, false, false, ray, null, null, 1));
             assert(ray.entity.getObjectID() == shell.getObjectID());
+            assert(Physics.raycastOne({x=0.0,y=2.0}, {x=0.0,y=-2.0}, false, false, ray, null, null, -2));
+            assert(ray.entity.configureData.posY == -1.0);
+            assert(!Physics.raycastOne({x=0.0,y=2.0}, {x=0.0,y=-2.0}, false, false, ray, null, 0));
+            moverBody.setCollisionCategory(rayMoverCategory);
+            moverBody.setCategoriesToCollideWith(rayMoverMask);
         )")) return 1;
         auto* nearPhysics = root("nearPhysics");
         auto* farPhysics = root("farPhysics");
@@ -16154,8 +16746,23 @@ int runHostSelfTests(const char* only) {
             assert(!Physics.raycast({x=0,y=5},{x=10,y=5},false,false).isValid());
             assert(Physics.raycast(rayStart,rayEnd,false,true).get()==sensorProp);
             assert(Physics.raycast(rayStart,rayEnd,false,false,null,{nearBody,size=1}).get()==farProp);
-            assert(Physics.raycast(rayStart,rayEnd,false,false,null,null,4).get()==farProp);
-            assert(Physics.raycast(rayStart,rayEnd,false,false,null,null,0,4).get()==nearProp);
+            assert(Physics.raycast(rayStart,rayEnd,false,false,null,null,null,-5).get()==farProp);
+            assert(Physics.raycast(rayStart,rayEnd,false,false,null,null,null,4).get()==nearProp);
+            nearBody.setCategoriesToCollideWith(-3);
+            assert(Physics.raycast(rayStart,rayEnd,false,false,null,null,2).get()==farProp);
+            nearBody.setCategoriesToCollideWith(-1);
+            assert(Physics.raycast(rayStart,rayEnd,false,false,null,null,2).get()==nearProp);
+            assert(!Physics.raycast(rayStart,rayEnd,false,false,null,null,0).isValid());
+            local velRef=nearBody.getVelRef();
+            velRef->y=velRef.y-2.0;
+            assert(nearBody.getVel().y==-2.0 && nearBody.getVelRef()==velRef);
+            nearBody.setVel({x=0,y=0});
+            assert(velRef.y==-2.0 && nearBody.getVelRef().y==0);
+            local posRef=nearPhysics.getPosRef();
+            assert(posRef.x==3);
+            posRef.x=4;
+            assert(nearBody.getPos().x==4);
+            posRef.x=3;
             assert(Physics.raycast({x=3,y=0},rayEnd,false,false).get()==farProp);
             assert(Physics.raycast({x=3,y=0},rayEnd,true,false,ray).get()==nearProp && ray.lambda==0);
             assert(farPhysics.raycast(rayStart,rayEnd,ray) && ray.lambda>0.549 && ray.lambda<0.551);
@@ -21072,6 +21679,7 @@ int main(int argc, char** argv) {
     gmMachine::s_printCallback = printCallback;
     gmMachine::s_machineCallback = machineCallback;
     gmMachine machine;
+    resetGeometryIndex();
     g_machine = &machine;
     machine.SetDebugMode(true);
     machine.GetGC()->SetWorkPerIncrement(65536);
@@ -21190,6 +21798,8 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("OnlineCoodrinator_isOnline", gm_coodrinatorIsOnline);
     registerOfflineServices(machine);
     machine.RegisterLibraryFunction("TRIANGLELFO", gm_triangleLfo);
+    machine.RegisterLibraryFunction("SAWLFO", gm_sawLfo);
+    machine.RegisterLibraryFunction("PULSELFO", gm_pulseLfo);
     machine.RegisterLibraryFunction("COLOUR", gm_colour);
     machine.RegisterLibraryFunction("GAME_IsEffectOn", gm_effectOn);
     machine.RegisterLibraryFunction("load", gm_colourLoad, "ColourManager");
@@ -21364,6 +21974,7 @@ int main(int argc, char** argv) {
     machine.GetGlobals()->Set(&machine, "ALL_COLLISION_CATEGORIES", gmVariable(-1));
     machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_PIN", gmVariable(0));
     machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_REVOLUTE", gmVariable(1));
+    machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_DISTANCE", gmVariable(kDistanceJointType));
     machine.RegisterLibraryFunction("runProcess", gm_runProcess, "GameSystem");
     machine.RegisterLibraryFunction("getProcess", gm_getProcess, "GameSystem");
     machine.RegisterLibraryFunction("vector2D", gm_vector2D);
@@ -21783,6 +22394,20 @@ int main(int argc, char** argv) {
             }
             if (carTest) checkCarGameplay(machine, ran, campaignFailures);
             if (pixeljamTest) checkPixeljamGameplay(machine, ran, campaignFailures);
+            if (const char* dbg = std::getenv("SS_DEBUG_GM")) { // TEMPDEBUG
+                static std::string dbgText; static int dbgKeys = 0;
+                if (dbgText.empty()) { std::ifstream f(dbg); dbgText.assign(std::istreambuf_iterator<char>(f), {}); }
+                machine.GetGlobals()->Set(&machine, "__dbgFrame", gmVariable(ran));
+                machine.ExecuteString(dbgText.c_str(), nullptr, true, "dbg.gm");
+                dumpLog(machine);
+                const int keys = (int)fieldFloat(machine.GetGlobals(), &machine, "__dbgKeys", 0);
+                if (keys != dbgKeys) {
+                    hostKey(SDL_SCANCODE_RIGHT, keys & 1); hostKey(SDL_SCANCODE_LEFT, keys & 2);
+                    hostKey(SDL_SCANCODE_UP, keys & 4); hostKey(SDL_SCANCODE_DOWN, keys & 8);
+                    hostKey(SDL_SCANCODE_X, keys & 16); hostKey(SDL_SCANCODE_Z, keys & 32);
+                    dbgKeys = keys;
+                }
+            }
             profile.mark(2);
             if (presentFrame) {
                 // Draw before update so update can clear loadingScreen after it was rendered this frame.

@@ -332,6 +332,24 @@ normal-ground outlines; that path is not yet replicated.
 Our frames remain slightly brighter than RPCS3 (sky 96 versus 87), roughly gamma
 1.1 on greys. Cause unknown (RPCS3 output or a PS3 overlay); not yet addressed.
 
+## LFO natives, body registry and collision broadphase
+
+Retail `TRIANGLELFO`, `SAWLFO` and `PULSELFO` (EBOOT 0x18810-0x19950, bindings
+at 0x40f540) share min/max range, rate `2/period`, contour shaping and
+`setPhase`/`setRandomPhase`; SpiderWalker needs `PULSELFO`. Every `createBody`
+body is now registered for `PHYSICSBODY_GetBodyByID`/`getObjectID` with the
+same counter as contact grounds (Chain2 `positionLinks` needs this).
+
+Per-entity physics geometry (`HostGround` plus conservative bounds of every
+shape, including sensors and terrain polygons) is cached in
+`EntityGeometryIndex`. The bundled engine's `gmTableObject` watch hook
+(`s_watchHook`, invoked on every stamp change and on destruction) invalidates
+an entry when any table it was derived from changes; never bypass `Touch()`
+when adding table mutations. `getCollidingEntities` queries an 8-unit grid of
+those bounds instead of testing every level entity (colinFactory's three-saw
+room: scripts 80 ms to 2 ms per frame). Replayed contact snapshots skip culling.
+Remaining physics cost (~6.5 ms there) is the motion step's per-entity loops.
+
 ## Reported initialization exceptions
 
 `SYSTEM_IsBeta` was missing at `Platformer/MainMenu5PS3/MainMenu5PS3.gm:65`.
