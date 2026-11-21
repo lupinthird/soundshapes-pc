@@ -14,6 +14,7 @@
 #include "gmThread.h"
 #include "gmMachine.h"
 #include "gmHelpers.h"
+#include <cctype>
 
 
 //
@@ -126,13 +127,13 @@ static int GM_CDECL gmfStringMid(gmThread * a_thread)
   {
     count = 0;
   }
-  if (first + count > length)
-  {
-    count = length - first;
-  }
   if (first > length)
   {
-    count = 0;
+    first = length;
+  }
+  if (count > length - first)
+  {
+    count = length - first;
   }
 
   char * buffer = (char *) alloca(count + 1);
@@ -226,7 +227,8 @@ static int GM_CDECL gmfStringLower(gmThread * a_thread)
   char * buffer = (char *) alloca(length + 1);
   memcpy(buffer, str, length + 1);
 
-  strlwr(buffer);
+  for (int i = 0; i < length; ++i)
+    buffer[i] = (char) std::tolower((unsigned char) buffer[i]);
 
   a_thread->PushNewString(buffer, length);
 
@@ -247,7 +249,8 @@ static int GM_CDECL gmfStringUpper(gmThread * a_thread)
   char * buffer = (char *) alloca(length + 1);
   memcpy(buffer, str, length + 1);
   
-  strupr(buffer);
+  for (int i = 0; i < length; ++i)
+    buffer[i] = (char) std::toupper((unsigned char) buffer[i]);
 
   a_thread->PushNewString(buffer, length);
 

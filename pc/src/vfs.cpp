@@ -68,7 +68,8 @@ std::optional<std::filesystem::path> directoryFile(const std::string& root, cons
 
 bool inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>& out) {
     if (size < 2) return false;
-    if (!(data[0] == 0x78 && (data[1] == 0x01 || data[1] == 0x9c || data[1] == 0xda || data[1] == 0x5e)))
+    if ((data[0] & 15) != 8 || (data[0] >> 4) > 7 ||
+        ((unsigned)data[0] * 256 + data[1]) % 31 != 0)
         return false;
     z_stream strm{};
     strm.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(data));
@@ -165,6 +166,30 @@ bool Vfs::mountDirectory(const std::string& dir) {
     return true;
 }
 
+bool Vfs::mountCommunityLevels(const std::string& dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return false;
+    communityDirectory_ = dir;
+    return true;
+}
+
+std::optional<std::string> Vfs::communityFilename(std::string_view path) const {
+    constexpr std::string_view prefix = "__community_levels/";
+    if (communityDirectory_.empty() || !path.starts_with(prefix)) return std::nullopt;
+    std::string name(path.substr(prefix.size()));
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('/') != std::string::npos || name.find('\\') != std::string::npos)
+        return std::nullopt;
+    const std::string lower = lowerCopy(name);
+    if (lower.ends_with(".json.z")) {
+        name.resize(name.size() - 7);
+        if (name.empty() || name == "." || name == "..") return std::nullopt;
+        return name + ".ZSN";
+    }
+    if (lower.ends_with(".jef") || lower.ends_with(".png")) return name;
+    return std::nullopt;
+}
+
 bool Vfs::mountAssets(const std::string& base, const std::vector<std::string>& patches,
                       const std::vector<std::string>& directories, bool discoverPatch, std::string& error) {
     Vfs mounted;
@@ -235,6 +260,13 @@ std::optional<std::vector<uint8_t>> Vfs::readEntry(const Archive& archive, size_
 
 bool Vfs::exists(std::string_view path) const {
     const std::string norm = normalize(path);
+    if (!communityDirectory_.empty() && norm.starts_with("__community_levels/")) {
+        const auto name = communityFilename(norm);
+        if (!name) return false;
+        const auto file = directoryFile(communityDirectory_, *name);
+        std::error_code ec;
+        return file && std::filesystem::is_regular_file(*file, ec);
+    }
     for (auto dir = directories_.rbegin(); dir != directories_.rend(); ++dir) {
         const auto file = directoryFile(*dir, norm);
         if (file) {
@@ -250,6 +282,18 @@ bool Vfs::exists(std::string_view path) const {
 
 std::optional<std::vector<uint8_t>> Vfs::read(std::string_view path) const {
     const std::string norm = normalize(path);
+    if (!communityDirectory_.empty() && norm.starts_with("__community_levels/")) {
+        const auto name = communityFilename(norm);
+        if (!name) return std::nullopt;
+        const auto file = directoryFile(communityDirectory_, *name);
+        if (!file) return std::nullopt;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(*file, ec)) return std::nullopt;
+        std::ifstream in(*file, std::ios::binary);
+        if (!in) return std::nullopt;
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+        return in.bad() ? std::nullopt : std::optional(std::move(bytes));
+    }
     for (auto dir = directories_.rbegin(); dir != directories_.rend(); ++dir) {
         const auto file = directoryFile(*dir, norm);
         if (!file) continue;
@@ -271,7 +315,11 @@ std::optional<std::vector<uint8_t>> Vfs::read(std::string_view path) const {
 std::optional<std::string> Vfs::readText(std::string_view path) const {
     auto b = read(path);
     if (!b) return std::nullopt;
-    if (lowerCopy(path).ends_with(".z") && b->size() >= 2 && (*b)[0] == 0x78) {
+    const std::string norm = normalize(path);
+    const bool community = !communityDirectory_.empty() &&
+                           norm.starts_with("__community_levels/") &&
+                           lowerCopy(norm).ends_with(".json.z");
+    if (community || (lowerCopy(path).ends_with(".z") && b->size() >= 2 && (*b)[0] == 0x78)) {
         std::vector<uint8_t> inflated;
         if (!inflateZlib(b->data(), b->size(), inflated)) return std::nullopt;
         b = std::move(inflated);

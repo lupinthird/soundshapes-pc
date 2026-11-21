@@ -12,6 +12,7 @@ class Vfs {
 public:
     bool mountPsarc(const std::string& path);
     bool mountDirectory(const std::string& dir);
+    bool mountCommunityLevels(const std::string& dir);
     bool mountAssets(const std::string& base, const std::vector<std::string>& patches,
                      const std::vector<std::string>& directories, bool discoverPatch, std::string& error);
 
@@ -38,7 +39,9 @@ private:
     };
 
     static std::optional<std::vector<uint8_t>> readEntry(const Archive& archive, size_t index);
+    std::optional<std::string> communityFilename(std::string_view path) const;
 
     std::vector<Archive> archives_;
     std::vector<std::string> directories_;
+    std::string communityDirectory_;
 };

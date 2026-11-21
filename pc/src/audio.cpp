@@ -187,16 +187,19 @@ int AudioMixer::play(std::shared_ptr<const Sample> sample, double note, float vo
     c.pan = pan;
     if (std::isfinite(gateMs) && gateMs > 0)
         c.gateFrames = (int64_t)std::ceil(gateMs * outRate_ / 1000.0);
-    tracked_[c.id] = Tracked{std::move(sample)};
+    tracked_[c.id] = Tracked{std::move(sample), true, false, volume};
     send(c);
     return c.id;
 }
 
 void AudioMixer::setVolume(int id, float volume) {
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found != tracked_.end() && found->second.alive) found->second.volume = volume;
     Command c; c.op = Op::Volume; c.id = id; c.volume = volume; send(c);
 }
 void AudioMixer::setPan(int id, float pan) {
-    Command c; c.op = Op::Pan; c.id = id; c.pan = pan; send(c);
+    Command c; c.op = Op::Pan; c.id = id; c.pan = std::clamp(pan, -1.0f, 1.0f); send(c);
 }
 void AudioMixer::setPitch(int id, double note) {
     Command c; c.op = Op::Pitch; c.id = id; c.value = std::pow(2.0, (note - 60.0) / 12.0); send(c);
@@ -221,6 +224,20 @@ bool AudioMixer::alive(int id) {
     reclaim();
     auto found = tracked_.find(id);
     return found != tracked_.end() && found->second.alive;
+}
+
+int AudioMixer::voiceLength(int id) const {
+    reclaim();
+    const auto found = tracked_.find(id);
+    if (found == tracked_.end() || !found->second.alive || found->second.sample->rate <= 0) return 0;
+    const auto& sample = *found->second.sample;
+    return (int)((uint64_t)sample.mono.size() * 1000 / (unsigned)sample.rate);
+}
+
+float AudioMixer::voiceVolume(int id) const {
+    reclaim();
+    const auto found = tracked_.find(id);
+    return found == tracked_.end() || !found->second.alive || masterMirror_ <= 0 ? 0 : found->second.volume;
 }
 
 std::vector<int> AudioMixer::activeVoices() const {
