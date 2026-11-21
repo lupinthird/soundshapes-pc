@@ -9,12 +9,12 @@ SYS_LIB_DIRS := -L/usr/lib64 -L/usr/lib
 PKG_LIBS := $(shell pkg-config --libs sdl3 libpng 2>/dev/null)
 PKG_CFLAGS := $(shell pkg-config --cflags sdl3 libpng 2>/dev/null)
 GM_ROOT := ../gamemonkeyengine_win/gmsrc/src
-GM_CXXFLAGS := -std=c++14 -fpermissive -O2 -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm
+GM_CXXFLAGS := -std=c++14 -fpermissive -O2 -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds
 
 SRCS = src/main.cpp src/vfs.cpp src/gm.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/host.cpp
 OBJS = $(SRCS:.cpp=.o)
 
-.PHONY: all clean gm_run libgm psarc_extract
+.PHONY: all clean gm_run libgm psarc_extract audio_contract_test entity_audio_contract_test physics_contract_test sequencer_contract_test alarm_contract_test string_contract_test animation_contract_test draw_contract_test colour_contract_test math_contract_test tick_contract_test entity_manager_contract_test community_levels_contract_test
 
 all: soundshapes
 
@@ -39,13 +39,17 @@ build/libgm.a:
 	  o=build/gm/$$(basename $$f .cpp).o; \
 	  $(CXX) $(GM_CXXFLAGS) -c -o $$o $$f || exit 1; \
 	done
+	@for f in $(GM_ROOT)/binds/gmStringLib.cpp $(GM_ROOT)/binds/gmMathLib.cpp $(GM_ROOT)/binds/gmHelpers.cpp; do \
+	  o=build/gm/$$(basename $$f .cpp).o; \
+	  $(CXX) $(GM_CXXFLAGS) -c -o $$o $$f || exit 1; \
+	done
 	ar rcs $@ build/gm/*.o
 
 gm_run: build/gm_run
 
 build/gm_run: libgm src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -Isrc \
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
 	  -o $@ src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
 	  $(SYS_LIB_DIRS) $(LDFLAGS)
 
@@ -54,3 +58,123 @@ psarc_extract: build/psarc_extract
 build/psarc_extract: src/psarc_extract.cpp src/vfs.cpp src/vfs.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ src/psarc_extract.cpp src/vfs.cpp -lz
+
+community_levels_contract_test: build/community_levels_contract_test
+	./build/community_levels_contract_test
+
+build/community_levels_contract_test: tests/community_levels_contract.cpp src/vfs.cpp src/vfs.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -Isrc -o $@ tests/community_levels_contract.cpp src/vfs.cpp -lz
+
+build/community_level_parser_contract_test: libgm tests/community_level_parser_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/community_level_parser_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+audio_contract_test: build/audio_contract_test
+	./build/audio_contract_test
+
+build/audio_contract_test: tests/audio_contract.cpp src/audio.cpp src/audio.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/audio_contract.cpp src/audio.cpp \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+entity_audio_contract_test: build/entity_audio_contract_test
+	./build/entity_audio_contract_test
+
+build/entity_audio_contract_test: libgm tests/entity_audio_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/entity_audio_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+physics_contract_test: build/physics_contract_test
+	./build/physics_contract_test
+
+animation_contract_test: build/animation_contract_test
+	./build/animation_contract_test
+
+draw_contract_test: build/draw_contract_test
+	./build/draw_contract_test
+
+colour_contract_test: build/colour_contract_test
+	./build/colour_contract_test
+
+build/colour_contract_test: libgm tests/colour_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/colour_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+math_contract_test: build/math_contract_test
+	./build/math_contract_test
+
+tick_contract_test: build/tick_contract_test
+	./build/tick_contract_test
+
+entity_manager_contract_test: build/entity_manager_contract_test
+	./build/entity_manager_contract_test
+
+build/entity_manager_contract_test: libgm tests/entity_manager_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/entity_manager_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+build/tick_contract_test: libgm tests/tick_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/tick_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+build/math_contract_test: libgm tests/math_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/math_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+build/draw_contract_test: libgm tests/draw_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/draw_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+build/animation_contract_test: libgm tests/animation_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/animation_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+build/physics_contract_test: libgm tests/physics_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/physics_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+sequencer_contract_test: build/sequencer_contract_test
+	./build/sequencer_contract_test
+
+build/sequencer_contract_test: libgm tests/sequencer_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/sequencer_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+alarm_contract_test: build/alarm_contract_test
+	./build/alarm_contract_test
+
+build/alarm_contract_test: libgm tests/alarm_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/alarm_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+string_contract_test: build/string_contract_test
+	./build/string_contract_test
+
+build/string_contract_test: libgm tests/string_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/string_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)

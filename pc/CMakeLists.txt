@@ -48,7 +48,8 @@ set(GM_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../gamemonkeyengine_win/gmsrc/src)
 file(GLOB GM_SOURCES ${GM_ROOT}/gm/*.cpp)
 list(REMOVE_ITEM GM_SOURCES ${GM_ROOT}/gm/gmDebugger.cpp)
 
-add_library(gm STATIC ${GM_SOURCES})
+add_library(gm STATIC ${GM_SOURCES} ${GM_ROOT}/binds/gmStringLib.cpp ${GM_ROOT}/binds/gmMathLib.cpp
+  ${GM_ROOT}/binds/gmHelpers.cpp)
 set_target_properties(gm PROPERTIES
   CXX_STANDARD 14
   CXX_STANDARD_REQUIRED ON
@@ -57,6 +58,7 @@ set_target_properties(gm PROPERTIES
 target_include_directories(gm PUBLIC
   ${GM_ROOT}/platform/linux64
   ${GM_ROOT}/gm
+  ${GM_ROOT}/binds
 )
 # Generated gmParser.cpp stores small integers in a pointer-typed bison slot
 # and casts them back. g++ rejects that cast; MSVC accepts it.

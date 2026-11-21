@@ -87,6 +87,8 @@ public:
     void stop(int id);
     void stopAll();
     bool alive(int id);
+    int voiceLength(int id) const;
+    float voiceVolume(int id) const;
     std::vector<int> activeVoices() const;
     bool isPaused(int id) const;
     void setMaster(float volume);
@@ -110,6 +112,7 @@ private:
         std::shared_ptr<const Sample> sample;
         bool alive = true;
         bool paused = false;
+        float volume = 1;
     };
 
     void send(const Command& command);
