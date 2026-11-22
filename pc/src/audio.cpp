@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <cstring>
+#include <limits>
+#include <numbers>
 
 namespace {
 
@@ -25,6 +28,108 @@ const double kVagF[5][2] = {
     {98.0 / 64.0, -55.0 / 64.0},
     {122.0 / 64.0, -60.0 / 64.0},
 };
+
+void slickerFFT(std::array<std::complex<double>, 2048>& values, bool inverse) {
+    for (size_t i = 1, j = 0; i < values.size(); ++i) {
+        size_t bit = values.size() / 2;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(values[i], values[j]);
+    }
+    for (size_t width = 2; width <= values.size(); width *= 2) {
+        const auto step = std::polar(1.0, (inverse ? 2 : -2) * std::numbers::pi / width);
+        for (size_t begin = 0; begin < values.size(); begin += width) {
+            std::complex<double> phase = 1;
+            for (size_t i = 0; i < width / 2; ++i, phase *= step) {
+                const auto a = values[begin + i];
+                const auto b = values[begin + i + width / 2] * phase;
+                values[begin + i] = a + b;
+                values[begin + i + width / 2] = a - b;
+            }
+        }
+    }
+    if (inverse) for (auto& value : values) value /= values.size();
+}
+
+// Offline phase-vocoder fallback, not a bit-exact implementation of retail Dirac.
+Sample prepareSlicker(const Sample& source, double noteOffset, double timeFactor, uint32_t positionMs) {
+    Sample output;
+    output.rate = 48000;
+    const double pitch = std::pow(2.0, noteOffset / 12.0);
+    const double outputFrames = source.mono.size() * (48000.0 / source.rate) * timeFactor;
+    const double inputFrames = source.mono.size() * (48000.0 / source.rate) / pitch;
+    // Bound offline working memory; the PS3 uses a streaming SPU implementation.
+    constexpr double maxFrames = 48000 * 120;
+    if (source.rate <= 0 || source.mono.empty() || !std::isfinite(pitch) || pitch <= 0 ||
+        !std::isfinite(timeFactor) || timeFactor <= 0 ||
+        !std::isfinite(outputFrames) || outputFrames < 1 || outputFrames > maxFrames ||
+        !std::isfinite(inputFrames) || inputFrames < 1 || inputFrames > maxFrames) return output;
+    const uint64_t lengthMs = source.mono.size() * 1000ULL / source.rate;
+    if (!lengthMs) return output;
+    const size_t start = (size_t)((positionMs % lengthMs) * source.rate * 0.001f);
+    const size_t inputSize = (size_t)std::llround(inputFrames);
+    std::vector<float> input(inputSize);
+    const double speed = pitch * source.rate / 48000.0;
+    for (size_t i = 0; i < input.size(); ++i) {
+        const double position = std::fmod(start + i * speed, (double)source.mono.size());
+        const size_t first = (size_t)position;
+        const size_t second = (first + 1) % source.mono.size();
+        input[i] = source.mono[first] + (source.mono[second] - source.mono[first]) * (position - first);
+    }
+    output.mono.resize((size_t)std::llround(outputFrames));
+    const double stretch = (double)output.mono.size() / input.size();
+    if (std::abs(stretch - 1) < 1e-12) {
+        output.mono = std::move(input);
+        return output;
+    }
+    constexpr size_t windowSize = 2048;
+    const size_t hop = (size_t)std::max(1.0, std::min(256.0, 256.0 / stretch));
+    std::array<double, windowSize> window{};
+    std::array<double, windowSize / 2 + 1> previous{}, phase{};
+    std::array<std::complex<double>, windowSize> spectrum{};
+    std::vector<double> sum(output.mono.size()), weights(output.mono.size());
+    for (size_t i = 0; i < windowSize; ++i)
+        window[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / windowSize);
+    const double synthesisHop = hop * stretch;
+    if ((output.mono.size() + windowSize / 2) / synthesisHop > 90000) {
+        output.mono.clear();
+        return output;
+    }
+    for (size_t frame = 0; frame * synthesisHop < output.mono.size() + windowSize / 2; ++frame) {
+        for (size_t i = 0; i < windowSize; ++i) {
+            const int64_t index = (int64_t)(frame * hop + i) - (int64_t)windowSize / 2;
+            const int64_t length = (int64_t)input.size();
+            const int64_t wrapped = (index % length + length) % length;
+            spectrum[i] = input[(size_t)wrapped] * window[i];
+        }
+        slickerFFT(spectrum, false);
+        for (size_t bin = 0; bin <= windowSize / 2; ++bin) {
+            const double angle = std::arg(spectrum[bin]);
+            const double omega = 2 * std::numbers::pi * bin / windowSize;
+            if (frame == 0) phase[bin] = angle;
+            else phase[bin] += (omega + std::remainder(angle - previous[bin] - omega * hop,
+                                                       2 * std::numbers::pi) / hop) * synthesisHop;
+            previous[bin] = angle;
+            spectrum[bin] = std::polar(std::abs(spectrum[bin]), phase[bin]);
+            if (bin > 0 && bin < windowSize / 2) spectrum[windowSize - bin] = std::conj(spectrum[bin]);
+        }
+        slickerFFT(spectrum, true);
+        for (size_t i = 0; i < windowSize; ++i) {
+            const double position = frame * synthesisHop + i - windowSize / 2.0;
+            const int64_t index = (int64_t)std::floor(position);
+            const double fraction = position - index;
+            for (int j = 0; j < 2; ++j) {
+                if (index + j < 0 || (uint64_t)(index + j) >= sum.size()) continue;
+                const double weight = j ? fraction : 1 - fraction;
+                sum[(size_t)(index + j)] += spectrum[i].real() * window[i] * weight;
+                weights[(size_t)(index + j)] += window[i] * window[i] * weight;
+            }
+        }
+    }
+    for (size_t i = 0; i < output.mono.size(); ++i)
+        output.mono[i] = weights[i] > 1e-8 ? (float)(sum[i] / weights[i]) : 0;
+    return output;
+}
 
 Sample decodeWav(const uint8_t* data, size_t size) {
     Sample s;
@@ -170,8 +275,11 @@ void AudioMixer::send(const Command& command) {
 }
 
 void AudioMixer::reclaim() const {
-    int id = 0;
-    while (const_cast<SpscRing<int, kMaxVoices * 2>&>(retired_).pop(id)) tracked_.erase(id);
+    Retirement retired;
+    while (const_cast<SpscRing<Retirement, kMaxVoices * 2>&>(retired_).pop(retired)) {
+        const auto found = tracked_.find(retired.id);
+        if (found != tracked_.end() && found->second.generation == retired.generation) tracked_.erase(found);
+    }
 }
 
 int AudioMixer::play(std::shared_ptr<const Sample> sample, double note, float volume, float pan, double gateMs) {
@@ -187,22 +295,174 @@ int AudioMixer::play(std::shared_ptr<const Sample> sample, double note, float vo
     c.pan = pan;
     if (std::isfinite(gateMs) && gateMs > 0)
         c.gateFrames = (int64_t)std::ceil(gateMs * outRate_ / 1000.0);
-    tracked_[c.id] = Tracked{std::move(sample), true, false, volume};
+    const double pitch = std::pow(2.0, (note - 60.0) / 12.0);
+    Tracked tracked;
+    tracked.sample = std::move(sample);
+    tracked.volume = tracked.outputVolume = volume;
+    tracked.pitch = pitch;
+    tracked_[c.id] = std::move(tracked);
     send(c);
     return c.id;
+}
+
+int AudioMixer::spawnSlicker(std::shared_ptr<const Sample> sample, double gateMs, double noteOffset,
+                           double timeFactor, uint32_t positionMs) {
+    reclaim();
+    if (!sample || tracked_.size() >= kMaxVoices || slickerVoices() >= (int)kMaxSlickers ||
+        !std::isfinite(gateMs) ||
+        gateMs <= 0 || gateMs * 1000 > std::numeric_limits<int>::max()) return 0;
+    auto prepared = std::make_shared<const Sample>(prepareSlicker(*sample, noteOffset, timeFactor, positionMs));
+    if (prepared->mono.empty()) return 0;
+    const int id = nextId_++;
+    Tracked voice;
+    voice.sample = std::move(prepared);
+    voice.slicker = voice.prepared = true;
+    voice.volume = voice.outputVolume = 0;
+    voice.virtualFrames = std::trunc((float)gateMs * 48000.0f);
+    if (voice.virtualFrames <= 0) return 0;
+    tracked_[id] = std::move(voice);
+    return id;
+}
+
+int AudioMixer::slickerVoices() const {
+    reclaim();
+    int count = 0;
+    for (const auto& [id, voice] : tracked_)
+        if (voice.alive && voice.slicker) ++count;
+    return count;
+}
+
+int AudioMixer::playSlicker(int id, double gateMs, float pan, float volume) {
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found == tracked_.end() || !found->second.alive || !found->second.slicker ||
+        !std::isfinite(gateMs) || !std::isfinite(pan) || !std::isfinite(volume)) return 0;
+    Tracked& voice = found->second;
+    voice.prepared = voice.paused = false;
+    voice.volume = voice.outputVolume = std::max(0.0f, volume);
+    voice.pitch = 1;
+    voice.bending = false;
+    voice.fadeFactor = 1;
+    voice.fadeDurationMs = -1;
+    Command command;
+    command.op = Op::Play;
+    command.id = id;
+    command.generation = ++voice.generation;
+    command.sample = voice.sample.get();
+    command.value = 1;
+    command.volume = voice.volume;
+    command.pan = std::clamp(pan, -1.0f, 1.0f);
+    command.virtualFrames = voice.virtualFrames;
+    if (gateMs > 0 && gateMs < (double)std::numeric_limits<int64_t>::max() / outRate_ * 1000)
+        command.gateFrames = (int64_t)std::ceil(gateMs * outRate_ / 1000);
+    send(command);
+    return id;
 }
 
 void AudioMixer::setVolume(int id, float volume) {
     reclaim();
     auto found = tracked_.find(id);
-    if (found != tracked_.end() && found->second.alive) found->second.volume = volume;
+    if (found != tracked_.end() && found->second.alive)
+        found->second.volume = found->second.outputVolume = volume;
     Command c; c.op = Op::Volume; c.id = id; c.volume = volume; send(c);
 }
 void AudioMixer::setPan(int id, float pan) {
     Command c; c.op = Op::Pan; c.id = id; c.pan = std::clamp(pan, -1.0f, 1.0f); send(c);
 }
 void AudioMixer::setPitch(int id, double note) {
-    Command c; c.op = Op::Pitch; c.id = id; c.value = std::pow(2.0, (note - 60.0) / 12.0); send(c);
+    const double pitch = std::pow(2.0, (note - 60.0) / 12.0);
+    if (!std::isfinite(pitch)) return;
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found != tracked_.end() && found->second.alive) found->second.pitch = pitch;
+    Command c; c.op = Op::Pitch; c.id = id; c.value = pitch; send(c);
+}
+void AudioMixer::setPitchBend(int id, double note, float durationMs) {
+    const double target = std::pow(2.0, (note - 60.0) / 12.0);
+    if (!std::isfinite(target) || !std::isfinite(durationMs)) return;
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found == tracked_.end() || !found->second.alive) return;
+    Tracked& voice = found->second;
+    voice.bendTarget = target;
+    const double difference = target - voice.pitch;
+    voice.bendSlope = durationMs == 0 ?
+        (difference == 0 ? std::numeric_limits<double>::quiet_NaN() :
+         std::copysign(std::numeric_limits<double>::infinity(), difference)) :
+        difference / durationMs;
+    voice.bending = true;
+}
+void AudioMixer::setSpeed(int id, double speed, float durationMs) {
+    if (!std::isfinite(speed) || !std::isfinite(durationMs) || speed <= 0.01) return;
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found == tracked_.end() || !found->second.alive) return;
+    Tracked& voice = found->second;
+    if (durationMs == 0) {
+        voice.pitch = speed;
+        Command command; command.op = Op::Pitch; command.id = id; command.value = speed; send(command);
+    } else {
+        voice.bendTarget = speed;
+        voice.bendSlope = (speed - voice.pitch) / durationMs;
+        voice.bending = true;
+    }
+}
+float AudioMixer::voiceSpeed(int id) const {
+    reclaim();
+    const auto found = tracked_.find(id);
+    return found == tracked_.end() || !found->second.alive ? 0.0f : (float)found->second.pitch;
+}
+void AudioMixer::updatePitchBends(float dtMs) {
+    if (!std::isfinite(dtMs) || dtMs <= 0) return;
+    reclaim();
+    for (auto it = tracked_.begin(); it != tracked_.end();) {
+        if (it->second.prepared && (it->second.preparationMs -= dtMs) <= 0) it = tracked_.erase(it);
+        else ++it;
+    }
+    std::array<Command, kMaxVoices> changes{};
+    size_t count = 0;
+    for (auto& [id, voice] : tracked_) {
+        if (!voice.alive || !voice.bending || voice.bendSlope == 0) continue;
+        const double step = voice.bendSlope * dtMs;
+        const double remaining = voice.bendTarget - voice.pitch;
+        voice.pitch = !(std::abs(step) < std::abs(remaining)) ? voice.bendTarget : voice.pitch + step;
+        if (!std::isfinite(voice.pitch)) continue;
+        Command& command = changes[count++];
+        command.op = Op::Pitch;
+        command.id = id;
+        command.value = std::max(voice.pitch, 0.0);
+    }
+    for (size_t i = 0; i < count; ++i) send(changes[i]);
+}
+void AudioMixer::fadeOut(int id, float durationMs) {
+    if (!std::isfinite(durationMs)) return;
+    reclaim();
+    auto found = tracked_.find(id);
+    if (found == tracked_.end() || !found->second.alive) return;
+    found->second.fadeFactor = 1;
+    found->second.fadeDurationMs = durationMs;
+}
+void AudioMixer::updateFades(float dtMs) {
+    if (!std::isfinite(dtMs) || dtMs <= 0) return;
+    reclaim();
+    std::array<Command, kMaxVoices> changes{};
+    size_t count = 0;
+    for (auto& [id, voice] : tracked_) {
+        if (!voice.alive || voice.fadeDurationMs < 0) continue;
+        Command& command = changes[count++];
+        command.id = id;
+        if (voice.fadeFactor <= 0) {
+            voice.alive = false;
+            command.op = Op::Stop;
+        } else {
+            voice.fadeFactor = voice.fadeDurationMs == 0 ? 0 :
+                std::max(0.0f, voice.fadeFactor - dtMs / voice.fadeDurationMs);
+            voice.outputVolume = voice.volume * voice.fadeFactor;
+            command.op = Op::Volume;
+            command.volume = voice.outputVolume;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) send(changes[i]);
 }
 void AudioMixer::setPosition(int id, double milliseconds) {
     if (!std::isfinite(milliseconds)) return;
@@ -211,7 +471,7 @@ void AudioMixer::setPosition(int id, double milliseconds) {
 void AudioMixer::setPaused(int id, bool paused) {
     reclaim();
     auto found = tracked_.find(id);
-    if (found != tracked_.end() && found->second.alive) found->second.paused = paused;
+    if (found != tracked_.end() && found->second.alive && !found->second.prepared) found->second.paused = paused;
     Command c; c.op = Op::Paused; c.id = id; c.count = paused; send(c);
 }
 void AudioMixer::setLoop(int id, bool loop) {
@@ -229,7 +489,9 @@ bool AudioMixer::alive(int id) {
 int AudioMixer::voiceLength(int id) const {
     reclaim();
     const auto found = tracked_.find(id);
-    if (found == tracked_.end() || !found->second.alive || found->second.sample->rate <= 0) return 0;
+    if (found == tracked_.end() || !found->second.alive || found->second.prepared ||
+        found->second.sample->rate <= 0) return 0;
+    if (found->second.slicker) return (int)(found->second.virtualFrames * 1000 / 48000);
     const auto& sample = *found->second.sample;
     return (int)((uint64_t)sample.mono.size() * 1000 / (unsigned)sample.rate);
 }
@@ -237,7 +499,8 @@ int AudioMixer::voiceLength(int id) const {
 float AudioMixer::voiceVolume(int id) const {
     reclaim();
     const auto found = tracked_.find(id);
-    return found == tracked_.end() || !found->second.alive || masterMirror_ <= 0 ? 0 : found->second.volume;
+    return found == tracked_.end() || !found->second.alive || found->second.prepared ||
+        masterMirror_ <= 0 ? 0 : found->second.outputVolume;
 }
 
 std::vector<int> AudioMixer::activeVoices() const {
@@ -256,10 +519,18 @@ bool AudioMixer::isPaused(int id) const {
 
 void AudioMixer::stop(int id) {
     auto found = tracked_.find(id);
+    if (found != tracked_.end() && found->second.prepared) {
+        tracked_.erase(found);
+        return;
+    }
     if (found != tracked_.end()) found->second.alive = false;
     Command c; c.op = Op::Stop; c.id = id; send(c);
 }
 void AudioMixer::stopAll() {
+    for (auto it = tracked_.begin(); it != tracked_.end();) {
+        if (it->second.prepared) it = tracked_.erase(it);
+        else ++it;
+    }
     for (auto& [id, voice] : tracked_) voice.alive = false;
     Command c; c.op = Op::StopAll; send(c);
 }
@@ -323,7 +594,7 @@ void AudioMixer::retire(Voice& voice) {
     voice.alive = false;
     // Capacity is twice the voice table, and the game thread never tracks more
     // than kMaxVoices ids, so this cannot fail.
-    retired_.push(voice.id);
+    retired_.push({voice.id, voice.generation});
 }
 
 void AudioMixer::compact() {
@@ -348,16 +619,31 @@ uint64_t AudioMixer::drainCommands() {
 
 void AudioMixer::apply(const Command& c) {
     if (c.op == Op::Play) {
-        if (voiceCount_ == kMaxVoices) compact();
-        Voice& v = voices_[voiceCount_++];
+        Voice* target = nullptr;
+        for (size_t i = 0; i < voiceCount_; ++i) {
+            if (voices_[i].id == c.id) {
+                target = &voices_[i];
+                break;
+            }
+        }
+        if (!target) {
+            if (voiceCount_ == kMaxVoices) compact();
+            if (voiceCount_ == kMaxVoices) return;
+            target = &voices_[voiceCount_++];
+        }
+        Voice& v = *target;
         v = Voice{};
         v.id = c.id;
+        v.generation = c.generation;
         v.sample = c.sample;
         v.rate = c.sample->rate;
         v.speed = c.value;
         v.volume = c.volume;
         v.pan = c.pan;
         v.gateFrames = c.gateFrames;
+        v.virtualFrames = c.virtualFrames;
+        v.loop = c.virtualFrames > 0;
+        v.repeats = c.virtualFrames > 0 ? -1 : 0;
         return;
     }
     if (c.op == Op::Master) { master_ = c.volume; return; }
@@ -375,7 +661,9 @@ void AudioMixer::apply(const Command& c) {
         case Op::Pan: v.pan = c.pan; break;
         case Op::Pitch: v.speed = c.value * ((double)v.rate / (double)outRate_); break;
         case Op::Position:
-            v.pos = std::clamp(c.value * v.rate / 1000.0, 0.0, (double)v.sample->mono.size());
+            v.timeline = std::clamp(c.value * v.rate / 1000.0, 0.0,
+                                   v.virtualFrames > 0 ? v.virtualFrames : (double)v.sample->mono.size());
+            v.pos = v.virtualFrames > 0 ? std::fmod(v.timeline, (double)v.sample->mono.size()) : v.timeline;
             break;
         case Op::Paused: v.paused = c.count != 0; break;
         case Op::LoopCount: v.repeats = c.count; v.loop = v.repeats != 0; break;
@@ -403,25 +691,48 @@ void AudioMixer::mixLocked(float* buf, int frames) {
         float left = master_ * v.volume * std::min(1.f, 1.f - v.pan);
         float right = master_ * v.volume * std::min(1.f, 1.f + v.pan);
         for (int i = 0; i < frames; ++i) {
-            while (v.pos >= (double)mono.size()) {
-                if (v.loop) {
-                    v.pos -= mono.size();
-                    if (v.repeats > 0) v.loop = --v.repeats != 0;
-                }
-                else {
+            if (!std::isfinite(v.pos)) {
+                retire(v);
+                break;
+            }
+            if (v.virtualFrames > 0 && v.timeline >= v.virtualFrames) {
+                const double wraps = std::floor(v.timeline / v.virtualFrames);
+                if (!v.loop || (v.repeats > 0 && wraps > v.repeats)) {
                     retire(v);
                     break;
                 }
+                if (v.repeats > 0) {
+                    v.repeats -= (int)wraps;
+                    v.loop = v.repeats != 0;
+                }
+                v.timeline = std::fmod(v.timeline, v.virtualFrames);
+            }
+            if (v.pos >= (double)mono.size()) {
+                if (!v.loop && v.virtualFrames == 0) {
+                    retire(v);
+                    break;
+                }
+                const double wraps = std::floor(v.pos / mono.size());
+                if (v.repeats > 0 && v.virtualFrames == 0) {
+                    if (wraps > v.repeats) {
+                        retire(v);
+                        break;
+                    }
+                    v.repeats -= (int)wraps;
+                    v.loop = v.repeats != 0;
+                }
+                v.pos = std::fmod(v.pos, (double)mono.size());
             }
             if (!v.alive) break;
             size_t i0 = (size_t)v.pos;
             size_t i1 = i0 + 1;
-            if (i1 >= mono.size()) i1 = v.loop ? 0 : i0;
+            if (i1 >= mono.size()) i1 = v.loop || v.virtualFrames > 0 ? 0 : i0;
             float frac = (float)(v.pos - (double)i0);
             float s = mono[i0] * (1.f - frac) + mono[i1] * frac;
             buf[(size_t)i * 2] += s * left;
             buf[(size_t)i * 2 + 1] += s * right;
             v.pos += v.speed;
+            v.timeline += v.speed;
             if (v.gateFrames > 0 && --v.gateFrames == 0) {
                 retire(v);
                 break;

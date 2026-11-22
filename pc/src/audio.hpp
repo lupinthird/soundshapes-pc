@@ -16,10 +16,13 @@ struct Sample {
 
 struct Voice {
     int id = 0;
+    uint32_t generation = 0;
     const Sample* sample = nullptr;
     int rate = 44100;
     double pos = 0;
     double speed = 1;
+    double timeline = 0;
+    double virtualFrames = 0;
     int64_t gateFrames = -1;
     float volume = 1;
     float pan = 0;
@@ -59,6 +62,7 @@ private:
 class AudioMixer {
 public:
     static constexpr size_t kMaxVoices = 512;
+    static constexpr size_t kMaxSlickers = 7;
 
     struct Profile {
         uint64_t callbacks = 0;
@@ -77,9 +81,19 @@ public:
     Sample decode(const uint8_t* data, size_t size) const;
     int play(const Sample& sample, double note, float volume, float pan, double gateMs = 0);
     int play(std::shared_ptr<const Sample> sample, double note, float volume, float pan, double gateMs = 0);
+    int spawnSlicker(std::shared_ptr<const Sample> sample, double gateMs, double noteOffset,
+                     double timeFactor, uint32_t positionMs);
+    int playSlicker(int id, double gateMs, float pan, float volume);
+    int slickerVoices() const;
     void setVolume(int id, float volume);
     void setPan(int id, float pan);
     void setPitch(int id, double note);
+    void setPitchBend(int id, double note, float durationMs);
+    void setSpeed(int id, double speed, float durationMs = 0);
+    float voiceSpeed(int id) const;
+    void updatePitchBends(float dtMs);
+    void fadeOut(int id, float durationMs);
+    void updateFades(float dtMs);
     void setPosition(int id, double milliseconds);
     void setPaused(int id, bool paused);
     void setLoop(int id, bool loop);
@@ -101,8 +115,10 @@ private:
     struct Command {
         Op op = Op::Stop;
         int id = 0;
+        uint32_t generation = 0;
         const Sample* sample = nullptr;
         double value = 0;
+        double virtualFrames = 0;
         int64_t gateFrames = -1;
         float volume = 0;
         float pan = 0;
@@ -112,7 +128,19 @@ private:
         std::shared_ptr<const Sample> sample;
         bool alive = true;
         bool paused = false;
+        bool slicker = false;
+        bool prepared = false;
+        float preparationMs = 2000;
+        double virtualFrames = 0;
+        uint32_t generation = 0;
         float volume = 1;
+        float outputVolume = 1;
+        double pitch = 1;
+        double bendTarget = 1;
+        double bendSlope = 0;
+        bool bending = false;
+        float fadeFactor = 1;
+        float fadeDurationMs = -1;
     };
 
     void send(const Command& command);
@@ -127,7 +155,11 @@ private:
     int outRate_ = 48000;
     std::atomic<bool> consuming_{false};
     SpscRing<Command, 16384> commands_;
-    SpscRing<int, kMaxVoices * 2> retired_;
+    struct Retirement {
+        int id = 0;
+        uint32_t generation = 0;
+    };
+    SpscRing<Retirement, kMaxVoices * 2> retired_;
 
     // Game-thread mirror.
     mutable std::map<int, Tracked> tracked_;

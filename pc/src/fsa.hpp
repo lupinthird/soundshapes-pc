@@ -12,6 +12,7 @@ struct FsaFrame {
     int width = 0;
     int height = 0;
     bool png = false;
+    uint8_t paletteBits = 0;
     std::vector<uint8_t> rgba;
     std::vector<uint8_t> index;
 };

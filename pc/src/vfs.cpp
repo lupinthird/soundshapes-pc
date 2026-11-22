@@ -159,6 +159,15 @@ bool Vfs::mountPsarc(const std::string& path) {
     return true;
 }
 
+std::string Vfs::nativeFileRoot() const {
+    if (!directories_.empty()) return directories_.back();
+    if (!archives_.empty()) {
+        const auto parent = std::filesystem::path(archives_.front().path).parent_path();
+        return parent.empty() ? "." : parent.string();
+    }
+    return ".";
+}
+
 bool Vfs::mountDirectory(const std::string& dir) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) return false;

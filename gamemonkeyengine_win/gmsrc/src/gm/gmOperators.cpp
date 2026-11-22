@@ -490,7 +490,8 @@ void GM_CDECL gmTableSetInd(gmThread * a_thread, gmVariable * a_operands)
 
 void GM_CDECL gmRefOpEQ(gmThread * a_thread, gmVariable * a_operands)
 {
-  if(a_operands[0].m_type == a_operands[1].m_type && a_operands[0].m_value.m_ref == a_operands[1].m_value.m_ref)
+  if(a_operands[0].m_type == a_operands[1].m_type &&
+     (a_operands[0].m_type == GM_NULL || a_operands[0].m_value.m_ref == a_operands[1].m_value.m_ref))
   {
     a_operands->m_type = GM_INT;
     a_operands->m_value.m_int = 1;
@@ -503,7 +504,8 @@ void GM_CDECL gmRefOpEQ(gmThread * a_thread, gmVariable * a_operands)
 }
 void GM_CDECL gmRefOpNEQ(gmThread * a_thread, gmVariable * a_operands)
 {
-  if(a_operands[0].m_type == a_operands[1].m_type && a_operands[0].m_value.m_ref == a_operands[1].m_value.m_ref)
+  if(a_operands[0].m_type == a_operands[1].m_type &&
+     (a_operands[0].m_type == GM_NULL || a_operands[0].m_value.m_ref == a_operands[1].m_value.m_ref))
   {
     a_operands->m_type = GM_INT;
     a_operands->m_value.m_int = 0;

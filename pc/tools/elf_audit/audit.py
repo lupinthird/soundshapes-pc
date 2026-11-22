@@ -19,6 +19,7 @@ SCRIPT_DIRS = sys.argv[6:]
 INSTANCE_TYPES = {
     'GameSystem': 'GAMESYSTEM', 'Video': 'VIDEO', 'Audio': 'AUDIO', 'Input': 'INPUT', 'Physics': 'PHYSICS',
     'EntityManager': 'ENTITYMANAGER', 'ColourManager': 'COLOURMANAGER', 'Logger': 'LOGGER',
+    'AIHelper': 'AIHELPER',
     'GameMonkeyScript': 'GAMEMONKEYSCRIPTMODULE', 'ParticleManager': 'PARTICLEMANAGER',
     'AnimationModule': 'ANIMATIONMODULE', 'MainSequencer': 'SEQUENCER',
 }
@@ -51,12 +52,15 @@ HOST_RECEIVERS = {
     # The host installs the PS3's unnamed sequence/note natives on process tables.
     'SEQUENCE/NOTE natives': _PROCESS,
     'ANIMATION': ['bindHostAnimMethods'],
+    'SAVEREQUEST': ['saveTicket'],
+    'FILE': ['nativeFileType'],
     'PHYSICSJOINT': ['gm_createJoint'],
     'PHYSICSSHAPECOLLECTIONDEF': ['gm_shapeDef', 'ensureGlobalShapeDef'],
     'PHYSICSSHAPE': ['pushBodyShapeById'],
     'REALPOINT': ['makeVec'], 'REALPOINT(vector methods)': ['makeVec'],
     'GM_STRING type library': ['gmBindStringLib'],
     'PULSEPERC': ['gm_pulsePerc'], 'LFO': ['makeLfo'], 'ENVELOPE': ['gm_envelope'], 'ALARM': ['gm_alarm'],
+    'RANDOM': ['gm_randomObject'],
     'COLLISIONINFO': ['gm_getCollisionInfo'], 'SHAPECOLLISIONINFO': ['gm_shapeCollisionInfo'],
     'ENTITYBASE::MIXERPARAMS': ['bindMixerChannel'], 'ENTITYBASE::TELESCOPE': ['gm_addTelescope'],
     'MATRIX4': ['gm_createMatrix'], 'COLOUR': ['makeColour'],
@@ -114,12 +118,15 @@ for t in tables:
 elf_values = {}
 for c in consts:
     n = c.get('name')
-    if not n or c.get('type') not in (1, 2):
+    value_type = {1: 'int', 2: 'float'}.get(c.get('type'))
+    if c.get('type') == 37 and c.get('kind') == 'str':
+        value_type = 'string'
+    if not n or value_type is None:
         continue
     # Only global registrations: upper-case identifiers or known global scalars.
     if not (n[0].isupper() or n in ('true', 'false')):
         continue
-    elf_values.setdefault(n, {'type': {1: 'int', 2: 'float'}[c['type']], 'value': c.get('value'), 'site': c['site']})
+    elf_values.setdefault(n, {'type': value_type, 'value': c.get('value'), 'site': c['site']})
 
 # ---------------------------------------------------------------- host side
 src = open(HOST_SRC).read()
@@ -153,7 +160,7 @@ for _ln in src.split('\n'):
 
 host_methods = collections.defaultdict(set)  # name -> functions
 host_receivers = collections.defaultdict(lambda: collections.defaultdict(set))  # receiver -> name -> functions
-for m in re.finditer(r'(?:bindMethod|installMethod|bindVideoFn)\([^;]*?"([A-Za-z_]\w*)",\s*(\w+)', src):
+for m in re.finditer(r'(?:bindMethod|installMethod|bindVideoFn|RegisterTypeLibraryFunction)\([^;]*?"([A-Za-z_]\w*)",\s*(\w+)', src):
     receiver = _line_owner[src.count('\n', 0, m.start(1))]
     if receiver in HOST_RECEIVER_IGNORE:
         continue
@@ -279,6 +286,8 @@ for name, v in elf_values.items():
             status = 'present' if same else 'value-mismatch'
             if same and isinstance(hv, float):
                 detail += ' (host registers a float)'
+        elif v['type'] == 'string':
+            status = 'present' if isinstance(hv, str) and hv == ev else 'value-mismatch'
         else:
             # ELF floats are float32 literals: allow float32 rounding only.
             same = isinstance(hv, (int, float)) and abs(hv - ev) <= 1e-6 * max(1.0, abs(ev))

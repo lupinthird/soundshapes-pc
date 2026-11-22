@@ -34,6 +34,55 @@ int main() {
         if (!call(listValue, "reset") || !call(listValue, "drawAnimation", &animValue, 1)) return size_t(-1);
         return drawListTriangles(0).size();
     };
+    HostAnim banked;
+    banked.path = "palette-bank-contract";
+    banked.frames = {1};
+    indexedDefaultPalette(banked.pal);
+    const int firstBankId = (int)g_hostAnims.size();
+    g_hostAnims.push_back(banked);
+    g_hostAnims.push_back(banked);
+    banked.path = "other-palette-contract";
+    g_hostAnims.push_back(banked);
+    auto* bankRoots = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "bankRoots", gmVariable(bankRoots));
+    for (int i = 0; i < 3; ++i) {
+        auto* table = machine.AllocTableObject();
+        table->Set(&machine, "_hostAnim", gmVariable(firstBankId + i));
+        bindHostAnimMethods(&machine, table);
+        bankRoots->Set(&machine, i, gmVariable(table));
+    }
+    const gmVariable firstBank = bankRoots->Get(0), secondBank = bankRoots->Get(1);
+    rememberColour("contract_bank_red", {1, 0, 0, 1});
+    rememberColour("contract_bank_blue", {0, 0, 1, 1});
+    const gmVariable redArgs[] = {firstBank, gmVariable(machine.AllocStringObject("contract_bank_red")),
+                                  gmVariable(machine.AllocStringObject("contract_bank_red"))};
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_setAnimationPaletteColour),
+                            gmVariable(GM_NULL, 0), redArgs, 3, nullptr))) return fail(__LINE__);
+    syncAnimationPalette(g_hostAnims[firstBankId + 1]);
+    syncAnimationPalette(g_hostAnims[firstBankId + 2]);
+    if (g_hostAnims[firstBankId + 1].pal[1][0] != 255 ||
+        g_hostAnims[firstBankId + 1].pal[1][2] != 0 ||
+        g_hostAnims[firstBankId + 2].pal[1][2] != 255) return fail(__LINE__);
+    const gmVariable bankOne(1), bankZero(0);
+    if (!call(firstBank, "setPaletteBank", &bankOne, 1) ||
+        g_hostAnims[firstBankId].pal[1][3] != 0) return fail(__LINE__);
+    const gmVariable blueArgs[] = {firstBank, gmVariable(machine.AllocStringObject("contract_bank_blue")),
+                                   gmVariable(machine.AllocStringObject("contract_bank_blue"))};
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_setAnimationPaletteColour),
+                            gmVariable(GM_NULL, 0), blueArgs, 3, nullptr)) ||
+        !call(secondBank, "setPaletteBank", &bankOne, 1) ||
+        g_hostAnims[firstBankId + 1].pal[1][2] != 255 ||
+        !call(firstBank, "setPaletteBank", &bankZero, 1) ||
+        g_hostAnims[firstBankId].pal[1][0] != 255 ||
+        g_hostAnims[firstBankId].pal[1][2] != 0) return fail(__LINE__);
+    const gmVariable interpolated[] = {firstBank, gmVariable(2.0f), redArgs[1], blueArgs[1],
+                                       gmVariable(-1.0f), redArgs[1], blueArgs[1]};
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_setInterpolatedAnimationPaletteColour),
+                            gmVariable(GM_NULL, 0), interpolated, 7, nullptr)) ||
+        g_hostAnims[firstBankId].pal[6][0] != 255 || g_hostAnims[firstBankId].pal[6][2] != 0 ||
+        g_hostAnims[firstBankId].pal[1][0] != 0 || g_hostAnims[firstBankId].pal[1][2] != 255 ||
+        failed(callFunction(machine, machine.AllocFunctionObject(gm_setAnimationPaletteColour),
+                            gmVariable(GM_NULL, 0), redArgs, 3, nullptr))) return fail(__LINE__);
     const gmVariable yes(1), no(0);
     if (hidden() || drawCount() != 2 ||
         !call(animValue, "setIsHidden", &yes, 1) || !hidden() || drawCount() != 0 ||
@@ -86,7 +135,8 @@ int main() {
         if (failed(callMethod(machine, animValue, name, nullptr, 0, &result)) || result.m_type != GM_INT) return -1;
         return result.m_value.m_int;
     };
-    if (animDuration(g_hostAnims[0]) != 100 || getInt("getNumFrames") != 3) return fail(__LINE__);
+    if (animDuration(g_hostAnims[0]) != 100 || getInt("getNumFrames") != 3 ||
+        getInt("getNumImages") != 2) return fail(__LINE__);
     const gmVariable duration(200.0f), at98(98.0f), at198(198.0f);
     if (!call(animValue, "setPlayTime", &duration, 1) ||
         !call(animValue, "setPlayPosition", &at98, 1) || getInt("getCurrentFrame") != 1 ||
@@ -159,5 +209,147 @@ int main() {
     stepHostAnims(20);
     if (g_hostAnims[0].currentSequence != 0 || g_hostAnims[0].reversed ||
         g_hostAnims[0].acc != 0) return fail(__LINE__);
+    g_animCache["owned-contract.fsa"] = 0;
+    auto* owner = machine.AllocTableObject();
+    auto* behavior = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "animationOwner", gmVariable(behavior));
+    owner->Set(&machine, "_hostBehavior", gmVariable(behavior));
+    behavior->Set(&machine, "Entity", gmVariable(owner));
+    behavior->Set(&machine, "_hostEnabled", yes);
+    bindEntityShell(&machine, owner, "animationFixture");
+    installEntityBehaviorMethods(&machine, behavior);
+    installProcessMethods(machine, gmVariable(behavior));
+    machine.RegisterLibraryFunction("loadAnimation", gm_moduleLoadAnimation, "AnimationModule");
+    machine.RegisterLibraryFunction("unloadAnimation", gm_moduleUnloadAnimation, "AnimationModule");
+    machine.RegisterLibraryFunction("unloadAll", gm_moduleUnloadAllAnimations, "AnimationModule");
+    const gmVariable module = machine.GetGlobals()->Get(&machine, "AnimationModule");
+    const gmVariable path(machine.AllocStringObject("owned-contract.fsa"));
+    gmVariable owned, preloaded;
+    if (failed(callMethod(machine, gmVariable(behavior), "loadAnimation", &path, 1, &owned)) ||
+        owned.m_type != GM_TABLE ||
+        failed(callMethod(machine, module, "loadAnimation", &path, 1, &preloaded)) ||
+        preloaded.m_type != GM_TABLE) return fail(__LINE__);
+    machine.GetGlobals()->Set(&machine, "ownedAnimation", owned);
+    machine.GetGlobals()->Set(&machine, "preloadedAnimation", preloaded);
+    auto* ownedTable = (gmTableObject*)GM_MOBJECT(&machine, owned.m_value.m_ref);
+    auto* preloadTable = (gmTableObject*)GM_MOBJECT(&machine, preloaded.m_value.m_ref);
+    const int ownedId = ownedTable->Get(&machine, "_hostAnim").m_value.m_int;
+    const int preloadId = preloadTable->Get(&machine, "_hostAnim").m_value.m_int;
+    if (!call(owned, "setPlayTime", &duration, 1) || !call(owned, "play", &yes, 1) ||
+        !call(preloaded, "setPlayTime", &duration, 1) || !call(preloaded, "play", &yes, 1))
+        return fail(__LINE__);
+    stepHostAnims(50);
+    if (g_hostAnims[ownedId].acc != 50 || g_hostAnims[preloadId].acc != 0 ||
+        !call(gmVariable(behavior), "setIsEnabled", &no, 1)) return fail(__LINE__);
+    stepHostAnims(50);
+    if (g_hostAnims[ownedId].acc != 50 ||
+        !call(module, "unloadAnimation", &owned, 1) ||
+        !call(gmVariable(behavior), "setIsEnabled", &yes, 1)) return fail(__LINE__);
+    stepHostAnims(50);
+    if (g_hostAnims[ownedId].acc != 100 ||
+        !call(module, "unloadAll") || !call(owned, "play")) return fail(__LINE__);
+    stepHostAnims(50);
+    if (g_hostAnims[ownedId].acc != 100 ||
+        !call(gmVariable(behavior), "setIsEnabled", &yes, 1)) return fail(__LINE__);
+    stepHostAnims(50);
+    if (g_hostAnims[ownedId].acc != 100 ||
+        !call(gmVariable(behavior), "setIsEnabled", &no, 1) ||
+        !call(gmVariable(behavior), "setIsEnabled", &yes, 1) ||
+        !call(gmVariable(owner), "unloadAnimation", &owned, 1) ||
+        !call(gmVariable(behavior), "setIsEnabled", &no, 1) ||
+        !call(gmVariable(behavior), "setIsEnabled", &yes, 1) ||
+        !call(listValue, "reset") || !call(listValue, "drawAnimation", &owned, 1))
+        return fail(__LINE__);
+    stepHostAnims(50);
+    if (g_hostAnims[ownedId].acc != 100 || drawListTriangles(0).size() != 2)
+        return fail(__LINE__);
+    gmVariable another;
+    if (failed(callMethod(machine, gmVariable(behavior), "loadAnimation", &path, 1, &another)) ||
+        another.m_type != GM_TABLE || !call(another, "play", &yes, 1)) return fail(__LINE__);
+    machine.GetGlobals()->Set(&machine, "anotherAnimation", another);
+    auto* anotherTable = (gmTableObject*)GM_MOBJECT(&machine, another.m_value.m_ref);
+    const int anotherId = anotherTable->Get(&machine, "_hostAnim").m_value.m_int;
+    stepHostAnims(20);
+    if (g_hostAnims[anotherId].acc != 20 ||
+        !call(gmVariable(behavior), "unloadAnimationAll") ||
+        !call(gmVariable(behavior), "setIsEnabled", &no, 1) ||
+        !call(gmVariable(behavior), "setIsEnabled", &yes, 1)) return fail(__LINE__);
+    stepHostAnims(20);
+    if (g_hostAnims[anotherId].acc != 20) return fail(__LINE__);
+    HostAnim boundaryAnim;
+    boundaryAnim.frames = {1, 2};
+    const int boundaryId = (int)g_hostAnims.size();
+    g_hostAnims.push_back(boundaryAnim);
+    auto* boundaryTable = machine.AllocTableObject();
+    boundaryTable->Set(&machine, "_hostAnim", gmVariable(boundaryId));
+    bindHostAnimMethods(&machine, boundaryTable);
+    machine.GetGlobals()->Set(&machine, "boundaryAnimation", gmVariable(boundaryTable));
+    if (!call(gmVariable(boundaryTable), "setPlayTime", &duration, 1) ||
+        !call(gmVariable(boundaryTable), "setCurrentFrame", &no, 1) ||
+        std::abs(g_hostAnims[boundaryId].acc - 5.0) > 0.0001 ||
+        g_hostAnims[boundaryId].cur != 0 ||
+        !call(gmVariable(boundaryTable), "setCurrentFrame", &second, 1) ||
+        std::abs(g_hostAnims[boundaryId].acc - 505.0) > 0.0001 ||
+        g_hostAnims[boundaryId].cur != 1 ||
+        !call(gmVariable(boundaryTable), "setIsReversed", &yes, 1) ||
+        !call(gmVariable(boundaryTable), "setCurrentFrame", &no, 1) ||
+        g_hostAnims[boundaryId].cur != 1 ||
+        !call(gmVariable(boundaryTable), "setIsReversed", &no, 1)) return fail(__LINE__);
+    auto* boundarySequence = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "boundarySequence", gmVariable(boundarySequence));
+    const gmVariable boundaryEntries[] = {gmVariable(0), gmVariable(5.0f),
+                                           gmVariable(1), gmVariable(20.0f)};
+    for (int i = 0; i < 4; ++i) boundarySequence->Set(&machine, i, boundaryEntries[i]);
+    const gmVariable boundaryArgs[] = {gmVariable(0), gmVariable(boundarySequence)};
+    const gmVariable boundaryTime(4.999999523162842f);
+    if (!call(gmVariable(boundaryTable), "setAnimSequence", boundaryArgs, 2) ||
+        !call(gmVariable(boundaryTable), "setPlayPosition", &boundaryTime, 1) ||
+        g_hostAnims[boundaryId].cur != 1 ||
+        !call(gmVariable(boundaryTable), "setCurrentFrame", &second, 1) ||
+        std::abs(g_hostAnims[boundaryId].acc - 207.99998939037323) > 0.000001)
+        return fail(__LINE__);
+    if (std::getenv("SS_CONTRACT_GL")) {
+        if (!SDL_Init(SDL_INIT_VIDEO)) return fail(__LINE__);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_Window* window = SDL_CreateWindow("Animation palette contract", 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        if (!window || !draw.init(window)) return fail(__LINE__);
+        for (int i = 0; i < 2; ++i) {
+            auto& item = g_hostAnims[firstBankId + i];
+            item.indexed = true;
+            item.frames = {0};
+            item.index = {{0x11}};
+            item.frameW = {1};
+            item.frameH = {1};
+        }
+        auto* immediate = machine.AllocTableObject();
+        immediate->Set(&machine, "_hostListIdx", gmVariable(2));
+        bindDrawSurface(&machine, immediate);
+        auto* retained = machine.AllocTableObject();
+        retained->Set(&machine, "_hostListIdx", gmVariable(3));
+        bindDrawSurface(&machine, retained);
+        listOf(retained).retained = true;
+        machine.GetGlobals()->Set(&machine, "bankImmediate", gmVariable(immediate));
+        machine.GetGlobals()->Set(&machine, "bankRetained", gmVariable(retained));
+        if (!call(gmVariable(immediate), "drawAnimation", &firstBank, 1) ||
+            !call(gmVariable(immediate), "drawAnimation", &secondBank, 1) ||
+            !call(gmVariable(retained), "drawAnimation", &firstBank, 1)) return fail(__LINE__);
+        const auto initial = drawListTriangles(2);
+        if (initial.size() != 4 || initial[0].tex <= 0 ||
+            initial[2].tex <= 0 || initial[0].tex == initial[2].tex) return fail(__LINE__);
+        const gmVariable sharedBlueArgs[] = {secondBank, blueArgs[1], blueArgs[2]};
+        if (!call(secondBank, "setPaletteBank", &bankZero, 1) ||
+            failed(callFunction(machine, machine.AllocFunctionObject(gm_setAnimationPaletteColour),
+                                gmVariable(GM_NULL, 0), sharedBlueArgs, 3, nullptr))) return fail(__LINE__);
+        const auto updated = drawListTriangles(3);
+        const auto saved = drawListTriangles(2);
+        if (updated.size() != 2 || updated[0].tex != initial[2].tex ||
+            saved[0].tex != initial[0].tex || saved[2].tex != initial[2].tex)
+            return fail(__LINE__);
+        draw.shutdown();
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+    }
     return 0;
 }

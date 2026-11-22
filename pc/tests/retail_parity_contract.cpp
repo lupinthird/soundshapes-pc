@@ -1,0 +1,946 @@
+#include <SDL3/SDL.h>
+
+bool parityPollEvent(SDL_Event* event);
+Sint16 parityGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis);
+bool parityGamepadButton(SDL_Gamepad*, SDL_GamepadButton);
+SDL_Joystick* parityGamepadJoystick(SDL_Gamepad*);
+Sint16 parityJoystickAxis(SDL_Joystick*, int);
+
+#define SDL_PollEvent parityPollEvent
+#define SDL_GetGamepadAxis parityGamepadAxis
+#define SDL_GetGamepadButton parityGamepadButton
+#define SDL_GetGamepadJoystick parityGamepadJoystick
+#define SDL_GetJoystickAxis parityJoystickAxis
+#define main soundshapes_host_entry
+#include "../src/gm_run.cpp"
+#undef main
+#undef SDL_GetGamepadButton
+#undef SDL_GetGamepadJoystick
+#undef SDL_GetJoystickAxis
+#undef SDL_GetGamepadAxis
+#undef SDL_PollEvent
+
+namespace {
+std::string fixture;
+int fixtureFrame = 0;
+int targetID = 0;
+int controllerID = 0;
+int controlFrame = 0;
+bool entered = false;
+bool sustained = true;
+bool moved = false;
+bool returned = false;
+bool placed = false;
+float startX = 0;
+int bubbleTouchFrames = 0;
+bool selected = false;
+bool edited = false;
+bool played = false;
+bool saved = false;
+bool stopRequested = false;
+bool reloading = false;
+bool reloaded = false;
+int editedID = 0;
+int editedUID = 0;
+float editedX = 0;
+float rightStick = 0;
+float rightStickY = 0;
+float leftStickX = 0, leftStickY = 0;
+bool triangleDown = false;
+bool noteOutlineAligned = false;
+bool toolboxOpened = false;
+int notePressFrame = 0;
+int toolboxOpenFrame = 0;
+int retailNotes = 0;
+int editorStartScreen = 0;
+int editorStartLine = 0;
+bool editorLeftSeen = false;
+int editorLeftHoldFrames = 0;
+bool editorLeftPromptVisible = false;
+bool editorStayedRight = true;
+bool noteReady = false;
+bool limitPopupSeen = false;
+bool notePreviewsDormant = false;
+bool testingMappedNeutral = false;
+bool tutorialInteractive = true;
+bool toolboxLayout = false;
+bool toolboxPopup = false;
+bool editorGrid = false;
+bool editorPlayhead = false;
+bool shoulderDown = false;
+int gestureLine = -1;
+int gestureHold = 0;
+int selectionHold = 0;
+bool moveHeld = false, stretchHeld = false;
+bool moveControlled = false, stretchControlled = false;
+bool rotateHeld = false, rotateControlled = false, rotateRendered = false;
+bool dangerPlaced = false;
+bool snarePlaced = false;
+bool manipulationDone = false;
+std::vector<float> gestureStart;
+
+bool guidedEditor() {
+    return fixture == "editor-toolbox" || fixture == "editor-manipulation";
+}
+
+void captureParityFrame() {
+    const char* path = std::getenv("SS_PARITY_CAPTURE");
+    if (!path || !g_draw) return;
+    std::vector<uint8_t> pixels;
+    int width = 0, height = 0;
+    if (!g_draw->capture(pixels, width, height)) return;
+    const int stride = width * 4;
+    for (int y = 0; y < height / 2; ++y)
+        std::swap_ranges(pixels.begin() + y * stride, pixels.begin() + (y + 1) * stride,
+                         pixels.begin() + (height - 1 - y) * stride);
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    image.width = width; image.height = height;
+    image.format = PNG_FORMAT_RGBA;
+    png_image_write_to_file(&image, path, 0, pixels.data(), 0, nullptr);
+}
+
+gmTableObject* tableField(gmMachine& machine, gmTableObject* table, const char* key) {
+    if (!table) return nullptr;
+    table = behaviorForEntityShell(&machine, table);
+    const gmVariable value = table->Get(&machine, key);
+    return value.m_type == GM_TABLE ?
+        behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref)) : nullptr;
+}
+
+bool boolMethod(gmMachine& machine, gmTableObject* table, const char* method) {
+    gmVariable result(GM_NULL, 0);
+    return table && !failed(callMethod(machine, gmVariable(table), method, nullptr, 0, &result)) &&
+        result.m_type == GM_INT && result.m_value.m_int != 0;
+}
+
+bool alignedNoteOutline(gmMachine& machine, gmTableObject* tutorial, gmTableObject* line) {
+    auto* texture = tableField(machine, line, "outlineTexture");
+    auto* target = tableField(machine, line, "targetPos");
+    auto* list = tableField(machine, tutorial, "postDrawList");
+    if (!texture || !target || !list ||
+        failed(callMethod(machine, gmVariable(tutorial), "postDraw", nullptr, 0, nullptr))) return false;
+    const int handle = (int)fieldFloat(texture, &machine, "handle", 0);
+    std::vector<RecTri> outline;
+    for (const auto& triangle : drawListTriangles(drawListIndex(list)))
+        if (triangle.tex == handle) outline.push_back(triangle);
+    if (!handle || outline.size() < 2) return false;
+    float minX = INFINITY, maxX = -INFINITY, minY = INFINITY, maxY = -INFINITY;
+    for (size_t i = outline.size() - 2; i < outline.size(); ++i) {
+        for (const auto& vertex : outline[i].v) {
+            minX = std::min(minX, vertex.x); maxX = std::max(maxX, vertex.x);
+            minY = std::min(minY, vertex.y); maxY = std::max(maxY, vertex.y);
+        }
+    }
+    const float targetX = fieldFloat(target, &machine, "x", 0);
+    const float targetY = fieldFloat(target, &machine, "y", 0);
+    std::fprintf(stderr, "editor outline centre: actual=%g,%g target=%g,%g\n",
+                 (minX + maxX) / 2, (minY + maxY) / 2, targetX, targetY);
+    return std::fabs((minX + maxX) / 2 - targetX) < 0.061f &&
+        std::fabs((minY + maxY) / 2 - targetY) < 0.061f;
+}
+
+bool selectionPixels() {
+    g_draw->clearCommands();
+    g_draw->addClear(0, 0, 0, 1);
+    const DrawSelection selection{true, 0, 0, 1, 0.25f, 0.5f};
+    const uint8_t rgba[] = {255, 0, 0, 128};
+    const int texture = g_draw->upload(rgba, 1, 1);
+    for (int part = 0; part < 4; ++part) {
+        const float left = -1 + part / 2.0f;
+        const float right = left + 0.5f;
+        std::vector<DrawVert> vertices;
+        for (auto point : {std::pair{left, -1.0f}, {right, -1.0f}, {right, 1.0f},
+                           {left, -1.0f}, {right, 1.0f}, {left, 1.0f}})
+            vertices.push_back({point.first, point.second, part == 0 ? 1.0f : 0.0f,
+                               part == 0 ? 0.0f : 1.0f, 0, part == 0 ? 0.5f : 1, 0.5f, 0.5f});
+        DrawSelection mode = part < 3 ? selection : DrawSelection{};
+        mode.palette4 = part == 2;
+        g_draw->addTriangles(part == 1 || part == 2 ? texture : 0, vertices, -1, 1, -1, 1, 0, 0, mode);
+    }
+    std::vector<uint8_t> pixels;
+    int width = 0, height = 0;
+    const bool captured = g_draw->capture(pixels, width, height);
+    g_draw->destroyTexture(texture);
+    if (!captured) return false;
+    for (int part = 0; part < 4; ++part) {
+        const size_t offset = ((size_t)(height / 2) * width + width * (part * 2 + 1) / 8) * 4;
+        const int expected[] = {part < 2 ? 48 : part == 2 ? 24 : 0,
+                               part < 3 ? 0 : 255, part < 2 ? 16 : part == 2 ? 40 : 0};
+        for (int channel = 0; channel < 3; ++channel)
+            if (std::abs((int)pixels[offset + channel] - expected[channel]) > 3) {
+                std::fprintf(stderr, "selection pixel part=%d channel=%d got=%d expected=%d\n",
+                             part, channel, pixels[offset + channel], expected[channel]);
+                return false;
+            }
+    }
+    return true;
+}
+
+bool savedArtifacts(gmMachine& machine, const std::string& filename, size_t levelSize) {
+    const std::string base = filename.substr(0, filename.size() - 7);
+    const auto png = readSave(base + ".png");
+    const auto jef = readSave(base + ".jef");
+    const auto toc = readSave("myLevels/toc.json");
+    if (!png || !jef || !toc || !jef->starts_with("FunctionObjectRecorderV4\n37\n")) return false;
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    bool decoded = false;
+    if (png_image_begin_read_from_memory(&image, png->data(), png->size()) &&
+        image.width > 0 && image.height > 0 && image.width <= 4096 && image.height <= 4096) {
+        image.format = PNG_FORMAT_RGBA;
+        std::vector<uint8_t> pixels(PNG_IMAGE_SIZE(image));
+        decoded = png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr) != 0;
+    }
+    png_image_free(&image);
+    if (!decoded) return false;
+    size_t at = 0;
+    const gmVariable value = parseJsonValue(&machine, *toc, at);
+    if (value.m_type != GM_TABLE) return false;
+    auto* root = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+    auto* levels = tableField(machine, root, "levels");
+    for (int i = 0; levels && i < levels->Count(); ++i) {
+        const gmVariable entry = levels->Get(i);
+        if (entry.m_type != GM_TABLE) continue;
+        auto* data = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+        if (fieldFloat(data, &machine, "levelSize", 0) == levelSize &&
+            fieldFloat(data, &machine, "screenshotSize", 0) == png->size() &&
+            fieldFloat(data, &machine, "audioSize", 0) == jef->size() &&
+            data->Get(&machine, "title").m_type == GM_STRING) return true;
+    }
+    return false;
+}
+
+void stepFixture() {
+    if ((uint32_t)fixtureFrame == g_currentTick) return;
+    fixtureFrame = (int)g_currentTick;
+    if (!g_machine) return;
+    auto& machine = *g_machine;
+    if (fixture == "editor-stick" || fixture == "editor-note" || guidedEditor()) pollGamepadAxes(nullptr);
+    if (reloading && !reloaded) hostKey(SDL_SCANCODE_RETURN, fixtureFrame % 90 == 40);
+    const gmVariable active = levelMain(&machine);
+    if (active.m_type != GM_TABLE || !levelStarted(machine, active)) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+    auto* player = tableField(machine, main, "player");
+    auto* playerBody = tableField(machine, player, "mainpb");
+    if (!playerBody || fixtureFrame < 200) return;
+    if (fixture == "selection") {
+        if (fixtureFrame == 300) selected = selectionPixels();
+        return;
+    }
+    if (fixture == "editor-stick" || fixture == "editor-note" || guidedEditor()) {
+        auto* editor = tableField(machine, main, "TouchEditProcess");
+        auto* tutorial = tableField(machine, main, "tutorialProcess");
+        auto* flags = tableField(machine, main, "tutorialFlags");
+        tutorialInteractive = tutorialInteractive &&
+            machine.GetGlobals()->Get(&machine, "TUTORIAL_RECORD").m_type == GM_NULL &&
+            fieldFloat(tutorial, &machine, "playAndRecord", 0) == 0;
+        entered = editor && boolMethod(machine, player, "isWizard");
+        const bool right = fieldFloat(flags, &machine, "moveWorldRight", 0) != 0;
+        const bool left = fieldFloat(flags, &machine, "moveWorldLeft", 0) != 0;
+        if (right && !controlFrame) {
+            controlFrame = fixtureFrame;
+            startX = g_camX;
+            editorStartScreen = screenField(main, &machine, "currentScreenX");
+            editorStartLine = (int)fieldFloat(tutorial, &machine, "currentScriptLineIndex", 0);
+        }
+        moved = moved || (controlFrame && g_camX > startX + 20 &&
+                         screenField(main, &machine, "currentScreenX") == editorStartScreen + 1);
+        editorLeftSeen = editorLeftSeen || left;
+        if (left && editorLeftHoldFrames < 90) {
+            ++editorLeftHoldFrames;
+            editorStayedRight = editorStayedRight &&
+                screenField(main, &machine, "currentScreenX") == editorStartScreen + 1 &&
+                g_camX > startX + 20;
+            if (editorLeftHoldFrames == 45) {
+                auto* decorators = tableField(machine, tutorial, "decoratorList");
+                bool promptExists = false;
+                for (int i = 0; i < (int)fieldFloat(decorators, &machine, "size", 0); ++i) {
+                    const gmVariable entry = decorators->Get(i);
+                    if (entry.m_type != GM_TABLE) continue;
+                    auto* decorator = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+                    const gmVariable id = decorator->Get(&machine, "id");
+                    promptExists = promptExists || (id.m_type == GM_STRING &&
+                        !std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, id.m_value.m_ref))->GetString(),
+                                     "scrollLeftPopUp"));
+                }
+                callMethod(machine, gmVariable(tutorial), "postDraw", nullptr, 0, nullptr);
+                auto* list = tableField(machine, tutorial, "postDrawList");
+                int visibleTextures = 0;
+                if (list) {
+                    for (const auto& triangle : drawListTriangles(drawListIndex(list))) {
+                        float minX = triangle.v[0].x, maxX = minX, minY = triangle.v[0].y, maxY = minY;
+                        for (const auto& vertex : triangle.v) {
+                            minX = std::min(minX, vertex.x); maxX = std::max(maxX, vertex.x);
+                            minY = std::min(minY, vertex.y); maxY = std::max(maxY, vertex.y);
+                        }
+                        visibleTextures += triangle.tex > 0 && maxX >= triangle.left && minX <= triangle.right &&
+                            maxY >= triangle.bottom && minY <= triangle.top;
+                    }
+                }
+                editorLeftPromptVisible = promptExists && visibleTextures > 0;
+                std::fprintf(stderr, "editor return prompt: exists=%d visibleTextures=%d camera=%g screen=%d\n",
+                             promptExists, visibleTextures, g_camX,
+                             screenField(main, &machine, "currentScreenX"));
+            }
+        }
+        returned = returned || (moved && editorLeftSeen && g_camX < startX + 1 &&
+                               screenField(main, &machine, "currentScreenX") == editorStartScreen);
+        sustained = returned &&
+            fieldFloat(tutorial, &machine, "currentScriptLineIndex", 0) > editorStartLine;
+        rightStick = !returned && right ? 1 :
+            !returned && left && editorLeftHoldFrames >= 90 ? -1 : 0;
+        const bool create = fieldFloat(flags, &machine, "createEntity", 0) != 0;
+        noteReady = noteReady || (returned && create);
+        const gmVariable procs = machine.GetGlobals()->Get(&machine, "__ss_procs");
+        if (procs.m_type == GM_TABLE) {
+            auto* processes = (gmTableObject*)GM_MOBJECT(&machine, procs.m_value.m_ref);
+            const bool popupNow = processes->Get(&machine, "Platformer_PopupProcess").m_type == GM_TABLE;
+            limitPopupSeen = limitPopupSeen || popupNow;
+        }
+        bool accept = (!controlFrame ||
+            ((fixture == "editor-note" || guidedEditor()) && returned && !noteReady)) &&
+            fixtureFrame % 90 == 40;
+        if (guidedEditor() && noteReady) {
+            gmVariable currentLine(GM_NULL, 0);
+            callMethod(machine, gmVariable(tutorial), "getCurrentScriptLine", nullptr, 0, &currentLine);
+            auto* line = currentLine.m_type == GM_TABLE ?
+                (gmTableObject*)GM_MOBJECT(&machine, currentLine.m_value.m_ref) : nullptr;
+            auto* target = tableField(machine, line, "targetPos");
+            auto* cursor = tableField(machine, editor, "cursorTool");
+            gmVariable cursorPos(GM_NULL, 0);
+            callMethod(machine, gmVariable(cursor), "getPos", nullptr, 0, &cursorPos);
+            float cursorX = 0, cursorY = 0;
+            vecXY(&machine, cursorPos, cursorX, cursorY);
+            leftStickX = leftStickY = 0;
+            if (target) {
+                if (!noteOutlineAligned) noteOutlineAligned = alignedNoteOutline(machine, tutorial, line);
+                const float dx = fieldFloat(target, &machine, "x", 0) - cursorX;
+                const float dy = fieldFloat(target, &machine, "y", 0) - cursorY;
+                const float distance = std::hypot(dx, dy);
+                if (distance > 0.15f) {
+                    leftStickX = dx / distance;
+                    leftStickY = dy / distance;
+                }
+                if (distance < 0.3f && fieldFloat(line, &machine, "isPosOk", 0) != 0 &&
+                    fieldFloat(line, &machine, "created", 0) == 0 && fixtureFrame > notePressFrame + 3) {
+                    notePressFrame = fixtureFrame;
+                    accept = true;
+                }
+            } else if (!toolboxOpened) {
+                accept = fixtureFrame % 90 == 40;
+            }
+            const bool menuEnabled = fieldFloat(flags, &machine, "entityMenu", 0) != 0;
+            triangleDown = !toolboxOpened && menuEnabled && fixtureFrame % 90 == 40;
+            hostPadButton(SDL_GAMEPAD_BUTTON_NORTH, triangleDown);
+            if (boolMethod(machine, editor, "isMenuOpen")) {
+                toolboxOpened = true;
+                if (!toolboxOpenFrame) toolboxOpenFrame = fixtureFrame;
+                accept = false;
+            }
+            if (fixture == "editor-manipulation" && toolboxOpened &&
+                fixtureFrame > toolboxOpenFrame + 180 && !manipulationDone) {
+                auto* menu = tableField(machine, main, "entityMenuProcess");
+                if (!target) accept = fixtureFrame % 90 == 40;
+                SDL_Scancode direction = SDL_SCANCODE_UNKNOWN;
+                shoulderDown = false;
+                if (boolMethod(machine, editor, "isMenuOpen")) {
+                    const gmVariable page = line->Get(&machine, "targetPage");
+                    const gmVariable index = line->Get(&machine, "targetIndex");
+                    if (page.m_type == GM_INT)
+                        shoulderDown = fieldFloat(menu, &machine, "currentPage", 0) < page.m_value.m_int &&
+                            fixtureFrame % 20 == 0;
+                    if (index.m_type == GM_INT) {
+                        auto* pages = tableField(machine, menu, "pageData");
+                        const int currentPage = (int)fieldFloat(menu, &machine, "currentPage", 0);
+                        const gmVariable current = pages->Get(currentPage);
+                        auto* data = (gmTableObject*)GM_MOBJECT(&machine, current.m_value.m_ref);
+                        const int section = (int)fieldFloat(data, &machine, "currentSection", 0);
+                        const int cell = (int)fieldFloat(data, &machine, "currentCell", 0);
+                        const int wantedSection = (int)fieldFloat(line, &machine, "targetSection", 0);
+                        if (section < wantedSection) direction = SDL_SCANCODE_DOWN;
+                        else if (section > wantedSection) direction = SDL_SCANCODE_UP;
+                        else if (cell < index.m_value.m_int) direction = SDL_SCANCODE_RIGHT;
+                        else if (cell > index.m_value.m_int) direction = SDL_SCANCODE_LEFT;
+                        accept = direction == SDL_SCANCODE_UNKNOWN && fixtureFrame % 20 == 0;
+                    }
+                } else {
+                    auto* entity = tableField(machine, line, "entity");
+                    auto* outline = tableField(machine, line, "outline");
+                    auto* selection = tableField(machine, line, "target");
+                    if (selection && fieldFloat(flags, &machine, "selectEntity", 0) != 0) {
+                        accept = false;
+                        if (selectionHold < 120) {
+                            ++selectionHold;
+                            leftStickX = leftStickY = 0;
+                        } else {
+                            auto* data = tableField(machine, selection, "configureData");
+                            const float dx = fieldFloat(data, &machine, "posX", 0) - cursorX;
+                            const float dy = fieldFloat(data, &machine, "posY", 0) - cursorY;
+                            const float distance = std::hypot(dx, dy);
+                            if (distance > 0.15f) {
+                                leftStickX = dx / distance;
+                                leftStickY = dy / distance;
+                            }
+                            accept = distance < 0.3f && fixtureFrame % 20 == 0;
+                        }
+                    } else if (entity && outline) {
+                        accept = false;
+                        leftStickX = leftStickY = rightStickY = 0;
+                        auto* data = tableField(machine, entity, "configureData");
+                        auto* wanted = tableField(machine, outline, "configureData");
+                        std::vector<float> geometry;
+                        for (const char* key : {"posX", "posY"})
+                            geometry.push_back(fieldFloat(data, &machine, key, 0));
+                        for (const char* key : {"ax", "ay", "bx", "by", "cx", "cy", "dx", "dy"})
+                            geometry.push_back(fieldFloat(entity, &machine, key, 0));
+                        const int index = (int)fieldFloat(tutorial, &machine, "currentScriptLineIndex", 0);
+                        const bool stretch = fieldFloat(flags, &machine, "stickStretchEntity", 0) != 0;
+                        const bool rotate = !stretch && fieldFloat(flags, &machine, "stickRotateEntity", 0) != 0;
+                        if (gestureLine != index) {
+                            gestureLine = index;
+                            gestureHold = 0;
+                            gestureStart = geometry;
+                        }
+                        if (gestureHold < 120) {
+                            if (geometry != gestureStart || fieldFloat(outline, &machine, "ok", 0) != 0) {
+                                std::fprintf(stderr, "tutorial gesture changed during neutral input\n");
+                                tutorialInteractive = false;
+                            }
+                            ++gestureHold;
+                            if (gestureHold == 120) {
+                                if (rotate) rotateHeld = true;
+                                else if (stretch) stretchHeld = true;
+                                else moveHeld = true;
+                            }
+                        } else if (rotate) {
+                            auto* entityData = tableField(machine, entity, "configureData");
+                            const float current = std::atan2(fieldFloat(entityData, &machine, "ry", 0),
+                                                             fieldFloat(entityData, &machine, "rx", 1));
+                            const float desired = std::atan2(fieldFloat(wanted, &machine, "ry", 0),
+                                                             fieldFloat(wanted, &machine, "rx", 1));
+                            const float delta = std::remainder(desired - current, 6.2831853f);
+                            rightStick = fieldFloat(outline, &machine, "ok", 0) == 0 ? (delta > 0 ? -0.5f : 0.5f) : 0;
+                            const float side = std::hypot(geometry[4] - geometry[2], geometry[5] - geometry[3]);
+                            const float startSide = std::hypot(gestureStart[4] - gestureStart[2],
+                                                               gestureStart[5] - gestureStart[3]);
+                            const float edge = std::atan2(geometry[5] - geometry[3], geometry[4] - geometry[2]);
+                            const float startEdge = std::atan2(gestureStart[5] - gestureStart[3],
+                                                               gestureStart[4] - gestureStart[2]);
+                            const bool turned = std::fabs(std::remainder(edge - startEdge, 6.2831853f)) > 0.05f;
+                            if (turned && std::fabs(side - startSide) < 0.01f) rotateControlled = true;
+                            if (turned) {
+                                std::vector<std::pair<float, float>> polygon;
+                                std::vector<gmTableObject*> deps;
+                                if (groundPolyUncached(machine, entity, polygon, deps) && polygon.size() == 4) {
+                                    const float drawn = std::atan2(polygon[1].second - polygon[0].second,
+                                                                   polygon[1].first - polygon[0].first);
+                                    rotateRendered = rotateRendered ||
+                                        std::fabs(std::remainder(drawn - edge, 6.2831853f)) < 0.02f;
+                                }
+                            }
+                        } else if (stretch) {
+                            const float actualWidth = std::hypot(geometry[4] - geometry[2], geometry[5] - geometry[3]);
+                            const float wantedWidth = std::hypot(fieldFloat(wanted, &machine, "bx", 0) -
+                                fieldFloat(wanted, &machine, "ax", 0), fieldFloat(wanted, &machine, "by", 0) -
+                                fieldFloat(wanted, &machine, "ay", 0));
+                            rightStickY = fieldFloat(outline, &machine, "ok", 0) == 0 ?
+                                (wantedWidth > actualWidth ? 0.5f : -0.5f) : 0;
+                            stretchControlled = stretchControlled || geometry != gestureStart;
+                        } else {
+                            const float dx = fieldFloat(wanted, &machine, "posX", 0) - geometry[0];
+                            const float dy = fieldFloat(wanted, &machine, "posY", 0) - geometry[1];
+                            const float distance = std::hypot(dx, dy);
+                            if (distance > 0.15f) {
+                                leftStickX = dx / distance;
+                                leftStickY = dy / distance;
+                            }
+                            moveControlled = moveControlled || geometry != gestureStart;
+                        }
+                    } else if (!target && line && line->Get(&machine, "done").m_type == GM_INT) {
+                        accept = false;
+                        triangleDown = fixtureFrame % 90 == 40;
+                        hostPadButton(SDL_GAMEPAD_BUTTON_NORTH, triangleDown);
+                    }
+                }
+                for (SDL_Scancode key : {SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT, SDL_SCANCODE_UP, SDL_SCANCODE_DOWN})
+                    hostKey(key, direction == key && fixtureFrame % 20 == 0);
+                hostPadButton(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, shoulderDown);
+            }
+            if (toolboxOpened) {
+                retailNotes = 0;
+                auto* all = entityAllTable(&machine);
+                for (int i = 0; all && i < all->Count(); ++i) {
+                    const gmVariable entry = all->Get(i);
+                    if (entry.m_type != GM_TABLE) continue;
+                    auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+                    const gmVariable type = entity->Get(&machine, "_hostProc");
+                    retailNotes += type.m_type == GM_STRING &&
+                        !std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                                     "Platformer_EntityPacks_HillsShortMelody") &&
+                        fieldFloat(entity, &machine, "isStamp", 0) == 0 &&
+                        fieldFloat(entity, &machine, "isPreview", 0) == 0;
+                    snarePlaced = snarePlaced || (type.m_type == GM_STRING &&
+                        !std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                                     "Platformer_EntityPacks_SnareLaser") &&
+                        fieldFloat(entity, &machine, "isStamp", 0) == 0 &&
+                        fieldFloat(entity, &machine, "isPreview", 0) == 0 &&
+                        fieldFloat(entity, &machine, "isPlacing", 0) == 0);
+                    dangerPlaced = dangerPlaced || (type.m_type == GM_STRING &&
+                        !std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                                     "Platformer_EntityPacks_BrianMoverDanger") &&
+                        fieldFloat(entity, &machine, "isStamp", 0) == 0 &&
+                        fieldFloat(entity, &machine, "isPreview", 0) == 0 &&
+                        fieldFloat(entity, &machine, "isPlacing", 0) == 0);
+                }
+                if (fixture == "editor-manipulation" && dangerPlaced && snarePlaced && rotateControlled)
+                    manipulationDone = true;
+                if (fixtureFrame == toolboxOpenFrame + 120) {
+                    auto* menu = tableField(machine, main, "entityMenuProcess");
+                    auto* cell = tableField(machine, menu, "selectedCell");
+                    auto* list = tableField(machine, cell, "drawList");
+                    auto* texture = tableField(machine, cell, "bgTexture");
+                    const int handle = (int)fieldFloat(texture, &machine, "handle", 0);
+                    float minX = INFINITY, maxX = -INFINITY;
+                    for (const auto& triangle : drawListTriangles(drawListIndex(list)))
+                        if (triangle.tex == handle)
+                            for (const auto& vertex : triangle.v) {
+                                minX = std::min(minX, vertex.x);
+                                maxX = std::max(maxX, vertex.x);
+                            }
+                    toolboxLayout = maxX - minX < fieldFloat(cell, &machine, "width", 0);
+                    gmVariable currentPopup(GM_NULL, 0);
+                    callMethod(machine, gmVariable(tutorial), "getCurrentScriptLine", nullptr, 0, &currentPopup);
+                    auto* popupLine = currentPopup.m_type == GM_TABLE ?
+                        (gmTableObject*)GM_MOBJECT(&machine, currentPopup.m_value.m_ref) : nullptr;
+                    auto* bubble = tableField(machine, popupLine, "bubble");
+                    toolboxPopup = bubble && !failed(callMethod(machine, gmVariable(tutorial), "postDraw",
+                                                                  nullptr, 0, nullptr)) &&
+                        !drawListTriangles(drawListIndex(tableField(machine, tutorial, "postDrawList"))).empty();
+                    std::fprintf(stderr, "editor toolbox graphics: iconWidth=%g cellWidth=%g popup=%d interactive=%d\n",
+                                 maxX - minX, fieldFloat(cell, &machine, "width", 0), toolboxPopup, tutorialInteractive);
+                    std::vector<uint8_t> pixels;
+                    int width = 0, height = 0;
+                    if (g_draw->capture(pixels, width, height)) {
+                        const auto* centre = &pixels[(height / 2 * width + width / 2) * 4];
+                        Colour button;
+                        toolboxPopup = toolboxPopup && schemeColour("cory_blue", button) &&
+                            std::abs((int)centre[0] - (int)std::lround(button.r * 255)) <= 2 &&
+                            std::abs((int)centre[1] - (int)std::lround(button.g * 255)) <= 2 &&
+                            std::abs((int)centre[2] - (int)std::lround(button.b * 255)) <= 2;
+                    } else toolboxPopup = false;
+                    captureParityFrame();
+                }
+            }
+        }
+        hostKey(SDL_SCANCODE_RETURN, accept);
+        if (fixtureFrame == 1599) {
+            if (fixture == "editor-note") {
+                gmVariable currentLine(GM_NULL, 0);
+                callMethod(machine, gmVariable(tutorial), "getCurrentScriptLine", nullptr, 0, &currentLine);
+                auto* line = currentLine.m_type == GM_TABLE ?
+                    (gmTableObject*)GM_MOBJECT(&machine, currentLine.m_value.m_ref) : nullptr;
+                auto* texture = tableField(machine, line, "outlineTexture");
+                noteOutlineAligned = alignedNoteOutline(machine, tutorial, line);
+                int commonW = 0, commonH = 0, ps3W = 0, ps3H = 0;
+                pngSize("Platformer/images/outlines/Platformer_EntityPacks_HillsShortMelody.png", commonW, commonH);
+                pngSize("PS3_Platformer/images/outlines/Platformer_EntityPacks_HillsShortMelody.png", ps3W, ps3H);
+                std::fprintf(stderr, "editor note outline: loaded=%gx%g generic=%dx%d ps3=%dx%d offset=%g,%g\n",
+                             fieldFloat(texture, &machine, "w", 0), fieldFloat(texture, &machine, "h", 0),
+                             commonW, commonH, ps3W, ps3H,
+                             fieldFloat(tableField(machine, line, "outlineOffset"), &machine, "x", 0),
+                             fieldFloat(tableField(machine, line, "outlineOffset"), &machine, "y", 0));
+                auto* pool = tableField(machine, editor, "soundPreviewPool");
+                const int size = (int)fieldFloat(pool, &machine, "size", 0);
+                int activeBodies = 0, musicCallbacks = 0;
+                notePreviewsDormant = size > 0;
+                auto* pre = tableField(machine, main, "preDrawList");
+                callMethod(machine, gmVariable(main), "preDraw", nullptr, 0, nullptr);
+                const auto triangles = drawListTriangles(drawListIndex(pre));
+                const auto marker = makeDrawList(&machine, false);
+                auto* markerTable = (gmTableObject*)GM_MOBJECT(&machine, marker.m_value.m_ref);
+                emitTexturedShape(&machine, markerTable, tableField(machine, editor, "largeEditGrid"), 0);
+                const auto grid = drawListTriangles(drawListIndex(markerTable));
+                listOf(markerTable).childOnly = true;
+                const float sw = fieldFloat(machine.GetGlobals(), &machine, "SW", 0.61f);
+                const int sx = screenField(main, &machine, "currentScreenX");
+                const int sy = screenField(main, &machine, "currentScreenY");
+                if (!grid.empty())
+                    for (const auto& triangle : triangles) {
+                        bool matches = true;
+                        for (int v = 0; v < 3; ++v)
+                            matches = matches &&
+                                std::fabs(triangle.v[v].x - grid[0].v[v].x - (sx + 1) * 64 * sw) < 0.001f &&
+                                std::fabs(triangle.v[v].y - grid[0].v[v].y - sy * 36 * sw) < 0.001f;
+                        editorGrid = editorGrid || matches;
+                    }
+                gmVariable step(GM_NULL, 0);
+                callMethod(machine, machine.GetGlobals()->Get(&machine, "MainSequencer"),
+                           "getCurrentStep", nullptr, 0, &step);
+                const float stepValue = step.m_type == GM_INT ? (float)step.m_value.m_int :
+                    step.m_type == GM_FLOAT ? step.m_value.m_float : 0;
+                const float headX = sx * 64 * sw + std::floor(stepValue / 2) * 4 * sw;
+                for (const auto& triangle : triangles) {
+                    float minX = INFINITY, maxX = -INFINITY, minY = INFINITY, maxY = -INFINITY;
+                    for (const auto& vertex : triangle.v) {
+                        minX = std::min(minX, vertex.x); maxX = std::max(maxX, vertex.x);
+                        minY = std::min(minY, vertex.y); maxY = std::max(maxY, vertex.y);
+                    }
+                    editorPlayhead = editorPlayhead || (triangle.tex == 0 &&
+                        std::fabs(minX - headX) < 0.001f && std::fabs(maxX - headX - 4 * sw) < 0.001f &&
+                        std::fabs(minY - sy * 36 * sw) < 0.001f &&
+                        std::fabs(maxY - (sy + 1) * 36 * sw) < 0.001f);
+                }
+                std::fprintf(stderr, "editor grid: grid=%d playhead=%d interactive=%d\n",
+                             editorGrid, editorPlayhead, tutorialInteractive);
+                captureParityFrame();
+                for (int i = 0; i < size; ++i) {
+                    const gmVariable entry = pool->Get(i);
+                    auto* preview = entry.m_type == GM_TABLE ?
+                        tableField(machine, (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref), "entity") : nullptr;
+                    if (!preview) { notePreviewsDormant = false; continue; }
+                    const bool configured = preview->Get(&machine, "pbnote").m_type == GM_TABLE;
+                    const bool callback = preview->Get(&machine, "onMusicTrigger").m_type == GM_FUNCTION;
+                    activeBodies += configured;
+                    musicCallbacks += callback;
+                    notePreviewsDormant = notePreviewsDormant && !configured && !callback &&
+                        !boolMethod(machine, preview, "isEnabled");
+                }
+                std::fprintf(stderr, "editor sound previews: count=%d configured=%d musicCallbacks=%d\n",
+                             size, activeBodies, musicCallbacks);
+            }
+            std::fprintf(stderr, "editor stick: axis=%g camera=%g scriptCamera=%g screen=%d line=%g startLine=%d\n",
+                         g_padRX, g_camX, fieldFloat(tableField(machine, editor, "camPos"), &machine, "x", 0),
+                         screenField(main, &machine, "currentScreenX"),
+                         fieldFloat(tutorial, &machine, "currentScriptLineIndex", 0), editorStartLine);
+        }
+        return;
+    }
+    if (fixture == "editing") {
+        auto* editor = tableField(machine, main, "TouchEditProcess");
+        entered = editor && boolMethod(machine, player, "isWizard");
+        if (fixtureFrame == 300 && editor) {
+            auto* menu = tableField(machine, main, "entityMenuProcess");
+            const gmVariable type(machine.AllocStringObject("Platformer_EntityPacks_SingleCircleGround"));
+            callMethod(machine, gmVariable(menu), "setActiveEntityByType", &type, 1, nullptr);
+            const gmVariable position[] = {gmVariable(g_camX + 3), gmVariable(g_camY + 3)};
+            gmVariable entity(GM_NULL, 0);
+            if (!failed(callMethod(machine, gmVariable(editor), "createEntityFromMenuSelection",
+                                   position, 2, &entity)) && entity.m_type == GM_TABLE) {
+                auto* behavior = behaviorForEntityShell(&machine,
+                    (gmTableObject*)GM_MOBJECT(&machine, entity.m_value.m_ref));
+                editedID = entityFlagOwner(&machine, behavior)->Get(&machine, "_hostObjectID").m_value.m_int;
+                auto* data = tableField(machine, behavior, "configureData");
+                editedUID = (int)fieldFloat(data, &machine, "uid", 0);
+                editedX = fieldFloat(data, &machine, "posX", 0);
+                placed = true;
+            }
+        }
+        if (fixtureFrame == 350 && placed) {
+            callMethod(machine, gmVariable(editor), "onGroupBeginMoving", nullptr, 0, nullptr);
+            const gmVariable displacement = makeVec(&machine, 1.5f, 0);
+            callMethod(machine, gmVariable(editor), "onGroupMove", &displacement, 1, nullptr);
+            callMethod(machine, gmVariable(editor), "onGroupFinishMoving", nullptr, 0, nullptr);
+            auto* entity = entityByObjectID(&machine, editedID, false);
+            edited = fieldFloat(tableField(machine, entity, "configureData"), &machine, "posX", 0) > editedX + 1;
+        }
+        if (fixtureFrame == 450) {
+            const gmVariable wizard(0);
+            callMethod(machine, gmVariable(player), "setIsWizard", &wizard, 1, nullptr);
+        }
+        if (fixtureFrame > 450 && fixtureFrame < 600) {
+            played = played || boolMethod(machine, player, "isPlayerAndPlaying");
+            hostKey(SDL_SCANCODE_RIGHT, fixtureFrame < 550);
+        }
+        if (fixtureFrame == 600) {
+            hostKey(SDL_SCANCODE_RIGHT, false);
+            const gmVariable wizard(1);
+            callMethod(machine, gmVariable(player), "setIsWizard", &wizard, 1, nullptr);
+        }
+        if (fixtureFrame > 600) returned = returned || boolMethod(machine, player, "isWizard");
+        if (fixtureFrame == 650) callMethod(machine, gmVariable(main), "saveLevel", nullptr, 0, nullptr);
+        if (fixtureFrame > 750 && !saved) {
+            gmVariable filename(GM_NULL, 0);
+            if (!failed(callMethod(machine, gmVariable(main), "getCurrentCompressedAreaFilename", nullptr, 0, &filename)) &&
+                filename.m_type == GM_STRING) {
+                const std::string path = ((gmStringObject*)GM_MOBJECT(&machine, filename.m_value.m_ref))->GetString();
+                const auto bytes = readSave(path);
+                const auto text = bytes ? inflateSaveJson(*bytes) : std::nullopt;
+                if (text) {
+                    size_t at = 0;
+                    const gmVariable value = parseJsonValue(&machine, *text, at);
+                    if (value.m_type == GM_TABLE) {
+                        auto* level = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                        auto* entities = tableField(machine, level, "entitiesB");
+                        bool restored = false;
+                        for (int i = 0; entities && i < entities->Count(); ++i) {
+                            const gmVariable entry = entities->Get(i);
+                            if (entry.m_type != GM_TABLE) continue;
+                            auto* data = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+                            if ((int)fieldFloat(data, &machine, "uid", 0) == editedUID &&
+                                fieldFloat(data, &machine, "posX", 0) > editedX + 1) restored = true;
+                        }
+                        saved = restored && g_saveResult == 0 && g_saveRequests.empty() &&
+                            g_inputEnabled && savedArtifacts(machine, path, bytes->size());
+                    }
+                }
+            }
+        }
+        if (saved && fixtureFrame > 1400 && !reloading) {
+            const gmVariable name = main->Get(&machine, "levelName");
+            const gmVariable start[] = {gmVariable(machine.AllocStringObject("Platformer_Main")), gmVariable(1)};
+            gmVariable process(GM_NULL, 0);
+            const gmVariable system = machine.GetGlobals()->Get(&machine, "GameSystem");
+            if (!failed(callMethod(machine, system, "startNewProcessList", start, 2, &process)) &&
+                process.m_type == GM_TABLE) {
+                const gmVariable controller(machine.AllocStringObject("ControllerConfig"));
+                callMethod(machine, system, "runProcess", &controller, 1, nullptr);
+                const gmVariable config[] = {gmVariable(machine.AllocStringObject("myLevels")), name,
+                                             gmVariable(machine.AllocStringObject("edit"))};
+                callMethod(machine, process, "configure", config, 3, nullptr);
+                const gmVariable area(0);
+                callMethod(machine, process, "setFileArea", &area, 1, nullptr);
+                reloading = true;
+            }
+            return;
+        }
+        if (reloading && !reloaded) {
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* entity = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+                auto* data = tableField(machine, entity, "configureData");
+                if ((int)fieldFloat(data, &machine, "uid", 0) == editedUID &&
+                    fieldFloat(data, &machine, "posX", 0) > editedX + 1 &&
+                    boolMethod(machine, player, "isWizard")) {
+                    reloaded = true;
+                    hostKey(SDL_SCANCODE_RETURN, false);
+                }
+            }
+        }
+        return;
+    }
+    if (fixture == "editor") {
+        auto* tutorial = tableField(machine, main, "tutorialProcess");
+        entered = tableField(machine, main, "TouchEditProcess") && boolMethod(machine, player, "isWizard");
+        if (tutorial) {
+            const int scriptIndex = (int)fieldFloat(tutorial, &machine, "currentScriptLineIndex", 0);
+            moved = moved || scriptIndex > 2;
+        }
+        hostKey(SDL_SCANCODE_RETURN, fixtureFrame % 90 == 40);
+        if (entered && fixtureFrame == 500) {
+            auto* editor = tableField(machine, main, "TouchEditProcess");
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+                auto* entity = behaviorForEntityShell(&machine, shell);
+                if (!entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpawnPoint")) continue;
+                auto* data = tableField(machine, entity, "configureData");
+                const gmVariable position = makeVec(&machine, fieldFloat(data, &machine, "posX", 0),
+                                                     fieldFloat(data, &machine, "posY", 0));
+                const gmVariable args[] = {gmVariable(entity), position};
+                if (!failed(callMethod(machine, gmVariable(editor), "addToSelected", args, 2, nullptr))) {
+                    selected = fieldFloat(shell, &machine, "_hostSelection", 0) != 0;
+                    callMethod(machine, gmVariable(editor), "removeFromSelected", args, 1, nullptr);
+                    selected = selected && fieldFloat(shell, &machine, "_hostSelection", 0) == 0;
+                }
+                break;
+            }
+        }
+        return;
+    }
+    if (!targetID) {
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            auto* data = tableField(machine, entity, "configureData");
+            const int wantedUID = fixture == "car" ? 815 : 14063;
+            if (data && ((fixture == "fireflies" &&
+                          entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_GameStuff_FireflyCheckpoint")) ||
+                         (fixture == "bubbles" &&
+                          entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_Bubbles")) ||
+                         (fixture != "fireflies" && fixture != "bubbles" &&
+                          fieldFloat(data, &machine, "uid", 0) == wantedUID))) {
+                targetID = shell->Get(&machine, "_hostObjectID").m_value.m_int;
+                controllerID = fixture == "bubbles" ? targetID :
+                    (int)fieldFloat(entity, &machine, "vehicleEntityID", 0);
+                break;
+            }
+        }
+    }
+    auto* target = entityByObjectID(&machine, targetID, false);
+    auto* controller = entityByObjectID(&machine, controllerID, false);
+    if (!target || !controller) return;
+    if (fixture == "bubbles") {
+        auto* affecting = tableField(machine, target, "whoToBubble");
+        const int playerID = entityFlagOwner(&machine, player)->Get(&machine, "_hostObjectID").m_value.m_int;
+        const bool inside = affecting && affecting->Get(playerID).m_type == GM_TABLE;
+        if (!entered && inside) {
+            entered = true;
+            controlFrame = fixtureFrame;
+            startX = fieldFloat(playerBody, &machine, "y", 0);
+        }
+        if (!entered && !placed) {
+            auto* data = tableField(machine, target, "configureData");
+            if (!data || !boolMethod(machine, player, "isOkToControl")) return;
+            const gmVariable pos[] = {gmVariable(fieldFloat(data, &machine, "posX", 0)),
+                gmVariable(fieldFloat(data, &machine, "posY", 0) +
+                           fieldFloat(target, &machine, "animBubblesHeight", 0) / 2)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            placed = boolMethod(machine, target, "isEnabled");
+        }
+        if (entered) {
+            const int elapsed = fixtureFrame - controlFrame;
+            if (inside) ++bubbleTouchFrames;
+            sustained = bubbleTouchFrames >= 3;
+            if (elapsed < 40) {
+                hostKey(SDL_SCANCODE_SPACE, true);
+                moved = moved || fieldFloat(playerBody, &machine, "y", 0) > startX + 0.2f;
+            } else {
+                hostKey(SDL_SCANCODE_SPACE, false);
+                hostKey(SDL_SCANCODE_RIGHT, elapsed < 180);
+                returned = returned || (!inside && boolMethod(machine, player, "isPlayerAndPlaying"));
+            }
+        }
+        return;
+    }
+    if (!entered && boolMethod(machine, player, "isEntityControlled") &&
+        tableField(machine, controller, "controlledPlayer") == player) {
+        entered = true;
+        controlFrame = fixtureFrame;
+        startX = fieldFloat(tableField(machine, controller, "mainpb"), &machine, "x", 0);
+    }
+    if (!entered) {
+        if (placed) return;
+        auto* data = tableField(machine, target, "configureData");
+        if (!data || !boolMethod(machine, player, "isOkToControl")) return;
+        if (fixture == "fireflies") {
+            // Isolate takeover from authored hazards along the movement probe.
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+                auto* entity = behaviorForEntityShell(&machine, shell);
+                if (entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralDangerSpiral") ||
+                    entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralDeadlyMover")) {
+                    const gmVariable disabled(0);
+                    callMethod(machine, gmVariable(entity), "setIsEnabled", &disabled, 1, nullptr);
+                }
+            }
+        }
+        const gmVariable pos[] = {gmVariable(fieldFloat(data, &machine, "posX", 0)),
+                                  gmVariable(fieldFloat(data, &machine, "posY", 0))};
+        callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+        placed = boolMethod(machine, target, "isEnabled") && tableField(machine, target, "mainpb");
+        return;
+    }
+    const int elapsed = fixtureFrame - controlFrame;
+    if (elapsed < 120) {
+        sustained = sustained && boolMethod(machine, player, "isEntityControlled") &&
+            (int)fieldFloat(player, &machine, "entityControllerEntityID", 0) == controllerID;
+        hostKey(SDL_SCANCODE_RIGHT, elapsed >= 20 && elapsed < 100);
+        if (elapsed == 100)
+            moved = fieldFloat(tableField(machine, controller, "mainpb"), &machine, "x", 0) > startX + 0.2f;
+    } else {
+        hostKey(SDL_SCANCODE_RIGHT, false);
+        hostKey(SDL_SCANCODE_SPACE, elapsed % 30 == 0);
+        returned = returned || (!boolMethod(machine, player, "isEntityControlled") &&
+            !tableField(machine, controller, "controlledPlayer") && boolMethod(machine, player, "isPlayerAndPlaying"));
+    }
+}
+}
+
+bool parityPollEvent(SDL_Event* event) {
+    stepFixture();
+    while (SDL_PollEvent(event)) {}
+    if (g_scriptExceptions && !stopRequested) {
+        stopRequested = true;
+        event->type = SDL_EVENT_QUIT;
+        return true;
+    }
+    return false;
+}
+
+Sint16 parityGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
+    return axis == SDL_GAMEPAD_AXIS_RIGHTX ? (Sint16)(rightStick * 32767) :
+        axis == SDL_GAMEPAD_AXIS_RIGHTY ? (Sint16)(-rightStickY * 32767) :
+        axis == SDL_GAMEPAD_AXIS_LEFTX ? (Sint16)(leftStickX * 32767) :
+        axis == SDL_GAMEPAD_AXIS_LEFTY ? (Sint16)(-leftStickY * 32767) : 0;
+}
+bool parityGamepadButton(SDL_Gamepad*, SDL_GamepadButton button) {
+    return (button == SDL_GAMEPAD_BUTTON_NORTH && triangleDown) ||
+        (button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER && shoulderDown);
+}
+SDL_Joystick* parityGamepadJoystick(SDL_Gamepad* pad) {
+    return testingMappedNeutral ? reinterpret_cast<SDL_Joystick*>(&testingMappedNeutral) : SDL_GetGamepadJoystick(pad);
+}
+Sint16 parityJoystickAxis(SDL_Joystick* joystick, int axis) {
+    return testingMappedNeutral ? (axis == 2 ? -32768 : 0) : SDL_GetJoystickAxis(joystick, axis);
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    fixture = argv[1];
+    testingMappedNeutral = true;
+    pollGamepadAxes(nullptr);
+    testingMappedNeutral = false;
+    if (g_padRX != 0) {
+        std::fprintf(stderr, "mapped neutral stick was replaced by an unrelated raw joystick axis\n");
+        return 1;
+    }
+    if (fixture != "car" && fixture != "ufo" && fixture != "editor" && fixture != "editor-stick" &&
+        fixture != "editor-note" && fixture != "editor-toolbox" && fixture != "editor-manipulation" &&
+        fixture != "editing" && fixture != "selection" &&
+        fixture != "fireflies" && fixture != "bubbles") return 1;
+    char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
+    if (!mkdtemp(directory)) return 1;
+    const char* level = fixture == "car" ? "carTutorial" :
+        fixture == "ufo" ? "colinUFO" : fixture == "fireflies" ? "beckSpiralStaircase" :
+        fixture == "bubbles" ? "colinUnderwater" :
+        (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
+    const char* mode = fixture == "editor" || fixture == "editor-stick" ||
+        fixture == "editor-note" || guidedEditor() ? "editPlay" :
+        (fixture == "editing" || fixture == "selection") ? "edit" : "play";
+    std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
+                                     "--frames", fixture == "editor-manipulation" ? "14000" :
+                                         fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" :
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : "1000",
+                                     "--save-dir", directory};
+    std::vector<char*> pointers;
+    for (auto& arg : args) pointers.push_back(arg.data());
+    const int result = soundshapes_host_entry((int)pointers.size(), pointers.data());
+    std::fprintf(stderr, "retail parity %s: entered=%d sustained=%d moved=%d returned=%d selected=%d placed=%d edited=%d played=%d saved=%d reloaded=%d exceptions=%d\n",
+                 fixture.c_str(), entered, sustained, moved, returned, selected, placed, edited, played, saved, reloaded, g_scriptExceptions);
+    std::filesystem::remove_all(directory);
+    if (fixture == "editor-note") {
+        std::fprintf(stderr, "editor note preview: ready=%d limitPopup=%d previewsDormant=%d\n",
+                     noteReady, limitPopupSeen, notePreviewsDormant);
+        return result || g_scriptExceptions || !entered || !moved || !returned || !noteReady ||
+            !tutorialInteractive || !editorGrid || !editorPlayhead ||
+            limitPopupSeen || !notePreviewsDormant || !editorLeftPromptVisible || !editorStayedRight || !noteOutlineAligned;
+    }
+    if (fixture == "editor-manipulation") {
+        std::fprintf(stderr, "editor gestures: moved=%d stretched=%d moveNeutral=%d stretchNeutral=%d rotateNeutral=%d rotated=%d rotateDrawn=%d danger=%d limitPopup=%d done=%d\n",
+                     moveControlled, stretchControlled, moveHeld, stretchHeld, rotateHeld, rotateControlled,
+                     rotateRendered, dangerPlaced, limitPopupSeen, manipulationDone);
+        std::fprintf(stderr, "editor snare: placed=%d\n", snarePlaced);
+        return result || g_scriptExceptions || !tutorialInteractive || !moveControlled || !stretchControlled ||
+            !moveHeld || !stretchHeld || !rotateHeld || !rotateControlled || !rotateRendered || limitPopupSeen ||
+            selectionHold != 120 || !manipulationDone || !toolboxLayout || !toolboxPopup;
+    }
+    if (fixture == "editor-toolbox") {
+        std::fprintf(stderr, "editor toolbox: notes=%d opened=%d held=%d outlineAligned=%d\n",
+                     retailNotes, toolboxOpened, fixtureFrame - toolboxOpenFrame, noteOutlineAligned);
+        return result || g_scriptExceptions || !editorLeftPromptVisible || !editorStayedRight ||
+            !noteOutlineAligned || !toolboxOpened || retailNotes != 4 || fixtureFrame - toolboxOpenFrame < 300 ||
+            !tutorialInteractive || !toolboxLayout || !toolboxPopup;
+    }
+    if (fixture == "selection") return result || g_scriptExceptions || !selected;
+    if (fixture == "editor-stick")
+        return result || g_scriptExceptions || !entered || !moved || !returned ||
+            !editorLeftPromptVisible || !editorStayedRight;
+    if (fixture == "editing") return result || g_scriptExceptions || !entered || !placed || !edited || !played || !returned || !saved || !reloaded;
+    return result || g_scriptExceptions || !entered || !moved || (fixture == "editor" && !selected) ||
+        (fixture != "editor" && (!sustained || !returned));
+}

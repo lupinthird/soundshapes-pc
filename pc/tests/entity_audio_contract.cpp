@@ -35,6 +35,23 @@ int main() {
     sample.rate = 48000;
     sample.mono.assign(256, 1);
     g_samples["fixture.wav"] = std::make_shared<const Sample>(sample);
+    g_samples["unload.wav"] = std::make_shared<const Sample>(sample);
+    machine.RegisterLibraryFunction("unloadAllSounds", gm_audioUnloadAllSounds, "Audio");
+    machine.RegisterLibraryFunction("unloadSound", gm_audioUnloadSound, "Audio");
+    const gmVariable audio = machine.GetGlobals()->Get(&machine, "Audio");
+    gmVariable unloadResult;
+    if (failed(callMethod(machine, audio, "unloadAllSounds", nullptr, 0, &unloadResult)) ||
+        unloadResult.m_type != GM_NULL || g_samples.count("fixture.wav") != 1) return 1;
+    const int retainedVoice = g_audio.play(g_samples["unload.wav"], 60, 1, 0);
+    const gmVariable unloadPath(machine.AllocStringObject("unload.wav"));
+    if (!retainedVoice || failed(callMethod(machine, audio, "unloadSound", &unloadPath, 1, &unloadResult)) ||
+        unloadResult.m_type != GM_NULL || g_samples.count("unload.wav") != 0 ||
+        g_samples.count("fixture.wav") != 1) return 1;
+    float retainedOutput[2]{};
+    g_audio.mix(retainedOutput, 1);
+    if (retainedOutput[0] != 1 || retainedOutput[1] != 1) return 1;
+    g_audio.stop(retainedVoice);
+    g_audio.mix(retainedOutput, 1);
     auto call = [&](gmTableObject* receiver, const char* method, const gmVariable* args, int count) {
         gmVariable result;
         result.Nullify();
@@ -46,6 +63,56 @@ int main() {
     };
     auto getFloat = [](gmVariable v) { return v.m_type == GM_FLOAT ? v.m_value.m_float : -99.0f; };
     auto near = [](float a, float b) { return std::abs(a - b) < 0.0001f; };
+    machine.RegisterLibraryFunction("loadSoundSlicker", gm_audioLoadSlicker, "Audio");
+    machine.RegisterLibraryFunction("spawnSoundSlicker", gm_audioSpawnSlicker, "Audio");
+    machine.RegisterLibraryFunction("playSoundSlicker", gm_audioPlaySlicker, "Audio");
+    machine.RegisterLibraryFunction("getNumDiracDSPsUsed", gm_audioSlickersUsed, "Audio");
+    machine.RegisterLibraryFunction("getNumDiracDSPsFree", gm_audioSlickersFree, "Audio");
+    machine.RegisterLibraryFunction("checkDiracPoolIntegrity", gm_audioSlickerIntegrity, "Audio");
+    gmVariable slickerArgs[] = {gmVariable(machine.AllocStringObject("fixture.wav")),
+        gmVariable(100.0f), gmVariable(0), gmVariable(1.0f), gmVariable(0.9f)};
+    gmVariable slickerResult;
+    if (failed(callMethod(machine, audio, "loadSoundSlicker", slickerArgs, 1, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || slickerResult.m_value.m_int != 1 ||
+        failed(callMethod(machine, audio, "spawnSoundSlicker", slickerArgs, 5, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || !slickerResult.m_value.m_int) return 1;
+    const int slickerID = slickerResult.m_value.m_int;
+    if (failed(callMethod(machine, audio, "getNumDiracDSPsUsed", nullptr, 0, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || slickerResult.m_value.m_int != 1 ||
+        failed(callMethod(machine, audio, "getNumDiracDSPsFree", nullptr, 0, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || slickerResult.m_value.m_int != 6 ||
+        failed(callMethod(machine, audio, "checkDiracPoolIntegrity", nullptr, 0, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || slickerResult.m_value.m_int != 0) return 1;
+    g_audio.mix(retainedOutput, 1);
+    if (retainedOutput[0] != 0 || !g_audio.alive(slickerID)) return 1;
+    gmVariable playSlickerArgs[] = {gmVariable(slickerID), gmVariable(1.0f), gmVariable(1), gmVariable(0.5f)};
+    if (failed(callMethod(machine, audio, "playSoundSlicker", playSlickerArgs, 4, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || slickerResult.m_value.m_int != slickerID) return 1;
+    g_audio.mix(retainedOutput, 1);
+    if (!near(retainedOutput[0], 0) || !near(retainedOutput[1], 0.5f)) return 1;
+    g_audio.stop(slickerID);
+    g_audio.mix(retainedOutput, 1);
+    if (failed(callMethod(machine, audio, "checkDiracPoolIntegrity", nullptr, 0, &slickerResult)) ||
+        slickerResult.m_type != GM_INT || slickerResult.m_value.m_int != 1) return 1;
+    machine.RegisterLibraryFunction("setVoiceSpeed", gm_audioSetSpeed, "Audio");
+    machine.RegisterLibraryFunction("getVoiceSpeed", gm_audioGetSpeed, "Audio");
+    const int speedVoice = g_audio.play(g_samples["fixture.wav"], 60, 1, 0);
+    gmVariable speedArgs[] = {gmVariable(speedVoice), gmVariable(2.0f), gmVariable(100.0f)};
+    gmVariable speedResult;
+    if (!speedVoice || failed(callMethod(machine, audio, "setVoiceSpeed", speedArgs, 3, nullptr)) ||
+        failed(callMethod(machine, audio, "getVoiceSpeed", speedArgs, 1, &speedResult)) ||
+        !near(getFloat(speedResult), 1.0f)) return 1;
+    g_audio.updatePitchBends(25);
+    if (failed(callMethod(machine, audio, "getVoiceSpeed", speedArgs, 1, &speedResult)) ||
+        !near(getFloat(speedResult), 1.25f)) return 1;
+    speedArgs[1] = gmVariable(0.5f);
+    speedArgs[2] = gmVariable(30);
+    if (failed(callMethod(machine, audio, "setVoiceSpeed", speedArgs, 3, nullptr)) ||
+        failed(callMethod(machine, audio, "getVoiceSpeed", speedArgs, 1, &speedResult)) ||
+        !near(getFloat(speedResult), 0.5f)) return 1;
+    g_audio.stop(speedVoice);
+    if (failed(callMethod(machine, audio, "getVoiceSpeed", speedArgs, 1, &speedResult)) ||
+        !near(getFloat(speedResult), 0.0f)) return 1;
     gmVariable mixerID = call(behavior, "getMixerID", nullptr, 0);
     if (mixerID.m_type != GM_INT || mixerID.m_value.m_int != 1000000 + entityTypeID("fixture") ||
         call(shell, "getMixerID", nullptr, 0).m_value.m_int != mixerID.m_value.m_int) return 1;
@@ -175,6 +242,26 @@ int main() {
                             gmVariable(GM_NULL, 0), pitchArgs, 2, nullptr))) return 1;
     g_audio.mix(pitchOutput, 2);
     if (!near(pitchOutput[2] - pitchOutput[0], 1.0f / 128)) return 1;
+    gmVariable bendArgs[] = {gmVariable(changingVoice), gmVariable(60), gmVariable(100)};
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_audioSetVoicePitchBend),
+                            gmVariable(GM_NULL, 0), bendArgs, 3, nullptr))) return 1;
+    g_audio.updatePitchBends(50);
+    g_audio.setPosition(changingVoice, 0);
+    g_audio.mix(pitchOutput, 2);
+    if (!near(pitchOutput[2], 1.5f / 128)) return 1;
+    bendArgs[1] = gmVariable(96);
+    bendArgs[2] = gmVariable(0);
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_audioSetVoicePitchBend),
+                            gmVariable(GM_NULL, 0), bendArgs, 3, nullptr))) return 1;
+    g_audio.updatePitchBends(16.666667f);
+    g_audio.setPosition(changingVoice, 0);
+    g_audio.mix(pitchOutput, 2);
+    if (!near(pitchOutput[2], 16.0f / 128)) return 1;
+    gmVariable fadeArgs[] = {gmVariable(changingVoice), gmVariable(100)};
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_audioFadeOutVoice),
+                            gmVariable(GM_NULL, 0), fadeArgs, 2, nullptr))) return 1;
+    g_audio.updateFades(50);
+    if (!near(g_audio.voiceVolume(changingVoice), 0.5f)) return 1;
     g_audio.stop(changingVoice);
     g_audio.mix(pitchOutput, 1);
     gmVariable playArgs[] = {gmVariable(machine.AllocStringObject("note-ramp.wav")),
