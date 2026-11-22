@@ -72,6 +72,133 @@ int main() {
     if (nextNoteStep(5) != 28) return 1;
 
     gmMachine machine;
+    auto invoke = [&](gmCFunction fn, const gmVariable* args, int count, gmVariable* result) {
+        return !failed(callFunction(machine, machine.AllocFunctionObject(fn),
+                                    gmVariable(GM_NULL, 0), args, count, result));
+    };
+    const gmVariable mainBpm(123), mainNote(2), restoreBpm(120);
+    gmVariable mainPeriod, mainNoteTime;
+    if (!invoke(gm_setBPM, &mainBpm, 1, nullptr) ||
+        !invoke(gm_seqMsPerStep, nullptr, 0, &mainPeriod) ||
+        !invoke(gm_seqNoteTime, &mainNote, 1, &mainNoteTime) ||
+        mainPeriod.m_type != GM_FLOAT || mainPeriod.m_value.m_float != 60.97560501098633f ||
+        mainNoteTime.m_type != GM_FLOAT || mainNoteTime.m_value.m_float != 243.9024200439453f ||
+        !invoke(gm_setBPM, &restoreBpm, 1, nullptr)) {
+        std::fputs("main sequencer native float timing failed\n", stderr); return 1;
+    }
+    const gmVariable fractionalMainBpm(123.9f);
+    gmVariable readBpm, remaining;
+    if (!invoke(gm_setBPM, &fractionalMainBpm, 1, nullptr) ||
+        !invoke(gm_getBPM, nullptr, 0, &readBpm) ||
+        readBpm.m_type != GM_INT || readBpm.m_value.m_int != 123 ||
+        !invoke(gm_seqMsTillNext, nullptr, 0, &remaining) ||
+        remaining.m_type != GM_FLOAT || remaining.m_value.m_float != 0.0f) {
+        std::fputs("main sequencer BPM conversion/reset failed\n", stderr); return 1;
+    }
+    g_seqAcc = g_seqMs - 20.0;
+    const gmVariable preserveBpm[] = {restoreBpm, gmVariable(1)};
+    if (!invoke(gm_setBPM, preserveBpm, 2, nullptr) ||
+        !invoke(gm_seqMsTillNext, nullptr, 0, &remaining) ||
+        remaining.m_type != GM_FLOAT || remaining.m_value.m_float != 20.0f) {
+        std::fputs("main sequencer BPM preservation failed\n", stderr); return 1;
+    }
+    const gmVariable fourSteps(4);
+    if (!invoke(gm_seqSetNumSteps, &fourSteps, 1, nullptr) ||
+        !invoke(gm_seqMsTillNext, nullptr, 0, &remaining) ||
+        remaining.m_type != GM_FLOAT || remaining.m_value.m_float != 0.0f) {
+        std::fputs("main sequencer pattern-length timer reset failed\n", stderr); return 1;
+    }
+    if (!invoke(gm_setBPM, &restoreBpm, 1, nullptr)) return 1;
+    g_seqMs = 10;
+    g_seqAcc = 0;
+    g_seqRunning = false;
+    stepSequencer(machine, 3);
+    if (g_seqStep != 0 || !invoke(gm_seqMsTillNext, nullptr, 0, &remaining) ||
+        remaining.m_type != GM_FLOAT || remaining.m_value.m_float != 7.0f) {
+        std::fputs("stopped main sequencer countdown failed\n", stderr); return 1;
+    }
+    g_seqRunning = true;
+    stepSequencer(machine, 40);
+    if (g_seqStep != 1 || !invoke(gm_seqMsTillNext, nullptr, 0, &remaining) ||
+        remaining.m_type != GM_FLOAT || remaining.m_value.m_float != 10.0f) {
+        std::fputs("main sequencer single-step catchup failed\n", stderr); return 1;
+    }
+    const gmVariable fastBpm(15000);
+    if (!invoke(gm_setBPM, &fastBpm, 1, nullptr)) return 1;
+    g_seqStep = 0;
+    stepSequencer(machine, 0.1f);
+    if (g_seqStep != 1 || !invoke(gm_seqMsTillNext, nullptr, 0, &remaining) ||
+        remaining.m_type != GM_FLOAT || remaining.m_value.m_float != 0.3999999761581421f) {
+        std::fprintf(stderr, "main sequencer submillisecond period failed: step=%d remaining=%.9g period=%.9g\n",
+                     g_seqStep, remaining.m_value.m_float, g_seqMs); return 1;
+    }
+    if (!invoke(gm_setBPM, &restoreBpm, 1, nullptr)) return 1;
+    g_seqRunning = false;
+    g_seqStep = 0;
+    g_seqMs = seqPeriodMs(120.0f);
+    g_seqAcc = 0;
+    auto* serializedSequence = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "serializedSequence", gmVariable(serializedSequence));
+    serializedSequence->Set(&machine, "size", gmVariable(6));
+    serializedSequence->Set(&machine, 0, gmVariable(2));
+    serializedSequence->Set(&machine, 1, gmVariable(-1));
+    serializedSequence->Set(&machine, 2, gmVariable(4));
+    serializedSequence->Set(&machine, 3, gmVariable(1.0f));
+    serializedSequence->Set(&machine, 5, gmVariable(1));
+    const gmVariable sequenceArg(serializedSequence);
+    gmVariable encoded;
+    if (!invoke(gm_sequenceToString, &sequenceArg, 1, &encoded) || encoded.m_type != GM_STRING ||
+        std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, encoded.m_value.m_ref))->GetString(), "z2001") != 0)
+        return 1;
+    const gmVariable decodeArgs[] = {encoded, sequenceArg};
+    gmVariable decoded;
+    if (!invoke(gm_sequenceFromString, decodeArgs, 2, &decoded) ||
+        decoded.m_type != GM_TABLE || GM_MOBJECT(&machine, decoded.m_value.m_ref) != serializedSequence ||
+        serializedSequence->Get(&machine, "size").m_value.m_int != 4 ||
+        serializedSequence->Get(0).m_value.m_int != 2 || serializedSequence->Get(1).m_value.m_int != 0 ||
+        serializedSequence->Get(2).m_value.m_int != 0 || serializedSequence->Get(3).m_value.m_int != 1 ||
+        serializedSequence->Get(5).m_value.m_int != 1) return 1;
+    const gmVariable invalidArgs[] = {gmVariable(machine.AllocStringObject("012")), sequenceArg};
+    if (!invoke(gm_sequenceFromString, invalidArgs, 2, &decoded) || !decoded.IsNull() ||
+        serializedSequence->Get(&machine, "size").m_value.m_int != 4) return 1;
+    const gmVariable unusualArgs[] = {gmVariable(machine.AllocStringObject("z3/")), sequenceArg};
+    if (!invoke(gm_sequenceFromString, unusualArgs, 2, &decoded) ||
+        serializedSequence->Get(0).m_value.m_int != 3 || serializedSequence->Get(1).m_value.m_int != -1 ||
+        serializedSequence->Get(&machine, "size").m_value.m_int != 2) return 1;
+    if (!invoke(gm_sequenceToString, &sequenceArg, 1, &encoded) || encoded.m_type != GM_STRING ||
+        std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, encoded.m_value.m_ref))->GetString(), "z") != 0)
+        return 1;
+    serializedSequence->Set(&machine, "size", gmVariable(1026));
+    for (int i = 0; i < 1026; ++i) serializedSequence->Set(&machine, i, gmVariable(1));
+    if (!invoke(gm_sequenceToString, &sequenceArg, 1, &encoded) || encoded.m_type != GM_STRING ||
+        std::strlen(((gmStringObject*)GM_MOBJECT(&machine, encoded.m_value.m_ref))->GetString()) != 1025)
+        return 1;
+    auto* packed = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "packedSequence", gmVariable(packed));
+    const gmVariable tableArgs[] = {sequenceArg, gmVariable(packed)};
+    serializedSequence->Set(&machine, "size", gmVariable(18));
+    serializedSequence->Set(&machine, 0, gmVariable(3));
+    serializedSequence->Set(&machine, 1, gmVariable(4));
+    serializedSequence->Set(&machine, 2, gmVariable(1.0f));
+    if (!invoke(gm_sequenceToTable, tableArgs, 2, &decoded) ||
+        decoded.m_type != GM_TABLE || GM_MOBJECT(&machine, decoded.m_value.m_ref) != packed ||
+        packed->Get(0).m_type != GM_INT || (uint32_t)packed->Get(0).m_value.m_int != 0x55555553u ||
+        !packed->Get(1).IsNull()) return 1;
+    packed->Set(&machine, 0, gmVariable(GM_NULL, 0));
+    packed->Set(&machine, 2, gmVariable(-1));
+    packed->Set(&machine, 15, gmVariable(0));
+    packed->Set(&machine, 16, gmVariable(-1));
+    const gmVariable unpackArgs[] = {gmVariable(packed), sequenceArg};
+    if (!invoke(gm_sequenceFromTable, unpackArgs, 2, &decoded) ||
+        decoded.m_type != GM_TABLE ||
+        serializedSequence->Get(&machine, "size").m_value.m_int != 32 ||
+        serializedSequence->Get(0).m_value.m_int != 3 ||
+        serializedSequence->Get(15).m_value.m_int != 3 ||
+        serializedSequence->Get(16).m_value.m_int != 0) return 1;
+    auto* emptyPacked = machine.AllocTableObject();
+    const gmVariable emptyArgs[] = {gmVariable(emptyPacked), sequenceArg};
+    if (!invoke(gm_sequenceFromTable, emptyArgs, 2, &decoded) || !decoded.IsNull() ||
+        serializedSequence->Get(&machine, "size").m_value.m_int != 32) return 1;
     gmVariable first, second;
     if (failed(callFunction(machine, machine.AllocFunctionObject(gm_independentSequencer),
                             gmVariable(GM_NULL, 0), nullptr, 0, &first)) ||
@@ -97,6 +224,26 @@ int main() {
         !independentFloat(first, "getMSPerStep", 7500.0f / 98) ||
         !independentFloat(first, "getMSTillNextStep", 0)) {
         std::fputs("independent sequencer defaults failed\n", stderr); return 1;
+    }
+    if (failed(callMethod(machine, first, "start", nullptr, 0, nullptr))) return 1;
+    stepSequencer(machine, 0);
+    if (!independentInt(first, "getCurrentStep", 0) ||
+        failed(callMethod(machine, first, "stop", nullptr, 0, nullptr))) {
+        std::fputs("independent sequencer zero-delta service failed\n", stderr); return 1;
+    }
+    const gmVariable fractionalPeriodBpm(123), quarterNote(2);
+    gmVariable periodResult, noteTimeResult;
+    if (failed(callMethod(machine, first, "setBPM", &fractionalPeriodBpm, 1, nullptr)) ||
+        failed(callMethod(machine, first, "getMSPerStep", nullptr, 0, &periodResult)) ||
+        failed(callMethod(machine, first, "getNoteTime", &quarterNote, 1, &noteTimeResult)) ||
+        periodResult.m_type != GM_FLOAT || periodResult.m_value.m_float != 60.97560501098633f ||
+        noteTimeResult.m_type != GM_FLOAT || noteTimeResult.m_value.m_float != 243.9024200439453f) {
+        std::fputs("independent sequencer native float timing failed\n", stderr); return 1;
+    }
+    stepIndependentSequencers(machine, 1);
+    if (failed(callMethod(machine, first, "getMSTillNextStep", nullptr, 0, &periodResult)) ||
+        periodResult.m_type != GM_FLOAT || periodResult.m_value.m_float != 59.97560501098633f) {
+        std::fputs("independent sequencer native period failed\n", stderr); return 1;
     }
     const gmVariable bpm(120);
     const gmVariable twoSteps(2);
@@ -570,6 +717,8 @@ int main() {
     if (g_seqPattern != 1 || g_seqStep != 1 || fieldFloat(patternAction, &machine, "count", 0) != 3)
         return 1;
     stepSequencer(machine, 70);
+    if (g_seqPattern != 1 || g_seqStep != 2) return 1;
+    for (int i = 0; i < 6; ++i) stepSequencer(machine, 10);
     if (g_seqPattern != 0 || g_seqStep != 0) return 1;
     const gmVariable shorter(2);
     if (failed(callFunction(machine, machine.AllocFunctionObject(gm_seqSetNumSteps),
@@ -602,5 +751,107 @@ int main() {
     if (snapshotDestructions != 1) {
         std::fputs("trigger actions retained after removal\n", stderr); return 1;
     }
+    auto* scale = machine.AllocTableObject();
+    scale->Set(&machine, "_hostProc", gmVariable(machine.AllocStringObject("Platformer_ScaleOfTheWorld")));
+    machine.GetGlobals()->Set(&machine, "scaleFixture", gmVariable(scale));
+    installProcessMethods(machine, gmVariable(scale));
+    auto* position = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "scalePosition", gmVariable(position));
+    auto scaleInt = [&](const char* name, int expected, const gmVariable* args = nullptr, int count = 0) {
+        gmVariable value;
+        if (failed(callMethod(machine, gmVariable(scale), name, args, count, &value)) ||
+            value.m_type != GM_INT || value.m_value.m_int != expected) {
+            std::fprintf(stderr, "scale %s expected %d\n", name, expected);
+            return false;
+        }
+        return true;
+    };
+    auto scaleSet = [&](const char* name, int value) {
+        const gmVariable argument(value);
+        return !failed(callMethod(machine, gmVariable(scale), name, &argument, 1, nullptr));
+    };
+    auto* playerEntities = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "__ss_all", gmVariable(playerEntities));
+    const int emptyTranspose = (int)(-9999999.0f / (7.0f * 2.440000057220459f));
+    if (!scaleInt("getCurrentTransposeIndex", emptyTranspose)) return 1;
+    auto addScaleEntity = [&](int slot, bool player, float y) {
+        auto* shell = machine.AllocTableObject();
+        shell->Set(&machine, "_hostPlayer", gmVariable(player ? 1 : 0));
+        auto* behavior = machine.AllocTableObject();
+        behavior->Set(&machine, "Entity", gmVariable(shell));
+        auto* physics = machine.AllocTableObject();
+        auto* body = machine.AllocTableObject();
+        body->Set(&machine, "y", gmVariable(y));
+        physics->Set(&machine, "body", gmVariable(body));
+        behavior->Set(&machine, "PhysicsData", gmVariable(physics));
+        playerEntities->Set(&machine, slot, gmVariable(behavior));
+        return body;
+    };
+    addScaleEntity(0, false, 999.0f);
+    auto* lowerPlayer = addScaleEntity(1, true, -40.0f);
+    auto* higherPlayer = addScaleEntity(2, true, 80.0f);
+    if (!scaleInt("getCurrentTransposeIndex", 4)) return 1;
+    higherPlayer->Set(&machine, "y", gmVariable(-50.0f));
+    if (!scaleInt("getCurrentTransposeIndex", -2)) return 1;
+    lowerPlayer->Set(&machine, "y", gmVariable(-99999999.0f));
+    higherPlayer->Set(&machine, "y", gmVariable(-99999999.0f));
+    if (!scaleInt("getCurrentTransposeIndex", emptyTranspose)) return 1;
+    const gmVariable positionArgs[] = {gmVariable(position), gmVariable(0)};
+    position->Set(&machine, "y", gmVariable(0.0f));
+    if (!scaleInt("getRootNote", 48) || !scaleInt("getNumNotesPerOctave", 7) ||
+        !scaleInt("getNoteWithPositionAndOffset", 48, positionArgs, 2)) return 1;
+    position->Set(&machine, "y", gmVariable(20.74f));
+    if (!scaleInt("getNoteIndexWithPositionAndOffset", 0, positionArgs, 2) ||
+        !scaleInt("getNoteWithPositionAndOffset", 60, positionArgs, 2)) return 1;
+    position->Set(&machine, "y", gmVariable(-1.22f));
+    if (!scaleInt("getNoteWithPositionAndOffset", 60, positionArgs, 2)) return 1;
+    position->Set(&machine, "y", gmVariable(-40.0f));
+    const gmVariable penArgs[] = {gmVariable(position), gmVariable(1)};
+    if (!scaleInt("getTransposeIndex", -2, positionArgs, 2) ||
+        !scaleInt("getTransposeIndex", -1, penArgs, 2)) return 1;
+    const gmVariable boundsArgs[] = {gmVariable(-2), gmVariable(1)};
+    gmVariable bound;
+    if (failed(callMethod(machine, gmVariable(scale), "getTransposeBottom", boundsArgs, 2, &bound)) ||
+        bound.m_type != GM_FLOAT || std::abs(bound.m_value.m_float - -73.2f) > 0.001f ||
+        failed(callMethod(machine, gmVariable(scale), "getTransposeTop", boundsArgs, 2, &bound)) ||
+        bound.m_type != GM_FLOAT || std::abs(bound.m_value.m_float - -36.6f) > 0.001f) return 1;
+    position->Set(&machine, "y", gmVariable(-1.22f));
+    const gmVariable advancedArgs[] = {gmVariable(position), gmVariable(14)};
+    if (!scaleInt("getNoteWithPositionAndOffset", 84, advancedArgs, 2)) return 1;
+    if (!scaleSet("setModeIndex", -1) || !scaleInt("getModeIndex", -1) ||
+        !scaleInt("getRootNote", 47) || !scaleSet("setModeIndex", -7) ||
+        !scaleInt("getRootNote", 24) || !scaleSet("setModeIndex", 7) ||
+        !scaleInt("getRootNote", 60) || !scaleSet("setTranspose", 50) ||
+        !scaleInt("getRootNote", 95) || !scaleSet("setTranspose", -100) ||
+        !scaleInt("getRootNote", 0) || !scaleSet("setTranspose", 0) ||
+        !scaleSet("setModeIndex", 0)) return 1;
+    const int roots[] = {48, 48, 45, 48};
+    const int sizes[] = {7, 5, 7, 12};
+    const char* names[] = {"MAJ", "PEN", "MIN", "CHR"};
+    const std::vector<std::vector<int>> notes = {
+        {48, 50, 52, 53, 55, 57, 59},
+        {48, 50, 52, 55, 57, 60, 62, 64, 67, 69, 72, 74, 76, 79, 81},
+        {45, 47, 48, 50, 52, 53, 55, 57, 59, 60, 62, 64, 65, 67, 69},
+        {48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64}
+    };
+    position->Set(&machine, "y", gmVariable(0.0f));
+    for (int i = 0; i < 4; ++i) {
+        gmVariable name;
+        if (!scaleSet("setScaleIndex", i) || !scaleInt("getRootNote", roots[i]) ||
+            !scaleInt("getNumNotesPerOctave", sizes[i]) ||
+            failed(callMethod(machine, gmVariable(scale), "getCurrentScaleDescription", nullptr, 0, &name)) ||
+            name.m_type != GM_STRING ||
+            std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString(), names[i]))
+            return 1;
+        for (size_t j = 0; j < notes[i].size(); ++j) {
+            const gmVariable args[] = {gmVariable(position), gmVariable((int)j + 1)};
+            if (!scaleInt("getNoteWithPositionAndOffset", notes[i][j], args, 2)) return 1;
+        }
+    }
+    if (failed(callMethod(machine, gmVariable(scale), "nextScale", nullptr, 0, nullptr)) ||
+        !scaleInt("getScaleIndex", 0) ||
+        failed(callMethod(machine, gmVariable(scale), "lastScale", nullptr, 0, nullptr)) ||
+        !scaleInt("getScaleIndex", 3) || !scaleSet("setModeIndex", 16777217) ||
+        !scaleInt("getModeIndex", 16777217)) return 1;
     return 0;
 }

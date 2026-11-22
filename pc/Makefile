@@ -116,6 +116,21 @@ tick_contract_test: build/tick_contract_test
 entity_manager_contract_test: build/entity_manager_contract_test
 	./build/entity_manager_contract_test
 
+build/retail_parity_contract_test: libgm tests/retail_parity_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/jef.hpp src/draw.hpp src/fsa.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/retail_parity_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+file_contract_test: build/file_contract_test
+	./build/file_contract_test
+
+build/file_contract_test: libgm tests/file_contract.cpp src/gm_run.cpp src/vfs.cpp src/vfs.hpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/file_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
 build/entity_manager_contract_test: libgm tests/entity_manager_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \

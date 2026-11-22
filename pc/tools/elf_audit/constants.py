@@ -4,7 +4,8 @@
 Uses the annotated disassembly from disasm.py. A straight-line simulation tracks integer
 registers (li/lis/ori/addi/addic/mov), float registers (lfs/lfd with resolved memory,
 fmr), and 4-byte stack slots (stw/stfs). At each call to a setter taking (r5=name,
-r6=&gmVariable) the stacked {type, value} is decoded.
+r6=&gmVariable) the stacked {type, value} is decoded. Literal string allocation
+and the native string-variable constructors replace previously stacked values.
 """
 import json, re, struct, sys
 
@@ -45,6 +46,14 @@ for line in open(ANN):
             regs[ops[0]] = ('int', (regs[ops[1]][1] + lo) & 0xffffffff if op != 'ori' else regs[ops[1]][1] | lo)
         else:
             regs.pop(ops[0], None)
+    elif op == 'clrldi' and len(ops) == 3 and ops[2] == '32':
+        value = regs.get(ops[1])
+        if value and value[0] == 'int' and value[1] is not None:
+            regs[ops[0]] = ('int', value[1] & 0xffffffff)
+        elif value:
+            regs[ops[0]] = value
+        else:
+            regs.pop(ops[0], None)
     elif op in ('lfs', 'lfd') and ops:
         mm = mem_re.search(note)
         if mm: fregs[ops[0]] = float(mm.group(2))
@@ -69,6 +78,16 @@ for line in open(ANN):
             else: stack[o] = ('f', fregs.get(ops[0]))
     elif op == 'bl':
         target = ops[0].split()[0][2:] if ops else ''
+        returned_string = None
+        if target in ('e06b4', 'e0804'):
+            literal = regs.get('4')
+            if literal and literal[0] == 'str':
+                returned_string = literal
+        elif target in ('319fa0', '319fb0'):
+            var = regs.get('3')
+            if var and var[0] == 'sp' and var[1] is not None:
+                stack[var[1]] = ('r', ('int', 37))
+                stack[var[1] + 4] = ('r', regs.get('4'))
         if target in SETTERS:
             name = regs.get('5'); var = regs.get('6')
             rec = {'site': addr, 'setter': target, 'table': regs.get('4') and str(regs.get('4')),
@@ -88,6 +107,8 @@ for line in open(ANN):
         # volatile registers are clobbered by calls
         for k in [str(i) for i in range(0, 13)]: regs.pop(k, None)
         for k in [str(i) for i in range(0, 14)]: fregs.pop(k, None)
+        if returned_string is not None:
+            regs['3'] = returned_string
     elif ops and not op.startswith(('st', 'cmp', 'b', 'mt', 'fcmp')):
         (fregs if op.startswith('f') else regs).pop(ops[0], None)
 

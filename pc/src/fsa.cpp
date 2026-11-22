@@ -143,6 +143,7 @@ bool unpackPng(const uint8_t* payload, size_t size, FsaFrame& frame) {
     }
     png_image_free(&image);
     frame.png = true;
+    if (indexed && size > 24) frame.paletteBits = payload[24];
     if (!indexed) {
         frame.rgba = std::move(pixels);
         return true;

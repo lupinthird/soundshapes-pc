@@ -88,6 +88,8 @@ in vec2 vUV;
 uniform sampler2D uTex;
 uniform int uTextured;
 uniform vec4 uDist;
+uniform vec4 uSelection;
+uniform vec4 uSelectionState;
 out vec4 frag;
 void main() {
     // Textures are premultiplied, so filtering never blends in transparent texels' RGB.
@@ -99,6 +101,19 @@ void main() {
             c *= smoothstep(uDist.x, uDist.y, distance);
         } else {
             c *= texel;
+        }
+    }
+    if (uSelectionState.y != 0.0) {
+        if (uTextured != 0 && uDist.y <= uDist.x) {
+            vec4 texel = texture(uTex, vUV);
+            if (texel.a <= 0.0) discard;
+            float alpha = texel.a * uSelectionState.x;
+            vec3 rgb = mix(texel.rgb / texel.a, uSelection.rgb, uSelection.a);
+            if (uSelectionState.z != 0.0) rgb = mix(uSelection.rgb, rgb, uSelectionState.x);
+            c = vec4(rgb * alpha, alpha);
+        } else {
+            float alpha = c.a * uSelectionState.x;
+            c = vec4(mix(vColor.rgb, uSelection.rgb, uSelection.a) * alpha, alpha);
         }
     }
     frag = c;
@@ -128,6 +143,8 @@ bool Draw::init(void* sdlWindow) {
     locSampler_ = pGetUniform(program_, "uTex");
     locTextured_ = pGetUniform(program_, "uTextured");
     locDist_ = pGetUniform(program_, "uDist");
+    locSelection_ = pGetUniform(program_, "uSelection");
+    locSelectionState_ = pGetUniform(program_, "uSelectionState");
     pGenVao(1, &vao_);
     pGenBuf(1, &vbo_);
     pBindVao(vao_);
@@ -200,6 +217,14 @@ void Draw::destroyTexture(int id) {
 }
 
 void Draw::clearCommands() { cmds_.clear(); }
+
+bool Draw::capture(std::vector<uint8_t>& pixels, int& width, int& height) {
+    if (!ready_ || !SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(window_), &width, &height) ||
+        width <= 0 || height <= 0) return false;
+    flush(width, height, -1, 1, -1, 1, &pixels, false);
+    return !pixels.empty();
+}
+
 void Draw::addClear(float r, float g, float b, float a) {
     DrawCmd c;
     c.type = DrawCmd::Clear;
@@ -210,12 +235,13 @@ void Draw::addClear(float r, float g, float b, float a) {
     cmds_.push_back(std::move(c));
 }
 void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
-                        float distLo, float distHi) {
+                        float distLo, float distHi, const DrawSelection& selection) {
     if (verts.empty()) return;
     auto sameBatch = [](const DrawCmd& c, float l, float r, float b, float t, float d0, float d1) {
         return c.left == l && c.right == r && c.bottom == b && c.top == t && c.distLo == d0 && c.distHi == d1;
     };
     if (!cmds_.empty() && cmds_.back().type == DrawCmd::Triangles && cmds_.back().texture == texture &&
+        cmds_.back().selection == selection &&
         sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
         cmds_.back().verts.insert(cmds_.back().verts.end(), verts.begin(), verts.end());
         return;
@@ -229,12 +255,13 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     c.top = top;
     c.distLo = distLo;
     c.distHi = distHi;
+    c.selection = selection;
     c.verts = verts;
     cmds_.push_back(std::move(c));
 }
 
 void Draw::flush(int width, int height, float left, float right, float bottom, float top,
-                 std::vector<uint8_t>* capture) {
+                 std::vector<uint8_t>* capture, bool present) {
     if (!ready_) {
         cmds_.clear();
         return;
@@ -246,6 +273,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     pBindVao(vao_);
     for (auto& cmd : cmds_) {
         if (cmd.type == DrawCmd::Clear) {
+            pUniform4f(locSelectionState_, 1, 0, 0, 0);
             if (cmd.a >= 0.999f) {
                 glClearColor(cmd.r, cmd.g, cmd.b, 1.f);
                 glClear(GL_COLOR_BUFFER_BIT);
@@ -270,6 +298,9 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         }
         if (cmd.verts.empty()) continue;
         pUniform4f(locView_, cmd.left, cmd.right, cmd.bottom, cmd.top);
+        pUniform4f(locSelection_, cmd.selection.r, cmd.selection.g, cmd.selection.b, cmd.selection.pulse);
+        pUniform4f(locSelectionState_, cmd.selection.alpha, cmd.selection.enabled ? 1 : 0,
+                   cmd.selection.palette4 ? 1 : 0, 0);
         if (locDist_ >= 0) pUniform4f(locDist_, cmd.distLo, cmd.distHi, 0, 0);
         pBindBuf(GL_ARRAY_BUFFER, vbo_);
         pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(), GL_STREAM_DRAW);
@@ -286,7 +317,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         capture->resize((size_t)width * height * 4);
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
     }
-    if (const char* shot = std::getenv("SS_SHOT")) {
+    if (const char* shot = present ? std::getenv("SS_SHOT") : nullptr) {
         static int shots = 0;
         const char* frame = std::getenv("SS_SHOT_FRAME");
         ++shots; bool hit = false; std::string path = shot;
@@ -302,5 +333,5 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
                 out.write(reinterpret_cast<char*>(buf.data() + (size_t)y * width * 3), (std::streamsize)width * 3);
         }
     }
-    SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));
+    if (present) SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));
 }
