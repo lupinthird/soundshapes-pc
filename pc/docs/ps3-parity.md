@@ -925,19 +925,27 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      (0x61424–0x61504). Host-generated meshes and textured/untextured draws
      use the same values.
    - `VMDRAWLIST.setAttrDepthTest` (250 uses) and `setAttrDepthWrite` (220)
-     now record per-list state that `push/popAttributes` saves and restores.
-     Before a list joins the global z sort, triangles drawn with depth testing
-     explicitly enabled (and writes not disabled) occlude later, farther
-     depth-tested triangles in the same list. Those later triangles are clipped
-     against the occluder's convex outline (or individual triangles), and
-     colour, alpha and UVs are interpolated. This reproduces the editor
-     selection highlight: the translucent fill is drawn first at `FRONT_Z`,
-     and the opaque outline behind it remains visible only as a ring. Before
-     this, the opaque outline hid the selected entity, so a rotated square
-     appeared to grow. Limitations: lists that only use the retail default
-     state do not occlude, nothing occludes across lists, and
-     colour-masked depth writes are not modelled. The draw contract covers the
-     ring and the unoccluded cases. `setAttrStencil` (154) is still `gm_dlNop`.
+     record per-list state that `push/popAttributes` saves and restores.
+     Rendering now uses a real GL depth buffer, as on the PS3:
+     - `Default2d_v` (0x4163d8) runs on the GPU: `aViewWorldProjection *
+       (aPosition, aZ, 1)`. Draw-list call and live-matrix transforms are
+       vertex-shader uniforms; matrix Z becomes the per-vertex `aZ`. Each
+       frame's Z extent maps linearly onto depth, larger Z nearer.
+     - Every frame starts with LEQUAL testing and depth writes enabled
+       (frame setup 0x44a30), so this is also each list's default.
+       `setAttrDepthTest(false)` selects GL_ALWAYS and `setAttrDepthWrite(false)`
+       disables writes.
+     - `TextureTrans_f` (0x41ffa8), the palette programs and `TextureDist_f`
+       (0x41f358) kill fully transparent texels (`KIL`), so they neither blend nor
+       write depth. Untextured `DefaultTrans_f` (0x41ce18) never discards.
+     - The CPU occlusion clipper and the global per-triangle Z sort were
+       removed. `drawListTriangles` returns whole, unclipped geometry. The
+       editor selection ring now comes from the depth buffer: the translucent
+       fill at `FRONT_Z` writes depth over the opaque outline behind it.
+     - Host choices: lists keep their own depth state rather than leaking it to
+       later lists. Process layers draw in stack order with a depth clear between
+       them so modal UI stays above gameplay. Colour-masked depth writes are not
+       modelled. `setAttrStencil` (154) is still `gm_dlNop`.
    - On PS3 they record per-list attribute commands. `setAttrDepthTest(on)`
      records draw op 28 with compare code 2 when enabled and 7 (always-pass)
      when disabled; `setAttrDepthWrite(on)` records op 29 with a boolean write
@@ -958,18 +966,22 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      | `setOrderLast` | 0x82bbc |
 
    - These ordering calls change the draw-list sort key, not its transform.
-     `setOrderTransparent(z)` stores category 3 and a clamped 16-bit value
-     `int(z * 33.333335876464844f) + 65280`; `setOrderAlphaTest(z)` stores
+     The constructor (0x41aa4) sets key `0x200000ff`. `setOrderTransparent(z)`
+     stores category 3 and a clamped 16-bit value
+     `int(z * 33.333335876464844f) + 65280`. `setOrderAlphaTest(z)` stores
      category 2 and `255 - int(z * 33.333335876464844f)` (`0x41ad0`,
-     `0x41b38`). `setOrderLast` replaces the category bits with 3 while
-     retaining the other bits (`0x82bbc`); the native comparator sorts keys
-     unsigned ascending (`0x46a34`). The host currently changes matrix Z for
-     transparent ordering and does not implement the other two operations.
-     Correcting this requires coordinated list-level sorting and depth-buffer
-     rendering: its current per-triangle Z sort is also the visibility model.
-   - Implement them as real state recorded into `draw.cpp` commands, with
-     push/pop and order buckets. Keep cached-list reuse: the state belongs to
-     the recorded commands, so it does not affect caching.
+     `0x41b38`). `setOrderLast` ORs category 3 into the key, keeping the other
+     bits (`0x82bbc`). The host implements all three. `reset` keeps the key.
+   - Frame order (0x4c360): lists execute in submission order. Only the entity
+     draw-list block (the ordered map at renderer +0x8190) is reordered, using
+     `std::stable_sort` (0x30d488) with an unsigned ascending comparator (0x46a34).
+     The host follows this order:
+     - Each Video-list command and each other list gets a submission sequence.
+     - Entity-queued lists form the sorted block, and equal keys keep host
+       entity order.
+     - Commands inside a list keep their recorded order.
+     Not modelled: the PS3 defers lists with a custom shader (list +16) to the
+     end of the sorted range (0x45dec). Entity shaders are evaluated on the CPU.
    - `Video.clearDepthBuffer`/`clearStencilBuffer` are also stubs.
 2. **Text and colour:**
    - `TEXTALIGN_LEFT`, `RIGHT`, and `CENTER` use the native values 0, 1, and 2;

@@ -1,6 +1,7 @@
 #include "draw.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <SDL3/SDL.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -34,6 +35,7 @@ PFNGLUSEPROGRAMPROC pUseProgram;
 PFNGLGETUNIFORMLOCATIONPROC pGetUniform;
 PFNGLUNIFORM4FPROC pUniform4f;
 PFNGLUNIFORM1IPROC pUniform1i;
+PFNGLUNIFORMMATRIX4FVPROC pUniformMatrix4fv;
 PFNGLDELETESHADERPROC pDeleteShader;
 
 bool loadGL() {
@@ -50,7 +52,23 @@ bool loadGL() {
            load(pAttach, "glAttachShader") && load(pLink, "glLinkProgram") && load(pGetProgramiv, "glGetProgramiv") &&
            load(pGetProgramLog, "glGetProgramInfoLog") && load(pUseProgram, "glUseProgram") &&
            load(pGetUniform, "glGetUniformLocation") && load(pUniform4f, "glUniform4f") &&
-           load(pUniform1i, "glUniform1i") && load(pDeleteShader, "glDeleteShader");
+           load(pUniform1i, "glUniform1i") && load(pUniformMatrix4fv, "glUniformMatrix4fv") &&
+           load(pDeleteShader, "glDeleteShader");
+}
+
+// Frame depth range: z maps linearly so that zFar -> +1 and zNear -> -1 in NDC.
+struct DepthRange { float scale = 0, offset = 0; };
+
+// Column-major ortho(left..right, bottom..top) * world, the host's aViewWorldProjection.
+void setViewWorldProjection(int location, float left, float right, float bottom, float top, const DrawWorld& w,
+                            const DepthRange& depth = {}) {
+    const float sx = 2.0f / (right - left), sy = 2.0f / (top - bottom);
+    const float ox = -(right + left) / (right - left), oy = -(top + bottom) / (top - bottom);
+    const float m[16] = {sx * w.a, sy * w.c, 0, 0,
+                         sx * w.b, sy * w.d, 0, 0,
+                         0, 0, depth.scale, 0,
+                         sx * w.tx + ox, sy * w.ty + oy, depth.offset, 1};
+    pUniformMatrix4fv(location, 1, GL_FALSE, m);
 }
 
 unsigned compile(unsigned type, const char* src) {
@@ -68,16 +86,17 @@ unsigned compile(unsigned type, const char* src) {
 }
 
 const char* kVert = R"(#version 330 core
+// Default2d_v (EBOOT 0x4163d8): vPosition = aViewWorldProjection * (aPosition, aZ, 1).
+// Occlusion between draws is resolved by the depth buffer, as on the PS3.
 layout(location=0) in vec2 aPos;
 layout(location=1) in vec4 aColor;
 layout(location=2) in vec2 aUV;
-uniform vec4 uView;
+layout(location=3) in float aZ;
+uniform mat4 aViewWorldProjection;
 out vec4 vColor;
 out vec2 vUV;
 void main() {
-    float x = ((aPos.x - uView.x) / (uView.y - uView.x)) * 2.0 - 1.0;
-    float y = ((aPos.y - uView.z) / (uView.w - uView.z)) * 2.0 - 1.0;
-    gl_Position = vec4(x, y, 0.0, 1.0);
+    gl_Position = aViewWorldProjection * vec4(aPos, aZ, 1.0);
     vColor = aColor;
     vUV = aUV;
 }
@@ -98,9 +117,15 @@ void main() {
     if (uTextured != 0) {
         vec4 texel = texture(uTex, vUV);
         if (uDist.y > uDist.x) {
+            // TextureDist_f (0x41f358) kills fragments at or below its discard level.
             float distance = texel.a > 0.0 ? texel.r / texel.a : 0.0;
-            c *= smoothstep(uDist.x, uDist.y, distance);
+            float coverage = smoothstep(uDist.x, uDist.y, distance);
+            if (coverage <= 0.0) discard;
+            c *= coverage;
         } else {
+            // TextureTrans_f (0x41ffa8) and the palette programs kill fully transparent
+            // texels, so they neither blend nor write depth.
+            if (texel.a <= 0.0) discard;
             c *= texel;
         }
     }
@@ -140,7 +165,7 @@ bool Draw::init(void* sdlWindow) {
     if (!ok) return false;
     pDeleteShader(vs);
     pDeleteShader(fs);
-    locView_ = pGetUniform(program_, "uView");
+    locViewWorldProjection_ = pGetUniform(program_, "aViewWorldProjection");
     locSampler_ = pGetUniform(program_, "uTex");
     locTextured_ = pGetUniform(program_, "uTextured");
     locDist_ = pGetUniform(program_, "uDist");
@@ -153,9 +178,11 @@ bool Draw::init(void* sdlWindow) {
     pEnableAttr(0);
     pEnableAttr(1);
     pEnableAttr(2);
+    pEnableAttr(3);
     pAttrPtr(0, 2, GL_FLOAT, GL_FALSE, sizeof(DrawVert), reinterpret_cast<void*>(0));
     pAttrPtr(1, 4, GL_FLOAT, GL_FALSE, sizeof(DrawVert), reinterpret_cast<void*>(sizeof(float) * 2));
     pAttrPtr(2, 2, GL_FLOAT, GL_FALSE, sizeof(DrawVert), reinterpret_cast<void*>(sizeof(float) * 6));
+    pAttrPtr(3, 1, GL_FLOAT, GL_FALSE, sizeof(DrawVert), reinterpret_cast<void*>(sizeof(float) * 8));
     textures_.push_back(0);
     ready_ = true;
     glEnable(GL_BLEND);
@@ -245,14 +272,22 @@ void Draw::addClear(float r, float g, float b, float a) {
     c.a = a;
     cmds_.push_back(std::move(c));
 }
+
+void Draw::addDepthClear() {
+    DrawCmd c;
+    c.type = DrawCmd::ClearDepth;
+    cmds_.push_back(std::move(c));
+}
+
 void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
-                        float distLo, float distHi, const DrawSelection& selection) {
+                        float distLo, float distHi, const DrawSelection& selection, const DrawWorld& world,
+                        const DrawDepth& depth) {
     if (verts.empty()) return;
     auto sameBatch = [](const DrawCmd& c, float l, float r, float b, float t, float d0, float d1) {
         return c.left == l && c.right == r && c.bottom == b && c.top == t && c.distLo == d0 && c.distHi == d1;
     };
     if (!cmds_.empty() && cmds_.back().type == DrawCmd::Triangles && cmds_.back().texture == texture &&
-        cmds_.back().selection == selection &&
+        cmds_.back().selection == selection && cmds_.back().world == world && cmds_.back().depth == depth &&
         sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
         cmds_.back().verts.insert(cmds_.back().verts.end(), verts.begin(), verts.end());
         return;
@@ -267,6 +302,8 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     c.distLo = distLo;
     c.distHi = distHi;
     c.selection = selection;
+    c.world = world;
+    c.depth = depth;
     c.verts = verts;
     cmds_.push_back(std::move(c));
 }
@@ -287,18 +324,52 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glScissor(outX_, outY_, width, height);
     }
     glViewport(outX_, outY_, width, height);
+    // Map this frame's z extent onto the depth range; larger z is nearer (LEQUAL passes).
+    float zMin = 0, zMax = 0;
+    bool anyZ = false;
+    for (const auto& cmd : cmds_)
+        for (const auto& v : cmd.verts) {
+            if (!std::isfinite(v.z)) continue;
+            zMin = anyZ ? std::min(zMin, v.z) : v.z;
+            zMax = anyZ ? std::max(zMax, v.z) : v.z;
+            anyZ = true;
+        }
+    const float margin = std::max(1.0f, (zMax - zMin) * 0.01f);
+    zMin -= margin;
+    zMax += margin;
+    const DepthRange depthRange{-2.0f / (zMax - zMin), 1.0f + 2.0f * zMin / (zMax - zMin)};
+    glDepthMask(GL_TRUE);
+    glClearDepth(1.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
     pUseProgram(program_);
-    pUniform4f(locView_, left, right, bottom, top);
+    setViewWorldProjection(locViewWorldProjection_, left, right, bottom, top, {});
     pUniform1i(locSampler_, 0);
     pBindVao(vao_);
+    auto applyDepth = [](const DrawDepth& depth) {
+        if (!depth.test && !depth.write) {
+            glDisable(GL_DEPTH_TEST);
+            return;
+        }
+        // GL only writes depth while the test is enabled; ALWAYS keeps untested writes.
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(depth.test ? GL_LEQUAL : GL_ALWAYS);
+        glDepthMask(depth.write ? GL_TRUE : GL_FALSE);
+    };
     for (auto& cmd : cmds_) {
+        if (cmd.type == DrawCmd::ClearDepth) {
+            glDepthMask(GL_TRUE);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            continue;
+        }
         if (cmd.type == DrawCmd::Clear) {
             pUniform4f(locSelectionState_, 1, 0, 0, 0);
             if (cmd.a >= 0.999f) {
                 glClearColor(cmd.r, cmd.g, cmd.b, 1.f);
-                glClear(GL_COLOR_BUFFER_BIT);
+                glDepthMask(GL_TRUE);
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             } else {
-                pUniform4f(locView_, -1.f, 1.f, -1.f, 1.f);
+                applyDepth({});
+                setViewWorldProjection(locViewWorldProjection_, -1.f, 1.f, -1.f, 1.f, {});
                 pUniform1i(locTextured_, 0);
                 DrawVert v[6];
                 const float xy[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
@@ -317,7 +388,9 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             continue;
         }
         if (cmd.verts.empty()) continue;
-        pUniform4f(locView_, cmd.left, cmd.right, cmd.bottom, cmd.top);
+        setViewWorldProjection(locViewWorldProjection_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world,
+                               depthRange);
+        applyDepth(cmd.depth);
         pUniform4f(locSelection_, cmd.selection.r, cmd.selection.g, cmd.selection.b, cmd.selection.pulse);
         pUniform4f(locSelectionState_, cmd.selection.alpha, cmd.selection.enabled ? 1 : 0,
                    cmd.selection.palette4 ? 1 : 0, 0);
@@ -333,6 +406,8 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
     }
     cmds_.clear();
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
     if (capture) {
         capture->resize((size_t)width * height * 4);
         glReadPixels(outX_, outY_, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());

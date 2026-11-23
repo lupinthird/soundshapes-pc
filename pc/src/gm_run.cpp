@@ -6788,15 +6788,18 @@ struct RecTri {
     int processLayer = 0;
     float distLo = 0;
     float distHi = 0;
-    // Retail draw lists execute in order against a depth buffer. A triangle drawn while
-    // depth testing is explicitly enabled writes depth, so later, farther triangles in
-    // the same list are hidden beneath it even when it is translucent.
-    bool depthOccluder = false;
-    bool depthTested = true;
+    // Retail draw lists execute in order against a depth buffer (LEQUAL test and depth
+    // writes on by default, ELF 0x44a30); setAttrDepthTest/Write(0) turn them off.
+    bool depthTest = true;
+    bool depthWrite = true;
+    // Submission order of the Video-list command (or list call) that produced this triangle.
+    uint64_t seq = 0;
     // Colour is execution state (draw command 11, ELF 0x7e6c8 -> 0x3da60). A list that has
     // not set its own colour draws in whatever colour its caller has when it is called.
     bool inheritColour = false;
     DrawSelection selection;
+    // Draw-list call/live-matrix transform applied to v[] by the Default2d_v vertex program.
+    Aff world;
 };
 
 struct DrawListCall {
@@ -6807,7 +6810,12 @@ struct DrawListCall {
     int processLayer = 0;
     std::array<float, 4> colour{{1, 1, 1, 1}};
     bool colourSet = false;
+    uint64_t seq = 0;
 };
+
+// Draw-list order key (list +48): category in bits 28-29, value in the low 16 bits.
+// The constructor (ELF 0x41aa4) sets category 2 ("alpha test") with value 255.
+constexpr uint32_t kDrawListDefaultOrderKey = 0x200000ffu;
 
 struct DlState {
     std::vector<Aff> mats{Aff{}};
@@ -6836,7 +6844,13 @@ struct DlState {
     // Entity vertex-program uniforms recorded by setVertexShaderParam, keyed by program.
     std::map<int, std::array<float, 8>> shaderParams;
     DrawSelection selection;
+    uint32_t orderKey = kDrawListDefaultOrderKey;
+    // Frame submission order; entity-queued lists form the retail key-sorted block.
+    uint64_t seq = 0;
+    bool entityQueued = false;
 };
+
+uint64_t g_drawSeq = 0;
 
 std::vector<DlState> g_drawLists;
 int g_recordAnimation = -1;
@@ -6949,16 +6963,17 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     rec.processLayer = g_processDrawLayer;
     if (!L.distLo.empty()) rec.distLo = L.distLo.back();
     if (!L.distHi.empty()) rec.distHi = L.distHi.back();
-    const signed char depthTest = L.depthTest.empty() ? -1 : L.depthTest.back();
-    const signed char depthWrite = L.depthWrite.empty() ? -1 : L.depthWrite.back();
-    rec.depthTested = depthTest != 0;
-    rec.depthOccluder = depthTest == 1 && depthWrite != 0;
+    rec.depthTest = L.depthTest.empty() || L.depthTest.back() != 0;
+    rec.depthWrite = L.depthWrite.empty() || L.depthWrite.back() != 0;
     rec.inheritColour = L.colourSet.empty() || !L.colourSet.back();
-    dlist(li).tris.push_back(rec);
-    dlist(li).dirty = true;
+    rec.seq = ++g_drawSeq;
+    DlState& target = dlist(li);
+    if (!target.dirty) target.seq = rec.seq;
+    target.tris.push_back(rec);
+    target.dirty = true;
 }
 
-void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector<int>& stack) {
+void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector<int>& stack, bool deferWorld = false) {
     if (index < 0 || index >= (int)g_drawLists.size() ||
         std::find(stack.begin(), stack.end(), index) != stack.end()) return;
     stack.push_back(index);
@@ -6989,7 +7004,8 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
     auto liveTri = [&](RecTri& tri, size_t index) {
         for (const auto& [span, delta] : live) {
             if (index < span->beginTri || index >= span->endTri) continue;
-            for (auto& vertex : tri.v) delta.mul(vertex.x, vertex.y, vertex.x, vertex.y);
+            if (deferWorld) tri.world = delta.applied(tri.world);
+            else for (auto& vertex : tri.v) delta.mul(vertex.x, vertex.y, vertex.x, vertex.y);
             tri.z += delta.tz;
         }
     };
@@ -7020,11 +7036,12 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         for (const auto& [span, delta] : live)
             if (callIndex >= span->beginCall && callIndex < span->endCall) call.transform = delta.applied(call.transform);
         std::vector<RecTri> child;
-        appendDrawListTriangles(call.source, child, stack);
+        appendDrawListTriangles(call.source, child, stack, deferWorld);
         for (auto tri : child) {
-            for (auto& vertex : tri.v)
-                call.transform.mul(vertex.x, vertex.y, vertex.x, vertex.y);
+            if (deferWorld) tri.world = call.transform.applied(tri.world);
+            else for (auto& vertex : tri.v) call.transform.mul(vertex.x, vertex.y, vertex.x, vertex.y);
             tri.z += call.transform.tz;
+            tri.seq = call.seq;
             if (tri.inheritColour) {
                 for (auto& vertex : tri.v) {
                     vertex.r *= call.colour[0];
@@ -7050,198 +7067,55 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
     stack.pop_back();
 }
 
-namespace {
-
-using DepthPoly = std::vector<DrawVert>;
-
-DrawVert lerpVert(const DrawVert& a, const DrawVert& b, float t) {
-    auto mix = [t](float x, float y) { return x + (y - x) * t; };
-    DrawVert out;
-    out.x = mix(a.x, b.x); out.y = mix(a.y, b.y);
-    out.r = mix(a.r, b.r); out.g = mix(a.g, b.g); out.b = mix(a.b, b.b); out.a = mix(a.a, b.a);
-    out.u = mix(a.u, b.u); out.v = mix(a.v, b.v);
-    return out;
-}
-
-// Splits poly by the line through (ax,ay)->(bx,by); left side is "inside" for a CCW occluder.
-void splitPoly(const DepthPoly& poly, float ax, float ay, float bx, float by, DepthPoly& inside, DepthPoly& outside) {
-    inside.clear();
-    outside.clear();
-    const float ex = bx - ax, ey = by - ay;
-    const float scale = std::max(1e-6f, std::hypot(ex, ey));
-    auto side = [&](const DrawVert& p) { return (ex * (p.y - ay) - ey * (p.x - ax)) / scale; };
-    constexpr float eps = 1e-5f;
-    for (size_t i = 0; i < poly.size(); ++i) {
-        const DrawVert& p = poly[i];
-        const DrawVert& q = poly[(i + 1) % poly.size()];
-        const float sp = side(p), sq = side(q);
-        if (sp >= -eps) inside.push_back(p);
-        if (sp <= eps) outside.push_back(p);
-        if ((sp > eps && sq < -eps) || (sp < -eps && sq > eps)) {
-            const DrawVert cut = lerpVert(p, q, sp / (sp - sq));
-            inside.push_back(cut);
-            outside.push_back(cut);
-        }
-    }
-    auto area = [](const DepthPoly& v) {
-        float a = 0;
-        for (size_t i = 0; i < v.size(); ++i) {
-            const auto& p = v[i];
-            const auto& q = v[(i + 1) % v.size()];
-            a += p.x * q.y - q.x * p.y;
-        }
-        return std::fabs(a) * 0.5f;
-    };
-    if (inside.size() < 3 || area(inside) < 1e-9f) inside.clear();
-    if (outside.size() < 3 || area(outside) < 1e-9f) outside.clear();
-}
-
-struct DepthOccluder {
-    std::vector<std::pair<float, float>> hull;  // convex, counter-clockwise
-    float z = 0;
-    float minX = 0, minY = 0, maxX = 0, maxY = 0;
-};
-
-std::vector<std::pair<float, float>> convexHull(std::vector<std::pair<float, float>> points) {
-    std::sort(points.begin(), points.end());
-    points.erase(std::unique(points.begin(), points.end()), points.end());
-    if (points.size() < 3) return points;
-    std::vector<std::pair<float, float>> hull(points.size() * 2);
-    auto cross = [](const auto& o, const auto& a, const auto& b) {
-        return (a.first - o.first) * (b.second - o.second) - (a.second - o.second) * (b.first - o.first);
-    };
-    size_t k = 0;
-    for (const auto& p : points) {
-        while (k >= 2 && cross(hull[k - 2], hull[k - 1], p) <= 0) --k;
-        hull[k++] = p;
-    }
-    for (size_t i = points.size() - 1, lower = k + 1; i-- > 0;) {
-        while (k >= lower && cross(hull[k - 2], hull[k - 1], points[i]) <= 0) --k;
-        hull[k++] = points[i];
-    }
-    hull.resize(k - 1);
-    return hull;
-}
-
-float polygonArea(const std::vector<std::pair<float, float>>& polygon) {
-    float area = 0;
-    for (size_t i = 0; i < polygon.size(); ++i) {
-        const auto& p = polygon[i];
-        const auto& q = polygon[(i + 1) % polygon.size()];
-        area += p.first * q.second - q.first * p.second;
-    }
-    return area * 0.5f;
-}
-
-void addDepthOccluder(std::vector<DepthOccluder>& occluders, std::vector<std::pair<float, float>> hull, float z) {
-    if (hull.size() < 3) return;
-    if (polygonArea(hull) < 0) std::reverse(hull.begin(), hull.end());
-    DepthOccluder occluder{std::move(hull), z};
-    occluder.minX = occluder.maxX = occluder.hull[0].first;
-    occluder.minY = occluder.maxY = occluder.hull[0].second;
-    for (const auto& p : occluder.hull) {
-        occluder.minX = std::min(occluder.minX, p.first); occluder.maxX = std::max(occluder.maxX, p.first);
-        occluder.minY = std::min(occluder.minY, p.second); occluder.maxY = std::max(occluder.maxY, p.second);
-    }
-    occluders.push_back(std::move(occluder));
-}
-
-// Closes a run of same-depth occluding triangles; a convex run becomes one hull, otherwise
-// each triangle occludes separately.
-void closeOccluderRun(std::vector<DepthOccluder>& occluders, const std::vector<RecTri>& run) {
-    if (run.empty()) return;
-    std::vector<std::pair<float, float>> points;
-    float area = 0;
-    for (const auto& tri : run) {
-        std::vector<std::pair<float, float>> corners;
-        for (const auto& v : tri.v) {
-            points.push_back({v.x, v.y});
-            corners.push_back({v.x, v.y});
-        }
-        area += std::fabs(polygonArea(corners));
-    }
-    auto hull = convexHull(points);
-    const float hullArea = std::fabs(polygonArea(hull));
-    if (hull.size() >= 3 && std::fabs(hullArea - area) <= std::max(1e-6f, hullArea * 1e-3f)) {
-        addDepthOccluder(occluders, std::move(hull), run.front().z);
-        return;
-    }
-    for (const auto& tri : run)
-        addDepthOccluder(occluders, convexHull({{tri.v[0].x, tri.v[0].y}, {tri.v[1].x, tri.v[1].y},
-                                                {tri.v[2].x, tri.v[2].y}}), tri.z);
-}
-
-} // namespace
-
-// Applies one draw list's in-order depth occlusion before triangles join the global z ordering.
-void applyDrawListDepthOcclusion(std::vector<RecTri>& tris) {
-    if (std::none_of(tris.begin(), tris.end(), [](const RecTri& t) { return t.depthOccluder; })) return;
-    std::vector<RecTri> output;
-    std::vector<DepthOccluder> occluders;
-    std::vector<RecTri> run;
-    auto flushRun = [&]() { closeOccluderRun(occluders, run); run.clear(); };
-    for (const RecTri& tri : tris) {
-        if (!run.empty() && (!tri.depthOccluder || tri.z != run.front().z)) flushRun();
-        std::vector<DepthPoly> pieces{DepthPoly{tri.v[0], tri.v[1], tri.v[2]}};
-        if (tri.depthTested) {
-            float minX = std::min({tri.v[0].x, tri.v[1].x, tri.v[2].x});
-            float maxX = std::max({tri.v[0].x, tri.v[1].x, tri.v[2].x});
-            float minY = std::min({tri.v[0].y, tri.v[1].y, tri.v[2].y});
-            float maxY = std::max({tri.v[0].y, tri.v[1].y, tri.v[2].y});
-            for (const auto& occluder : occluders) {
-                if (occluder.z <= tri.z || pieces.empty() || occluder.maxX <= minX || occluder.minX >= maxX ||
-                    occluder.maxY <= minY || occluder.minY >= maxY) continue;
-                std::vector<DepthPoly> kept;
-                for (auto& piece : pieces) {
-                    DepthPoly remaining = std::move(piece), inside, outside;
-                    for (size_t e = 0; e < occluder.hull.size() && !remaining.empty(); ++e) {
-                        const auto& a = occluder.hull[e];
-                        const auto& b = occluder.hull[(e + 1) % occluder.hull.size()];
-                        splitPoly(remaining, a.first, a.second, b.first, b.second, inside, outside);
-                        if (!outside.empty()) kept.push_back(outside);
-                        remaining = inside;
-                    }
-                }
-                pieces = std::move(kept);
-            }
-        }
-        for (const auto& piece : pieces) {
-            for (size_t i = 1; i + 1 < piece.size(); ++i) {
-                RecTri part = tri;
-                part.v[0] = piece[0];
-                part.v[1] = piece[i];
-                part.v[2] = piece[i + 1];
-                output.push_back(part);
-            }
-        }
-        if (tri.depthOccluder) run.push_back(tri);
-    }
-    tris = std::move(output);
-}
-
+// A list's recorded geometry with calls and live matrices resolved. Depth occlusion is left
+// to the GPU depth buffer, so the result is the complete, unclipped geometry.
 std::vector<RecTri> drawListTriangles(int index) {
     std::vector<RecTri> result;
     std::vector<int> stack;
     appendDrawListTriangles(index, result, stack);
-    applyDrawListDepthOcclusion(result);
     return result;
 }
 
+void submitRecTri(const RecTri& t) {
+    DrawVert v[3] = {t.v[0], t.v[1], t.v[2]};
+    for (auto& vertex : v) vertex.z = t.z;
+    g_draw->addTriangles(t.tex, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi,
+                         t.selection, DrawWorld{t.world.a, t.world.b, t.world.c, t.world.d, t.world.tx, t.world.ty},
+                         DrawDepth{t.depthTest, t.depthWrite});
+}
+
+// Retail frame order (ELF 0x4c360): lists execute in submission order. Only the entity
+// draw-list block is reordered, by std::stable_sort (0x30d488) on the list order key
+// (comparator 0x46a34, unsigned key(a) < key(b)); within a list, commands keep their
+// recorded order and the depth buffer resolves occlusion. Process layers are drawn in
+// stack order with a depth clear between them, a host choice that keeps modal UI above
+// gameplay geometry.
 void flushDeferredDrawLists() {
     if (!g_draw) return;
-    std::vector<RecTri> ordered;
+    struct Unit {
+        uint64_t seq = 0;
+        bool entity = false;
+        uint32_t key = kDrawListDefaultOrderKey;
+        std::vector<RecTri> tris;
+    };
+    std::vector<Unit> units;
     for (size_t i = 0; i < g_drawLists.size(); ++i) {
         auto& list = g_drawLists[i];
         // Static lists render only via drawStaticSurface (retail capture path).
-        if (list.staticCapture || list.childOnly) continue;
-        if (list.dirty && !list.consumed) {
-            std::vector<int> stack;
-            std::vector<RecTri> listTriangles;
-            appendDrawListTriangles((int)i, listTriangles, stack);
-            applyDrawListDepthOcclusion(listTriangles);
-            ordered.insert(ordered.end(), std::make_move_iterator(listTriangles.begin()),
-                           std::make_move_iterator(listTriangles.end()));
+        if (list.staticCapture || list.childOnly || !list.dirty || list.consumed) continue;
+        std::vector<int> stack;
+        std::vector<RecTri> listTriangles;
+        appendDrawListTriangles((int)i, listTriangles, stack, true);
+        if (i == 0) {
+            // The Video list is immediate: each command is its own unit in submission order.
+            for (auto& tri : listTriangles) {
+                if (units.empty() || units.back().seq != tri.seq)
+                    units.push_back(Unit{tri.seq, false, kDrawListDefaultOrderKey, {}});
+                units.back().tris.push_back(std::move(tri));
+            }
+            continue;
         }
+        units.push_back(Unit{list.seq, list.entityQueued, list.orderKey, std::move(listTriangles)});
     }
     for (auto& list : g_drawLists) {
         if (!list.staticCapture && !list.retained) {
@@ -7251,13 +7125,27 @@ void flushDeferredDrawLists() {
         }
         list.dirty = false;
         list.consumed = false;
+        list.entityQueued = false;
     }
-    std::stable_sort(ordered.begin(), ordered.end(), [](const RecTri& a, const RecTri& b) {
-        return a.processLayer != b.processLayer ? a.processLayer < b.processLayer : a.z < b.z;
-    });
-    for (const auto& t : ordered)
-        g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, t.left, t.right, t.bottom, t.top,
-                             t.distLo, t.distHi, t.selection);
+    std::stable_sort(units.begin(), units.end(), [](const Unit& a, const Unit& b) { return a.seq < b.seq; });
+    for (size_t begin = 0; begin < units.size();) {
+        size_t end = begin + 1;
+        if (units[begin].entity)
+            while (end < units.size() && units[end].entity) ++end;
+        if (end - begin > 1)
+            std::stable_sort(units.begin() + (std::ptrdiff_t)begin, units.begin() + (std::ptrdiff_t)end,
+                             [](const Unit& a, const Unit& b) { return a.key < b.key; });
+        begin = end;
+    }
+    std::vector<const RecTri*> ordered;
+    for (const auto& unit : units)
+        for (const auto& tri : unit.tris) ordered.push_back(&tri);
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const RecTri* a, const RecTri* b) { return a->processLayer < b->processLayer; });
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        if (i > 0 && ordered[i]->processLayer != ordered[i - 1]->processLayer) g_draw->addDepthClear();
+        submitRecTri(*ordered[i]);
+    }
     g_triCount += (int)ordered.size();
 }
 
@@ -7665,13 +7553,16 @@ int GM_CDECL gm_dlDrawStatic(gmThread* a_thread) {
                 g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, left, right, bottom, top, t.distLo, t.distHi);
             ++g_triCount;
         } else {
+            const uint64_t seq = ++g_drawSeq;
             for (auto t : triangles) {
                 t.left = left;
                 t.right = right;
                 t.bottom = bottom;
                 t.top = top;
+                t.seq = seq;
                 dst.tris.push_back(t);
             }
+            if (!dst.dirty) dst.seq = seq;
             dst.dirty = true;
         }
         src.consumed = true;
@@ -7700,8 +7591,10 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
     if (!dst.colors.empty()) call.colour = dst.colors.back();
     call.colourSet = !dst.colourSet.empty() && dst.colourSet.back();
     call.processLayer = g_processDrawLayer;
+    call.seq = ++g_drawSeq;
     viewRect(call.left, call.right, call.bottom, call.top);
     dst.calls.push_back(call);
+    if (!dst.dirty) dst.seq = call.seq;
     dst.dirty = true;
     return GM_OK;
 }
@@ -7714,7 +7607,9 @@ int GM_CDECL gm_dlReset(gmThread* a_thread) {
     const bool retained = dlist(idx).retained;
     const bool childOnly = dlist(idx).childOnly;
     const bool consumed = dlist(idx).consumed;
+    const uint32_t orderKey = dlist(idx).orderKey;
     dlist(idx) = DlState{};
+    dlist(idx).orderKey = orderKey;
     dlist(idx).staticCapture = capture;
     dlist(idx).retained = retained;
     dlist(idx).childOnly = childOnly;
@@ -7897,11 +7792,22 @@ int GM_CDECL gm_dlSetColourMask(gmThread* a_thread) {
     return GM_OK;
 }
 
+// Order keys only reorder the entity draw-list block; they do not move geometry in depth.
+// setOrderTransparent(z) (ELF 0x41ad0): category 3, nearer lists later.
 int GM_CDECL gm_dlSetOrderTransparent(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     if (!self) return GM_OK;
-    auto& mats = listOf(self).mats;
-    if (!mats.empty()) mats.back().tz = a_thread->ParamFloatOrInt(0, 0.0f);
+    const int value = (int)(a_thread->ParamFloatOrInt(0, 0.0f) * 33.333336f) + 0xff00;
+    listOf(self).orderKey = 0x30000000u | (uint32_t)std::clamp(value, 0, 0xffff);
+    return GM_OK;
+}
+
+// setOrderAlphaTest(z) (ELF 0x41b38): category 2, nearer lists first.
+int GM_CDECL gm_dlSetOrderAlphaTest(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    const int value = 255 - (int)(a_thread->ParamFloatOrInt(0, 0.0f) * 33.333336f);
+    listOf(self).orderKey = 0x20000000u | (uint32_t)std::clamp(value, 0, 0xffff);
     return GM_OK;
 }
 
@@ -8342,6 +8248,7 @@ void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
     bindMethod(machine, table, "setColourMask", gm_dlSetColourMask);
     bindMethod(machine, table, "setColorMask", gm_dlSetColourMask);
     bindMethod(machine, table, "setOrderTransparent", gm_dlSetOrderTransparent);
+    bindMethod(machine, table, "setOrderAlphaTest", gm_dlSetOrderAlphaTest);
     bindMethod(machine, table, "setDistanceTextureRenderAttributes", gm_dlSetDistance);
     bindMethod(machine, table, "setAttrDepthTest", gm_dlSetAttrDepthTest);
     bindMethod(machine, table, "setAttrDepthWrite", gm_dlSetAttrDepthWrite);
@@ -15557,7 +15464,11 @@ int GM_CDECL gm_setNormalFont(gmThread*) {
     return GM_OK;
 }
 
-int GM_CDECL gm_dlSetOrderLast(gmThread*) { return GM_OK; }
+// setOrderLast (ELF 0x82bbc) sets the key's category bits to 3, keeping its value.
+int GM_CDECL gm_dlSetOrderLast(gmThread* a_thread) {
+    if (gmTableObject* self = thisTable(a_thread)) listOf(self).orderKey |= 0x30000000u;
+    return GM_OK;
+}
 
 float glyphAdvance(unsigned char ch, float size) {
     const auto it = g_font.glyphs.find((int)ch);
@@ -23036,6 +22947,8 @@ void queueEntityDrawLists(gmMachine& machine, gmTableObject* entity) {
         list.selection = list.childOnly ? DrawSelection{} : entitySelection(machine, entity);
         if (!list.childOnly && (!list.tris.empty() || !list.calls.empty())) {
             list.dirty = true;
+            list.entityQueued = true;
+            list.seq = ++g_drawSeq;
             float left, right, bottom, top;
             viewRect(left, right, bottom, top);
             for (auto& tri : list.tris) {
@@ -32513,6 +32426,7 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     int screenW = requestedW;
     int screenH = requestedH;
     // Fullscreen is borderless at the display's own resolution; a chosen display also
