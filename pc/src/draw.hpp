@@ -39,9 +39,12 @@ public:
                std::vector<uint8_t>* capture = nullptr, bool present = true);
     bool capture(std::vector<uint8_t>& pixels, int& width, int& height);
     bool ready() const { return ready_; }
+    // Place the flushed width x height image at (x, y) in a larger framebuffer, black elsewhere.
+    void setOutputRect(int x, int y, int framebufferW, int framebufferH);
 
 private:
     bool ready_ = false;
+    int outX_ = 0, outY_ = 0, fbW_ = 0, fbH_ = 0;
     void* window_ = nullptr;
     void* gl_ = nullptr;
     unsigned vao_ = 0, vbo_ = 0, program_ = 0;

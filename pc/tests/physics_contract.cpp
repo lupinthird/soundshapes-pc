@@ -1580,7 +1580,7 @@ bool densityContract(gmMachine& machine) {
     PolySep contact;
     contact.nx = 0; contact.ny = 1; contact.qx = cx; contact.qy = cy - 1;
     b->Set(&machine, "vy", gmVariable(-1.0f));
-    resolveBodyContact(machine, b, contact, bodyInverseInertia(&machine, b), 0, 0);
+    resolveBodyContact(machine, b, contact, bodyInverseInertia(&machine, b), 0, 0, nullptr);
     if (!near(fieldFloat(b, &machine, "rotateVel", 0), 0) ||
         !near(fieldFloat(b, &machine, "vy", 0), 0) ||
         !invoke(body, "setMass", {gmVariable(3)}) ||
@@ -1817,7 +1817,7 @@ bool restitutionContract(gmMachine& machine) {
     auto bounce = [&](float speed, float expected) {
         moving->Set(&machine, "vx", gmVariable(0.0f));
         moving->Set(&machine, "vy", gmVariable(speed));
-        resolveBodyContact(machine, moving, contact, 0, 0, 0);
+        resolveBodyContact(machine, moving, contact, 0, 0, 0, fixed);
         return std::fabs(fieldFloat(moving, &machine, "vy", 9) - expected) < 1e-6f;
     };
     if (!bounce(-0.01f, 0.008f) || !bounce(-0.0004f, 0) ||
@@ -1827,6 +1827,18 @@ bool restitutionContract(gmMachine& machine) {
         !read(body, "getRestitution", 0.9f) || !bounce(-0.01f, 0.009f) ||
         fieldFloat(shapes[0].fixture, &machine, "restitution", 0) != 0.9f ||
         fieldFloat(shapes[1].fixture, &machine, "restitution", 0) != 0.9f) return false;
+    // Box2D mixes fixture frictions as sqrt(a*b); unset fixtures default to 0.2.
+    auto slide = [&](float expected) {
+        moving->Set(&machine, "vx", gmVariable(0.001f));
+        moving->Set(&machine, "vy", gmVariable(-0.0004f));
+        resolveBodyContact(machine, moving, contact, 0, 0, 0, fixed);
+        return std::fabs(fieldFloat(moving, &machine, "vx", 9) - expected) < 1e-7f;
+    };
+    moving->Set(&machine, "friction", gmVariable(2.0f));
+    if (!slide(0.001f - 0.0004f * std::sqrt(0.4f))) return false;
+    fixed->Set(&machine, "friction", gmVariable(2.0f));
+    if (!slide(0.0002f)) return false;
+    fixed->Set(&machine, "friction", gmVariable(GM_NULL, 0));
     auto* player = machine.AllocTableObject();
     roots->Set(&machine, "player", gmVariable(player));
     player->Set(&machine, "radius", gmVariable(0.5f));

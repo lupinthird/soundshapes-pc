@@ -422,6 +422,11 @@ includes minor bugs and missing behaviors.
   save completion and overlays; do not replace them with process-only updates.
   Saves normally live beside the build directory in `pc/saves`; `--save-dir PATH`
   selects an isolated directory without changing completion/unlock flags.
+  Host-only keys (consumed before scripts): F12 saves the framebuffer to
+  `pc/screenshots/<levelName>_x<screenX>y<screenY>_<YYYY-MM-DD_HH-MM-SS>.png`.
+  During play (not edit mode), TAB freezes simulation/audio and lets arrows
+  activate adjacent screens that exist in Main's `screenData`; TAB/Esc returns
+  to the original screen. The `browser` contract fixture covers both.
 - **Separate runtime:** `main.cpp` + `host.cpp` + `gm.cpp` build `soundshapes`.
   `App` owns a custom tree-walking VM and host services. Its `Value`/`NativeFn`
   API is not the bundled VM's `gmVariable`/`gmThread` API. `host.cpp` is a

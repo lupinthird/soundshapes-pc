@@ -1,5 +1,6 @@
 #include "draw.hpp"
 
+#include <algorithm>
 #include <SDL3/SDL.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
@@ -218,9 +219,19 @@ void Draw::destroyTexture(int id) {
 
 void Draw::clearCommands() { cmds_.clear(); }
 
+void Draw::setOutputRect(int x, int y, int framebufferW, int framebufferH) {
+    outX_ = std::max(0, x);
+    outY_ = std::max(0, y);
+    fbW_ = framebufferW;
+    fbH_ = framebufferH;
+}
+
 bool Draw::capture(std::vector<uint8_t>& pixels, int& width, int& height) {
     if (!ready_ || !SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(window_), &width, &height) ||
         width <= 0 || height <= 0) return false;
+    width -= 2 * outX_;
+    height -= 2 * outY_;
+    if (width <= 0 || height <= 0) return false;
     flush(width, height, -1, 1, -1, 1, &pixels, false);
     return !pixels.empty();
 }
@@ -266,7 +277,16 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         cmds_.clear();
         return;
     }
-    glViewport(0, 0, width, height);
+    const bool letterboxed = outX_ > 0 || outY_ > 0;
+    if (letterboxed) {
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, fbW_, fbH_);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(outX_, outY_, width, height);
+    }
+    glViewport(outX_, outY_, width, height);
     pUseProgram(program_);
     pUniform4f(locView_, left, right, bottom, top);
     pUniform1i(locSampler_, 0);
@@ -315,7 +335,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     cmds_.clear();
     if (capture) {
         capture->resize((size_t)width * height * 4);
-        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
+        glReadPixels(outX_, outY_, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
     }
     if (const char* shot = present ? std::getenv("SS_SHOT") : nullptr) {
         static int shots = 0;
@@ -326,12 +346,13 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         if (hit) {
             std::vector<unsigned char> buf((size_t)width * (size_t)height * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
+            glReadPixels(outX_, outY_, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
             std::ofstream out(path, std::ios::binary);
             out << "P6\n" << width << " " << height << "\n255\n";
             for (int y = height - 1; y >= 0; --y)
                 out.write(reinterpret_cast<char*>(buf.data() + (size_t)y * width * 3), (std::streamsize)width * 3);
         }
     }
+    if (letterboxed) glDisable(GL_SCISSOR_TEST);
     if (present) SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));
 }

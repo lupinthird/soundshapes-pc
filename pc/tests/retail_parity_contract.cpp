@@ -1,3 +1,5 @@
+#include <chrono>
+#include <deque>
 #include <SDL3/SDL.h>
 
 bool parityPollEvent(SDL_Event* event);
@@ -211,6 +213,493 @@ bool savedArtifacts(gmMachine& machine, const std::string& filename, size_t leve
     return false;
 }
 
+gmTableObject* crateSpawner = nullptr;
+gmTableObject* crateController = nullptr;
+float crateButtonX = 0, crateButtonY = 0;
+int crateSpawnFrame = 0;
+bool crateLanded = false;
+bool crateWoke = false;
+bool crateAsleepAtSpawn = false;
+bool liftMoved = false;
+float crateMinX = 1.0e9f;
+float liftStartX = 0, liftStartY = 0;
+
+int stateID(gmMachine& machine, gmTableObject* entity) {
+    auto* state = tableField(machine, entity, "state");
+    gmVariable result(GM_NULL, 0);
+    if (!state || failed(callMethod(machine, gmVariable(state), "getState", nullptr, 0, &result))) return -1;
+    return result.m_type == GM_INT ? result.m_value.m_int : -1;
+}
+
+void stepCrate(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
+    if (!crateSpawner) {
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            auto* data = tableField(machine, entity, "configureData");
+            const int uid = data ? (int)fieldFloat(data, &machine, "uid", 0) : 0;
+            if (uid == 707) crateSpawner = entity;
+            if (uid == 709) crateController = entity;
+            if (uid == 706) {
+                crateButtonX = fieldFloat(data, &machine, "posX", 0);
+                crateButtonY = fieldFloat(data, &machine, "posY", 0) + 1.2f;
+            }
+        }
+        if (!crateSpawner || !crateController || crateButtonX == 0) return;
+    }
+    auto* boulder = tableField(machine, crateSpawner, "boulder");
+    auto* body = tableField(machine, boulder, "mainpb");
+    if (!body || fieldFloat(crateSpawner, &machine, "boulderExists", 0) == 0) {
+        if (!boolMethod(machine, player, "isOkToControl")) return;
+        const gmVariable pos[] = {gmVariable(crateButtonX), gmVariable(crateButtonY)};
+        callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+        return;
+    }
+    const int sleep = (int)fieldFloat(crateController, &machine, "SLEEP_STATEID", -2);
+    auto* lift = tableField(machine, tableField(machine, crateController, "parentEntity"), "mainpb");
+    if (!crateSpawnFrame) {
+        crateSpawnFrame = fixtureFrame;
+        entered = true;
+        crateAsleepAtSpawn = stateID(machine, crateController) == sleep;
+        liftStartX = fieldFloat(lift, &machine, "x", 0);
+        liftStartY = fieldFloat(lift, &machine, "y", 0);
+    }
+    const float x = fieldFloat(body, &machine, "x", 0), y = fieldFloat(body, &machine, "y", 0);
+    crateMinX = std::min(crateMinX, x);
+    liftMoved = liftMoved || (lift && std::hypot(fieldFloat(lift, &machine, "x", 0) - liftStartX,
+                                                 fieldFloat(lift, &machine, "y", 0) - liftStartY) > 1.0f);
+    crateWoke = crateWoke || stateID(machine, crateController) != sleep;
+    crateLanded = crateLanded || (crateWoke && x < 49.5f);
+    if (std::getenv("SS_CRATE_TRACE") && (fixtureFrame - crateSpawnFrame) % 2 == 0)
+        std::fprintf(stderr, "crate f=%d x=%.3f y=%.3f ang=%.3f vx=%.4f vy=%.4f rv=%.4f mass=%g woke=%d\n",
+                     fixtureFrame - crateSpawnFrame, x, y, fieldFloat(body, &machine, "ang", 0),
+                     fieldFloat(body, &machine, "vx", 0), fieldFloat(body, &machine, "vy", 0),
+                     fieldFloat(body, &machine, "rotateVel", 0), fieldFloat(body, &machine, "mass", 0), crateWoke);
+}
+
+gmTableObject* doorSpawner = nullptr;
+gmTableObject* doorSensor = nullptr;
+gmTableObject* sensoredDoor = nullptr;
+float doorButtonX = 0, doorButtonY = 0;
+int doorDropFrame = 0, doorLandFrame = 0;
+bool doorBoulderControlled = false, doorOpened = false;
+
+// craig2's crate puzzle: a spawned crate (script "boulder") from 9819 dropped into DoorSensor
+// 9812's scan box must be claimed through onEntityCollide and open SensoredDoor 9811.
+void stepDoorSensor(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
+    if (!doorSpawner) {
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            auto* data = tableField(machine, entity, "configureData");
+            const int uid = data ? (int)fieldFloat(data, &machine, "uid", 0) : 0;
+            if (uid == 9819) doorSpawner = entity;
+            if (uid == 9812) doorSensor = entity;
+            if (uid == 9811) sensoredDoor = entity;
+            if (uid == 9818) {
+                doorButtonX = fieldFloat(data, &machine, "posX", 0);
+                doorButtonY = fieldFloat(data, &machine, "posY", 0) + 1.2f;
+            }
+        }
+        if (!doorSpawner || !doorSensor || !sensoredDoor || doorButtonX == 0) {
+            doorSpawner = nullptr;
+            return;
+        }
+    }
+    auto* boulder = tableField(machine, doorSpawner, "boulder");
+    auto* body = tableField(machine, boulder, "mainpb");
+    if (!body || fieldFloat(doorSpawner, &machine, "boulderExists", 0) == 0) {
+        if (doorDropFrame || !boolMethod(machine, player, "isOkToControl")) return;
+        const gmVariable pos[] = {gmVariable(doorButtonX), gmVariable(doorButtonY)};
+        callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+        return;
+    }
+    auto* sensorBody = tableField(machine, doorSensor, "mainpb");
+    if (!doorLandFrame) {
+        if (fieldFloat(body, &machine, "mass", 0) <= 0 || fieldFloat(body, &machine, "vy", 0) != 0) return;
+        doorLandFrame = fixtureFrame;
+    }
+    if (!doorDropFrame) {
+        if (fixtureFrame - doorLandFrame < 30) return;
+        doorDropFrame = fixtureFrame;
+        entered = true;
+        const gmVariable pos[] = {gmVariable(fieldFloat(sensorBody, &machine, "x", 0)),
+                                  gmVariable(fieldFloat(sensorBody, &machine, "y", 0) + 2.0f)};
+        callMethod(machine, gmVariable(body), "setPos", pos, 2, nullptr);
+        const gmVariable zero[] = {gmVariable(0.0f), gmVariable(0.0f)};
+        callMethod(machine, gmVariable(body), "setVel", zero, 2, nullptr);
+        const gmVariable away[] = {gmVariable(fieldFloat(sensorBody, &machine, "x", 0) - 6.0f),
+                                   gmVariable(fieldFloat(sensorBody, &machine, "y", 0) + 1.0f)};
+        callMethod(machine, gmVariable(playerBody), "setPos", away, 2, nullptr);
+    }
+    doorBoulderControlled = doorBoulderControlled || tableField(machine, doorSensor, "controlledBoulder");
+    doorOpened = doorOpened || stateID(machine, sensoredDoor) == (int)fieldFloat(sensoredDoor, &machine, "OPEN_STATEID", -2);
+}
+
+gmTableObject* liftController = nullptr;
+gmTableObject* liftPlatform = nullptr;
+int liftWakeFrame = 0;
+int liftLastState = -99;
+int liftWakes = 0;
+bool liftReturned = false;
+bool liftGuardFell = false;
+float liftHomeX = 0, liftHomeY = 0, liftFarthest = 0;
+
+// Wakes the craig2 horizontal lift controller (UID 1867): the platform must reach the
+// door guard (knocking it down), then return to STOP at home with the controller asleep again.
+void stepLift(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
+    const int controllerUID = std::getenv("SS_LIFT_UID") ? std::atoi(std::getenv("SS_LIFT_UID")) : 1867;
+    if (!liftController) {
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            auto* data = tableField(machine, entity, "configureData");
+            if (data && (int)fieldFloat(data, &machine, "uid", 0) == controllerUID) liftController = entity;
+        }
+        if (!liftController) return;
+        liftPlatform = tableField(machine, liftController, "parentEntity");
+        auto* data = tableField(machine, liftPlatform, "configureData");
+        liftHomeX = fieldFloat(data, &machine, "posX", 0);
+        liftHomeY = fieldFloat(data, &machine, "posY", 0);
+    }
+    auto* body = tableField(machine, liftPlatform, "mainpb");
+    const int sleep = (int)fieldFloat(liftController, &machine, "SLEEP_STATEID", -2);
+    const int stop = (int)fieldFloat(liftPlatform, &machine, "STOP_STATEID", -2);
+    const int controllerState = stateID(machine, liftController);
+    const int state = stateID(machine, liftPlatform);
+    const float x = fieldFloat(body, &machine, "x", 0), y = fieldFloat(body, &machine, "y", 0);
+    if (std::getenv("SS_LIFT_TRACE") && liftWakeFrame && (state != liftLastState || (fixtureFrame - liftWakeFrame) % 20 == 0))
+        std::fprintf(stderr, "lift f=%d state=%d ctrl=%d x=%.3f y=%.3f vx=%.4f goingToEnd=%d\n",
+                     fixtureFrame - liftWakeFrame, state, controllerState, x, y, fieldFloat(body, &machine, "vx", 0),
+                     (int)fieldFloat(liftPlatform, &machine, "goingToEnd", -1));
+    if (liftWakeFrame) {
+        static gmTableObject* guard = nullptr;
+        static int guardLast = -99;
+        if (!guard) {
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                auto* e = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref));
+                auto* d = tableField(machine, e, "configureData");
+                if (d && (int)fieldFloat(d, &machine, "uid", 0) == 1863) guard = e;
+            }
+        }
+        const int gs = guard ? stateID(machine, guard) : -3;
+        if (guard && gs == (int)fieldFloat(guard, &machine, "FALL_STATEID", -2)) liftGuardFell = true;
+        if (gs != guardLast && std::getenv("SS_LIFT_TRACE")) {
+            auto* gb = tableField(machine, guard, "mainpb");
+            std::fprintf(stderr, "guard f=%d state=%d doorClosed=%d gx=%.3f gy=%.3f\n", fixtureFrame - liftWakeFrame, gs,
+                         (int)fieldFloat(guard, &machine, "doorClosed", -1), fieldFloat(gb, &machine, "x", 0), fieldFloat(gb, &machine, "y", 0));
+            guardLast = gs;
+        }
+    }
+    liftLastState = state;
+    if (body) liftFarthest = std::max(liftFarthest, std::hypot(x - liftHomeX, y - liftHomeY));
+    const bool home = body && state == stop && controllerState == sleep && std::hypot(x - liftHomeX, y - liftHomeY) < 0.05f;
+    if (liftWakes == 1 && home && liftFarthest > 10.0f) liftReturned = true;
+    const bool waiting = liftWakes == 0;
+    if (!waiting) return;
+    if (controllerState != sleep) {
+        ++liftWakes;
+        liftWakeFrame = fixtureFrame;
+        entered = true;
+        return;
+    }
+    auto* data = tableField(machine, liftController, "configureData");
+    const float cx = fieldFloat(data, &machine, "posX", 0) + 0.8f, cy = fieldFloat(data, &machine, "posY", 0);
+    if (liftWakes == 0) {
+        if (boolMethod(machine, player, "isOkToControl")) {
+            const gmVariable pos[] = {gmVariable(cx), gmVariable(cy + 2.5f)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+        }
+        return;
+    }
+}
+
+// colinFactory screen (23,-5) holds ten FactoryGears; frame time must stay bounded there.
+bool gearsPlaced = false;
+int gearsPlacedFrame = 0;
+std::vector<double> gearFrameMS;
+std::chrono::steady_clock::time_point gearLastTick;
+
+void stepGears(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
+    // Visit the route's checkpoints (screens 15..23,-4, three to five BuzzSawSmalls each
+    // from screen 20) before the gear screen, so state accumulated en route is included.
+    static const float route[][2] = {{638.79f, -79.157f}, {708.37f, -80.406f}, {784.77f, -79.604f},
+        {823.47f, -76.748f}, {862.54f, -76.746f}, {900.06f, -69.812f}, {917.0f, -92.0f}};
+    constexpr int routeLength = sizeof(route) / sizeof(route[0]);
+    constexpr int framesPerStop = 240;
+    const auto now = std::chrono::steady_clock::now();
+    if (gearsPlaced) {
+        const double ms = std::chrono::duration<double, std::milli>(now - gearLastTick).count();
+        gearFrameMS.push_back(ms);
+        if (std::getenv("SS_GEARS_TRACE") && gearFrameMS.size() % 60 == 59) {
+            double sum = 0;
+            for (size_t i = gearFrameMS.size() - 60; i < gearFrameMS.size(); ++i) sum += gearFrameMS[i];
+            gmVariable pos(GM_NULL, 0);
+            callMethod(machine, gmVariable(playerBody), "getPos", nullptr, 0, &pos);
+            float px = 0, py = 0;
+            vecXY(&machine, pos, px, py);
+            auto* main = (gmTableObject*)GM_MOBJECT(&machine, levelMain(&machine).m_value.m_ref);
+            std::fprintf(stderr, "gears stop=%d avg=%.2fms px=%.2f py=%.2f ok=%d state=%d scr=%d,%d vy=%.3f\n", (fixtureFrame - gearsPlacedFrame) / framesPerStop,
+                         sum / 60, px, py, (int)boolMethod(machine, player, "isOkToControl"), stateID(machine, player),
+                         screenField(main, &machine, "currentScreenX"), screenField(main, &machine, "currentScreenY"), fieldFloat(playerBody, &machine, "vy", 0));
+        }
+    }
+    gearLastTick = now;
+    if (!gearsPlaced) {
+        if (!boolMethod(machine, player, "isOkToControl")) return;
+        gearsPlaced = entered = true;
+        gearsPlacedFrame = fixtureFrame;
+    }
+    const int elapsed = fixtureFrame - gearsPlacedFrame;
+    if (std::getenv("SS_GEARS_HOLD")) hostKey(SDL_SCANCODE_RIGHT, elapsed >= (routeLength - 1) * framesPerStop);
+    if (elapsed % framesPerStop || elapsed / framesPerStop >= routeLength) return;
+    const auto* stop = route[elapsed / framesPerStop];
+    float x = stop[0], y = stop[1];
+    if (elapsed / framesPerStop == routeLength - 1 && std::getenv("SS_GEARS_X")) {
+        x = std::atof(std::getenv("SS_GEARS_X"));
+        y = std::atof(std::getenv("SS_GEARS_Y"));
+    }
+    const gmVariable pos[] = {gmVariable(x), gmVariable(y)};
+    callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+}
+
+int waterPlaced = 0, waterQuicksandFrames = 0;
+float waterSurfaceY = 0, waterLowestY = 1e9f;
+
+// colinUnderwater's first pool spans x 12..24 below y ~17.9; a player dropped above it must sink into the water.
+void stepWaterProbe(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
+    if (!waterPlaced) {
+        if (!boolMethod(machine, player, "isOkToControl")) return;
+        waterPlaced = fixtureFrame;
+        const gmVariable pos[] = {gmVariable(18.5f), gmVariable(19.0f)};
+        callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+        return;
+    }
+    for (const auto& pair : g_touches)
+        if (entityInstanceTypeName(pair.second, &machine).find("ColinQuicksand") != std::string::npos) {
+            if (!waterQuicksandFrames) waterSurfaceY = fieldFloat(playerBody, &machine, "y", 0);
+            ++waterQuicksandFrames;
+            break;
+        }
+    if (waterQuicksandFrames) waterLowestY = std::min(waterLowestY, fieldFloat(playerBody, &machine, "y", 0));
+}
+
+struct InvaderTrack {
+    gmTableObject* entity = nullptr;
+    float startX = 0, startY = 0, offsetX = 0, offsetY = 0;
+    bool sampled = false;
+};
+std::vector<InvaderTrack> invaders;
+int invaderStartFrame = 0;
+float invaderTravel = 0, invaderDrift = 0;
+
+// beckCities authors transposeValue -2. The native scale transpose is C++ state (ELF 0x1a4d9c/0x1a4e10),
+// so ScaleOfTheWorld.resetChain zeroing its script field after 3 s must not change getTranspose().
+int transposeFrames = 0, transposeWrong = 0, transposeScriptReset = 0;
+void stepTranspose(gmMachine& machine, gmTableObject* main) {
+    auto* scale = tableField(machine, main, "worldScaleProcess");
+    if (!scale) return;
+    gmVariable value;
+    value.Nullify();
+    if (failed(callMethod(machine, gmVariable(scale), "getTranspose", nullptr, 0, &value))) return;
+    ++transposeFrames;
+    if (value.m_type != GM_INT || value.m_value.m_int != -2) ++transposeWrong;
+    const gmVariable field = scale->Get(&machine, "transposeValue");
+    if (field.m_type == GM_INT && field.m_value.m_int == 0 && fieldFloat(scale, &machine, "pointChainCounter", 0) > 3000)
+        transposeScriptReset = 1;
+}
+
+// pixeljam4's first-screen PJShootLineInvaders record their cached draw list once through
+// multMatrix(posMatrix); the drawn sprite must follow the body as the line path moves it.
+void stepInvaders(gmMachine& machine, gmTableObject* player) {
+    if (!invaderStartFrame) {
+        if (!boolMethod(machine, player, "isOkToControl")) return;
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            if (entityInstanceTypeName(entity, &machine).find("PJShootLineInvader") != std::string::npos)
+                invaders.push_back({entity});
+        }
+        invaderStartFrame = fixtureFrame;
+        return;
+    }
+    for (auto& invader : invaders) {
+        auto* body = tableField(machine, invader.entity, "mainpb");
+        auto* list = tableField(machine, invader.entity, "drawList");
+        if (!body || !list) continue;
+        const auto triangles = drawListTriangles(drawListIndex(list));
+        if (triangles.empty()) continue;
+        float cx = 0, cy = 0;
+        for (const auto& tri : triangles)
+            for (const auto& vertex : tri.v) {
+                cx += vertex.x;
+                cy += vertex.y;
+            }
+        cx /= triangles.size() * 3;
+        cy /= triangles.size() * 3;
+        const float bx = fieldFloat(body, &machine, "x", 0), by = fieldFloat(body, &machine, "y", 0);
+        if (!invader.sampled) {
+            invader = {invader.entity, bx, by, cx - bx, cy - by, true};
+            continue;
+        }
+        entered = true;
+        invaderTravel = std::max(invaderTravel, std::hypot(bx - invader.startX, by - invader.startY));
+        invaderDrift = std::max(invaderDrift, std::hypot(cx - bx - invader.offsetX, cy - by - invader.offsetY));
+    }
+}
+
+std::vector<std::pair<int, gmTableObject*>> carCheckpoints;
+std::set<int> carFlagged;
+int carStartFrame = 0;
+std::vector<double> carFrameMS;
+std::chrono::steady_clock::time_point carLastTick;
+
+// carDLC (patch_data001) starts the player in a checkpoint-spawned car. Driving right
+// must flag the CarCheckpoints the car passes through via the vehicle's onEntityCollide.
+void stepCarDLC(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
+    const auto now = std::chrono::steady_clock::now();
+    if (carStartFrame) carFrameMS.push_back(std::chrono::duration<double, std::milli>(now - carLastTick).count());
+    carLastTick = now;
+    if (carCheckpoints.empty()) {
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            auto* data = tableField(machine, entity, "configureData");
+            if (data && entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_GameStuff_CarCheckpoint"))
+                carCheckpoints.push_back({(int)fieldFloat(data, &machine, "uid", 0), entity});
+        }
+        return;
+    }
+    if (!carStartFrame) {
+        if (!boolMethod(machine, player, "isOkToControl")) return;
+        carStartFrame = fixtureFrame;
+    }
+    const int elapsed = fixtureFrame - carStartFrame;
+    // The ceiling spawn above the first checkpoint: roll (non-sticky) to drop into it, then drive.
+    hostKey(SDL_SCANCODE_E, elapsed < 90);
+    hostKey(SDL_SCANCODE_RIGHT, elapsed >= 90);
+    // CarVehicle.boostKeyboardButton (KEYBOARD_H) is the keyboard Square: accelerate.
+    hostKey(SDL_SCANCODE_H, elapsed >= 90);
+    entered = entered || boolMethod(machine, player, "isEntityControlled");
+    for (const auto& [uid, checkpoint] : carCheckpoints)
+        if (fieldFloat(checkpoint, &machine, "flagged", 0) != 0 && carFlagged.insert(uid).second)
+            std::fprintf(stderr, "carDLC flagged %d at frame %d\n", uid, elapsed);
+    if (std::getenv("SS_PARITY_CAPTURE") && elapsed == std::atoi(std::getenv("SS_CAR_CAPTURE_FRAME") ? std::getenv("SS_CAR_CAPTURE_FRAME") : "100"))
+        captureParityFrame();
+    if (std::getenv("SS_CAR_TRACE2") && elapsed == 530) {
+        machine.ExecuteString(R"(local p=GameSystem.getProcess("Platformer_Main").player;
+            local a=p.mainpb.getPos(); p.PhysicsData.setPos(p.spawnPos); local b=p.mainpb.getPos(); local c=p.PhysicsData.getPos();
+            GameSystem.trace("SETPOS before ",a.x," after mainpb ",b.x," pd ",c.x, " sameBody=", p.mainpb.getObjectID()==p.getMainBody().getObjectID(), " nb=", p.PhysicsData.getNumBodies());)", nullptr, true, "t.gm");
+        dumpLog(machine);
+    }
+    if (std::getenv("SS_CAR_TRACE2") && elapsed > 520 && elapsed < 560) {
+        machine.ExecuteString(R"(local m=GameSystem.getProcess("Platformer_Main"); local p=m.player; local pp=p.mainpb.getPos();
+            local cs="none"; if(?p.getControllingEntity()){cs=p.getControllingEntity().getTypeName();}
+            GameSystem.trace("F tod=",m.timeOfDeath," ms=",GameSystem.getMSSincePlayStart()," step=",MainSequencer.getCurrentStep()," dead=",p.dead," st=",p.state.getState()," pos=",pp.x,",",pp.y," deaths=",p.numDeaths," spawn=",p.spawnPos.x,",",p.spawnPos.y," ctl=",cs," scr=",m.getCurrentScreenX(),",",m.getCurrentScreenY());)", nullptr, true, "t.gm");
+        dumpLog(machine);
+    }
+    if (std::getenv("SS_CAR_TRACE") && elapsed % 60 == 0) {
+        const gmVariable active = levelMain(&machine);
+        auto* main = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
+        std::fprintf(stderr, "  main spawnNext=%d msTill=%s timeOfDeath=%.0f\n",
+                     (int)fieldFloat(main, &machine, "shouldSpawnOnNextSyncPoint", -1),
+                     main->Get(&machine, "msTillRespawnPlayer").m_type == GM_NULL ? "null" : "set",
+                     fieldFloat(main, &machine, "timeOfDeath", -1));
+        if (elapsed == 60) machine.ExecuteString(R"(
+            local m=GameSystem.getProcess("Platformer_Main");
+            m.__ssOrigNE=m.notifyEvent;
+            m.__ssOrigRP=m.respawnPlayer;
+            m.respawnPlayer=function(q){
+                local pl=this.player; local a=pl.mainpb.getPos();
+                GameSystem.trace("RP begin pos=",a.x," dead=",pl.dead);
+                local r=this.__ssOrigRP(q);
+                local b=pl.mainpb.getPos();
+                GameSystem.trace("RP end pos=",b.x,",",b.y," dead=",pl.dead," st=",pl.state.getState()," r=",r);
+                return r;
+            };
+            local pl=m.player;
+            pl.__ssOrigRB=pl.rebirth;
+            pl.rebirth=function(x,y){ local r=this.__ssOrigRB(x,y); local b=this.mainpb.getPos(); GameSystem.trace("RB end pos=",b.x," spawn=",this.spawnPos.x," r=",r); return r; };
+            m.notifyEvent=function(n,a,b,c,d,e,f,g){
+                if(n=="KillPlayer"){ local bn="null"; if(?b){bn=b.getTypeName();} local pp=a.getMainBody().getPos(); for(it=EntityManager.getAllEntities("Platformer_EntityPacks_CarVehicle");it.isValid();it.goToNext()){local v=it.get(); if(?v.mainpb){local vp=v.mainpb.getPos(); GameSystem.trace("  car ",v.getObjectID()," ang=",MATHUTIL_GetAngleRad(v.mainpb.getDir())," vel=",v.mainpb.getVel().x,",",v.mainpb.getVel().y," en=",v.isEnabled()," pos=",vp.x,",",vp.y," cd=",v.configureData.posX,",",v.configureData.posY);}} GameSystem.trace("KP from ",bn," st=",a.state.getState()," pos=",pp.x,",",pp.y," dead=",a.dead," ms=",GameSystem.getMSSincePlayStart()); }
+                return this.__ssOrigNE(n,a,b,c,d,e,f,g);
+            };
+        )", nullptr, true, "cartrace.gm");
+        machine.ExecuteString(R"(
+            local m=GameSystem.getProcess("Platformer_Main");
+            GameSystem.trace("  M tod=",m.timeOfDeath," ms=",GameSystem.getMSSincePlayStart()," spawn=",m.shouldSpawnOnNextSyncPoint," procs=",GameSystem.getProcessCount());
+            for(i=0;i<GameSystem.getProcessCount();i+=1){ local p=GameSystem.getProcessByIndex(i); GameSystem.trace("   proc ",i," ",p.getName()," same=",p==m); }
+        )", nullptr, true, "cartrace.gm");
+        dumpLog(machine);
+        machine.ExecuteString("GameSystem.trace(\"  seq step=\",MainSequencer.getCurrentStep(),\" upd=\",GameSystem.isShouldUpdateEntities(),\" ms=\",GameSystem.getMSSincePlayStart(),\" playing=\",MainSequencer.isPlaying());", nullptr, true, "cartrace.gm");
+        dumpLog(machine);
+        gmTableObject* body = playerBody;
+        if (auto* car = playerVehicleController(&machine, player)) body = tableField(machine, car, "mainpb");
+        std::fprintf(stderr, "carDLC f=%d state=%d x=%.2f y=%.2f controlled=%d dead=%d\n", elapsed, stateID(machine, player), fieldFloat(body, &machine, "x", 0),
+                     fieldFloat(body, &machine, "y", 0), (int)boolMethod(machine, player, "isEntityControlled"),
+                     (int)boolMethod(machine, player, "isDead"));
+    }
+}
+
+std::deque<SDL_Event> injectedEvents;
+int browserStart = 0, browserOriginX = 0, browserOriginY = 0, browserX = 0;
+float browserPlayerX = 0, browserPlayerY = 0;
+double browserSimMs = 0;
+bool browserEntered = false, browserMoved = false, browserFrozen = false, browserShot = false, browserRestored = false;
+
+void injectKey(SDL_Scancode scancode) {
+    SDL_Event event{};
+    event.type = SDL_EVENT_KEY_DOWN;
+    event.key.scancode = scancode;
+    injectedEvents.push_back(event);
+    event.type = SDL_EVENT_KEY_UP;
+    injectedEvents.push_back(event);
+}
+
+void stepScreenBrowser(gmMachine& machine, gmTableObject* main, gmTableObject* playerBody) {
+    if (!browserStart) {
+        browserStart = fixtureFrame;
+        g_screenshotDirectory = std::filesystem::temp_directory_path() / "soundshapes-browser-shots";
+        std::filesystem::remove_all(g_screenshotDirectory);
+    }
+    const int elapsed = fixtureFrame - browserStart;
+    if (elapsed == 10) {
+        browserOriginX = screenField(main, &machine, "currentScreenX");
+        browserOriginY = screenField(main, &machine, "currentScreenY");
+        injectKey(SDL_SCANCODE_TAB);
+    } else if (elapsed == 12) {
+        browserEntered = g_screenBrowser.active;
+        browserPlayerX = fieldFloat(playerBody, &machine, "x", 0);
+        browserPlayerY = fieldFloat(playerBody, &machine, "y", 0);
+        browserSimMs = g_simMs;
+        injectKey(SDL_SCANCODE_RIGHT);
+    } else if (elapsed == 20) {
+        browserX = g_screenBrowser.x;
+        browserMoved = browserX == browserOriginX + 1 && screenField(main, &machine, "currentScreenX") == browserX &&
+            std::fabs(g_camX - (browserX + 0.5f) * 39.0365f) < 0.01f;
+        injectKey(SDL_SCANCODE_F12);
+    } else if (elapsed == 60) {
+        browserFrozen = g_simMs == browserSimMs &&
+            fieldFloat(playerBody, &machine, "x", 0) == browserPlayerX && fieldFloat(playerBody, &machine, "y", 0) == browserPlayerY;
+        std::error_code error;
+        const std::string prefix = "craig2_x" + std::to_string(browserX) + "y" + std::to_string(browserOriginY) + "_";
+        for (const auto& entry : std::filesystem::directory_iterator(g_screenshotDirectory, error))
+            if (entry.path().filename().string().rfind(prefix, 0) == 0 && entry.path().extension() == ".png" &&
+                entry.file_size() > 10000) browserShot = true;
+        injectKey(SDL_SCANCODE_TAB);
+    } else if (elapsed == 70) {
+        browserRestored = !g_screenBrowser.active && g_simMs > browserSimMs &&
+            screenField(main, &machine, "currentScreenX") == browserOriginX &&
+            screenField(main, &machine, "currentScreenY") == browserOriginY;
+    }
+}
+
 void stepFixture() {
     if ((uint32_t)fixtureFrame == g_currentTick) return;
     fixtureFrame = (int)g_currentTick;
@@ -224,6 +713,42 @@ void stepFixture() {
     auto* player = tableField(machine, main, "player");
     auto* playerBody = tableField(machine, player, "mainpb");
     if (!playerBody || fixtureFrame < 200) return;
+    if (fixture == "crate") {
+        stepCrate(machine, player, playerBody);
+        return;
+    }
+    if (fixture == "lift") {
+        stepLift(machine, player, playerBody);
+        return;
+    }
+    if (fixture == "gears") {
+        stepGears(machine, player, playerBody);
+        return;
+    }
+    if (fixture == "doorsensor") {
+        stepDoorSensor(machine, player, playerBody);
+        return;
+    }
+    if (fixture == "browser") {
+        stepScreenBrowser(machine, main, playerBody);
+        return;
+    }
+    if (fixture == "water") {
+        stepWaterProbe(machine, player, playerBody);
+        return;
+    }
+    if (fixture == "invader") {
+        stepInvaders(machine, player);
+        return;
+    }
+    if (fixture == "transpose") {
+        stepTranspose(machine, main);
+        return;
+    }
+    if (fixture == "cardlc") {
+        stepCarDLC(machine, player, playerBody);
+        return;
+    }
     if (fixture == "selection") {
         if (fixtureFrame == 300) selected = selectionPixels();
         return;
@@ -859,6 +1384,11 @@ bool parityPollEvent(SDL_Event* event) {
         event->type = SDL_EVENT_QUIT;
         return true;
     }
+    if (!injectedEvents.empty()) {
+        *event = injectedEvents.front();
+        injectedEvents.pop_front();
+        return true;
+    }
     return false;
 }
 
@@ -891,22 +1421,24 @@ int main(int argc, char** argv) {
     }
     if (fixture != "car" && fixture != "ufo" && fixture != "editor" && fixture != "editor-stick" &&
         fixture != "editor-note" && fixture != "editor-toolbox" && fixture != "editor-manipulation" &&
-        fixture != "editing" && fixture != "selection" &&
-        fixture != "fireflies" && fixture != "bubbles") return 1;
+        fixture != "editing" && fixture != "selection" && fixture != "crate" && fixture != "lift" &&
+        fixture != "fireflies" && fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
+        fixture != "invader" && fixture != "cardlc" && fixture != "transpose") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : fixture == "fireflies" ? "beckSpiralStaircase" :
-        fixture == "bubbles" ? "colinUnderwater" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : fixture == "transpose" ? "beckCities" : (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
         (fixture == "editing" || fixture == "selection") ? "edit" : "play";
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
-                                         fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" :
+                                         fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
                                          fixture == "editor-stick" || fixture == "editor-note" ? "1600" : "1000",
                                      "--save-dir", directory};
+    if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
     for (auto& arg : args) pointers.push_back(arg.data());
     const int result = soundshapes_host_entry((int)pointers.size(), pointers.data());
@@ -935,6 +1467,56 @@ int main(int argc, char** argv) {
         return result || g_scriptExceptions || !editorLeftPromptVisible || !editorStayedRight ||
             !noteOutlineAligned || !toolboxOpened || retailNotes != 4 || fixtureFrame - toolboxOpenFrame < 300 ||
             !tutorialInteractive || !toolboxLayout || !toolboxPopup;
+    }
+    if (fixture == "lift") {
+        std::fprintf(stderr, "craig2 lift: wakes=%d farthest=%.3f guardFell=%d returnedHome=%d\n", liftWakes, liftFarthest,
+                     liftGuardFell, liftReturned);
+        return result || g_scriptExceptions || !liftGuardFell || !liftReturned || liftWakes != 1;
+    }
+    if (fixture == "gears") {
+        std::vector<double> sorted = gearFrameMS;
+        std::sort(sorted.begin(), sorted.end());
+        const double median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
+        const double worst = sorted.empty() ? 0 : sorted.back();
+        std::fprintf(stderr, "colinFactory gears: frames=%zu median=%.2fms max=%.2fms\n", sorted.size(), median, worst);
+        return result || g_scriptExceptions || !entered || sorted.size() < 1500 || median > 20.0;
+    }
+    if (fixture == "browser") {
+        std::fprintf(stderr, "screen browser: entered=%d moved=%d frozen=%d screenshot=%d restored=%d\n", browserEntered,
+                     browserMoved, browserFrozen, browserShot, browserRestored);
+        return result || g_scriptExceptions || !browserEntered || !browserMoved || !browserFrozen || !browserShot ||
+            !browserRestored;
+    }
+    if (fixture == "doorsensor") {
+        std::fprintf(stderr, "craig2 door sensor: spawned=%d controlled=%d opened=%d\n", entered, doorBoulderControlled, doorOpened);
+        return result || g_scriptExceptions || !entered || !doorBoulderControlled || !doorOpened;
+    }
+    if (fixture == "cardlc") {
+        std::vector<double> sorted = carFrameMS;
+        std::sort(sorted.begin(), sorted.end());
+        const double median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
+        const double p99 = sorted.empty() ? 0 : sorted[sorted.size() * 99 / 100];
+        std::fprintf(stderr, "carDLC: entered=%d flagged=%zu median=%.2fms p99=%.2fms max=%.2fms\n", entered, carFlagged.size(),
+                     median, p99, sorted.empty() ? 0 : sorted.back());
+        return result || g_scriptExceptions || !entered || carFlagged.size() < 2;
+    }
+    if (fixture == "transpose") {
+        std::fprintf(stderr, "beckCities transpose: frames=%d wrong=%d scriptReset=%d\n", transposeFrames, transposeWrong, transposeScriptReset);
+        return result || g_scriptExceptions || transposeFrames < 300 || transposeWrong || !transposeScriptReset;
+    }
+    if (fixture == "invader") {
+        std::fprintf(stderr, "pixeljam4 invaders: count=%zu travel=%.3f drift=%.3f\n", invaders.size(), invaderTravel, invaderDrift);
+        return result || g_scriptExceptions || !entered || invaderTravel < 1.0f || invaderDrift > 0.25f;
+    }
+    if (fixture == "water") {
+        std::fprintf(stderr, "colinUnderwater water: quicksandFrames=%d surfaceY=%.3f lowestY=%.3f\n",
+                     waterQuicksandFrames, waterSurfaceY, waterLowestY);
+        return result || g_scriptExceptions || !waterPlaced || waterQuicksandFrames < 60 || waterLowestY > waterSurfaceY - 1.0f;
+    }
+    if (fixture == "crate") {
+        std::fprintf(stderr, "crate drop: spawned=%d asleep=%d minX=%.3f controllerWoke=%d reachedController=%d liftMoved=%d\n",
+                     entered, crateAsleepAtSpawn, crateMinX, crateWoke, crateLanded, liftMoved);
+        return result || g_scriptExceptions || !entered || !crateAsleepAtSpawn || !crateWoke || !crateLanded || !liftMoved;
     }
     if (fixture == "selection") return result || g_scriptExceptions || !selected;
     if (fixture == "editor-stick")

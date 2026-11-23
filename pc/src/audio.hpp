@@ -12,6 +12,8 @@
 struct Sample {
     int rate = 44100;
     std::vector<float> mono;
+    // Set while a time-stretch worker is still filling `mono`: frames below this count are final.
+    std::shared_ptr<const std::atomic<size_t>> streamed;
 };
 
 struct Voice {
@@ -85,6 +87,8 @@ public:
                      double timeFactor, uint32_t positionMs);
     int playSlicker(int id, double gateMs, float pan, float volume);
     int slickerVoices() const;
+    // True once a spawned slicker's time-stretch worker has finished every frame.
+    bool slickerRendered(int id) const;
     void setVolume(int id, float volume);
     void setPan(int id, float pan);
     void setPitch(int id, double note);
