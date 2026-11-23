@@ -275,6 +275,9 @@ bool fractionalLineContract(gmMachine& machine, Draw& draw) {
     const float scale = g_viewScale;
     g_aspectView = true;
     g_viewScale = 1;
+    const int outputW = g_outputW, outputH = g_outputH;
+    // Line coverage is measured against the 16x16 target this contract renders.
+    g_outputW = g_outputH = 16;
     auto* list = machine.AllocTableObject();
     list->Set(&machine, "_hostListIdx", gmVariable(0));
     bool ok = true;
@@ -303,6 +306,8 @@ bool fractionalLineContract(gmMachine& machine, Draw& draw) {
     ok = ok && dlist(0).tris.size() == 2 && dlist(0).tris[0].v[0].a == 1 &&
         std::abs(dlist(0).tris[0].v[0].x) == 0.25f;
     g_drawLists = std::move(lists);
+    g_outputW = outputW;
+    g_outputH = outputH;
     g_aspectView = aspect;
     g_viewScale = scale;
     if (!ok) std::fprintf(stderr, "fractional line coverage contract failed\n");
@@ -456,60 +461,148 @@ bool saveTextureContract(gmMachine& machine, gmVariable video) {
     return true;
 }
 
-bool depthOcclusionContract(gmMachine& machine) {
+// Retail lists draw against a depth buffer (LEQUAL, writes on by default; ELF 0x44a30),
+// so recorded geometry stays whole, and only the entity block is reordered by order key.
+bool depthOrderContract(gmMachine& machine) {
     auto lists = std::move(g_drawLists);
     g_drawLists = {};
+    Draw recorder;
+    Draw* previousDraw = g_draw;
+    g_draw = &recorder;
     auto* list = machine.AllocTableObject();
-    list->Set(&machine, "_hostListIdx", gmVariable(0));
+    list->Set(&machine, "_hostListIdx", gmVariable(1));
     bindDrawSurface(&machine, list);
     machine.GetGlobals()->Set(&machine, "depthList", gmVariable(list));
-    bool ok = machine.ExecuteString(R"GM(
+    bool ok = listOf(list).orderKey == 0x200000ffu;
+    ok = ok && machine.ExecuteString(R"GM(
+        depthList.setOrderTransparent(1.5);
+    )GM") == 0 && listOf(list).orderKey == 0x3000ff32u;
+    ok = ok && machine.ExecuteString(R"GM(
+        depthList.setOrderAlphaTest(1.5);
+    )GM") == 0 && listOf(list).orderKey == 0x200000cdu;
+    ok = ok && machine.ExecuteString(R"GM(
+        depthList.setOrderLast();
+    )GM") == 0 && listOf(list).orderKey == 0x300000cdu;
+    // A nearer translucent fill no longer clips a later, farther outline on the CPU.
+    emitTri(list, -1, -1, 1, -1, 1, 1);
+    ok = ok && machine.ExecuteString(R"GM(
         depthList.pushAttributes();
-        depthList.setAttrDepthTest(true);
+        depthList.setAttrDepthTest(false);
+        depthList.setAttrDepthWrite(false);
     )GM") == 0;
-    ok = ok && listOf(list).depthTest.back() == 1 && listOf(list).depthWrite.back() == -1;
-    auto quad = [](float half, float z, float alpha, bool occluder, bool tested) {
-        std::vector<RecTri> out(2);
-        const DrawVert c[4] = {{-half, -half, 1, 1, 1, alpha, 0, 0}, {half, -half, 1, 1, 1, alpha, 1, 0},
-                               {half, half, 1, 1, 1, alpha, 1, 1}, {-half, half, 1, 1, 1, alpha, 0, 1}};
-        out[0].v[0] = c[0]; out[0].v[1] = c[1]; out[0].v[2] = c[2];
-        out[1].v[0] = c[0]; out[1].v[1] = c[2]; out[1].v[2] = c[3];
-        for (auto& tri : out) { tri.z = z; tri.depthOccluder = occluder; tri.depthTested = tested; }
-        return out;
-    };
-    auto area = [](const std::vector<RecTri>& tris, float z) {
-        float total = 0;
-        for (const auto& t : tris)
-            if (t.z == z)
-                total += std::fabs((t.v[1].x - t.v[0].x) * (t.v[2].y - t.v[0].y) -
-                                   (t.v[2].x - t.v[0].x) * (t.v[1].y - t.v[0].y)) * 0.5f;
-        return total;
-    };
-    // A nearer translucent fill hides the later, farther outline except for its outer ring.
-    auto tris = quad(1, 20, 0.2f, true, true);
-    auto outline = quad(1.5f, 19.9f, 1, false, true);
-    tris.insert(tris.end(), outline.begin(), outline.end());
-    applyDrawListDepthOcclusion(tris);
-    ok = ok && std::fabs(area(tris, 20) - 4) < 1e-4f && std::fabs(area(tris, 19.9f) - 5) < 1e-4f;
-    for (const auto& t : tris)
-        if (t.z == 19.9f)
-            for (const auto& v : t.v) {
-                ok = ok && (std::fabs(v.x) >= 1 - 1e-4f || std::fabs(v.y) >= 1 - 1e-4f);
-                ok = ok && std::fabs(v.u - (v.x + 1.5f) / 3) < 1e-4f;
-            }
-    // Untested triangles, nearer triangles and earlier triangles are not occluded.
-    for (auto [z, tested, before] : {std::tuple{19.9f, false, false}, std::tuple{20.1f, true, false},
-                                     std::tuple{19.9f, true, true}}) {
-        auto fill = quad(1, 20, 0.2f, true, true);
-        auto other = quad(1.5f, z, 1, false, tested);
-        auto ordered = before ? other : fill;
-        const auto& later = before ? fill : other;
-        ordered.insert(ordered.end(), later.begin(), later.end());
-        applyDrawListDepthOcclusion(ordered);
-        ok = ok && std::fabs(area(ordered, z) - 9) < 1e-4f;
+    emitTri(list, -1.5f, -1.5f, 1.5f, -1.5f, 1.5f, 1.5f);
+    const auto tris = drawListTriangles(1);
+    ok = ok && tris.size() == 2 && tris[0].depthTest && tris[0].depthWrite && !tris[1].depthTest &&
+        !tris[1].depthWrite && tris[1].v[0].x == -1.5f;
+    g_drawLists = {};
+
+    if (std::getenv("SS_CONTRACT_GL")) {
+        Draw draw;
+        const bool aspect = g_aspectView;
+        const float scale = g_viewScale;
+        g_aspectView = true;
+        g_viewScale = 1;
+        SDL_Init(SDL_INIT_VIDEO);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_Window* window = SDL_CreateWindow("Depth order contract", 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        ok = ok && window && draw.init(window);
+        g_draw = &draw;
+        struct Fill {
+            float red = 0, green = 0, alpha = 1, z = 0, half = 2;
+            bool entity = false;
+            uint32_t key = kDrawListDefaultOrderKey;
+            int texture = 0;
+            signed char test = -1, write = -1;
+        };
+        auto fill = [&](int index, const Fill& f) {
+            auto* table = machine.AllocTableObject();
+            table->Set(&machine, "_hostListIdx", gmVariable(index));
+            DlState& state = listOf(table);
+            state.colors.back() = {f.red, f.green, 0, f.alpha};
+            state.mats.back().tz = f.z;
+            state.depthTest.back() = f.test;
+            state.depthWrite.back() = f.write;
+            const float h = f.half;
+            emitTexTri(table, f.texture, -h, -h, 0, 0, h, -h, 1, 0, h, h, 1, 1);
+            emitTexTri(table, f.texture, -h, -h, 0, 0, h, h, 1, 1, -h, h, 0, 1);
+            dlist(index).entityQueued = f.entity;
+            dlist(index).orderKey = f.key;
+        };
+        // Red and green at (column, row) 8,8 (centre) and 1,8 (left edge) of a 16x16 frame.
+        auto render = [&]() {
+            std::vector<uint8_t> pixels;
+            draw.addClear(0, 0, 0, 1);
+            flushDeferredDrawLists();
+            draw.flush(16, 16, -1, 1, -1, 1, &pixels, false);
+            g_drawLists = {};
+            auto at = [&](int column) {
+                const size_t i = ((size_t)8 * 16 + column) * 4;
+                return pixels.size() == 16 * 16 * 4 ? std::array<int, 2>{pixels[i], pixels[i + 1]}
+                                                   : std::array<int, 2>{-1, -1};
+            };
+            return std::array<std::array<int, 2>, 2>{at(8), at(1)};
+        };
+        auto near = [](std::array<int, 2> got, int red, int green) {
+            return std::abs(got[0] - red) <= 3 && std::abs(got[1] - green) <= 3;
+        };
+        // Equal depth: the transparent-keyed red list sorts after the later default green one.
+        fill(1, {.red = 1, .entity = true, .key = 0x3000ff00u});
+        fill(2, {.green = 1, .entity = true});
+        auto px = render();
+        ok = ok && near(px[0], 255, 0);
+        // A nearer list drawn first hides a later, farther one.
+        fill(1, {.red = 1, .z = 2});
+        fill(2, {.green = 1, .z = 1});
+        px = render();
+        ok = ok && near(px[0], 255, 0);
+        // Translucent edges: a nearer 20% fill still writes depth, so the farther opaque
+        // outline drawn afterwards survives only outside it (the editor selection ring).
+        fill(1, {.red = 1, .alpha = 0.2f, .z = 20, .half = 0.5f});
+        fill(2, {.green = 1, .z = 19.9f});
+        px = render();
+        ok = ok && near(px[0], 51, 0) && near(px[1], 0, 255);
+        // Depth test disabled: the later, farther draw paints over the nearer one.
+        fill(1, {.red = 1, .z = 2});
+        fill(2, {.green = 1, .z = 1, .test = 0});
+        px = render();
+        ok = ok && near(px[0], 0, 255);
+        // Depth write disabled: the nearer first draw leaves no depth to hide the later one.
+        fill(1, {.red = 1, .z = 2, .write = 0});
+        fill(2, {.green = 1, .z = 1});
+        px = render();
+        ok = ok && near(px[0], 0, 255);
+        // TextureTrans_f discards alpha-0 texels: they neither blend nor write depth.
+        const uint8_t clearTexel[4] = {255, 255, 255, 0};
+        const uint8_t solidTexel[4] = {255, 255, 255, 255};
+        const int clearTexture = draw.upload(clearTexel, 1, 1);
+        const int solidTexture = draw.upload(solidTexel, 1, 1);
+        fill(1, {.red = 1, .z = 2, .texture = clearTexture});
+        fill(2, {.green = 1, .z = 1});
+        px = render();
+        ok = ok && near(px[0], 0, 255);
+        fill(1, {.red = 1, .z = 2, .texture = solidTexture});
+        fill(2, {.green = 1, .z = 1});
+        px = render();
+        ok = ok && near(px[0], 255, 0);
+        // Untextured draws never discard: a zero-alpha fill is invisible but still writes depth.
+        fill(1, {.red = 1, .alpha = 0, .z = 2});
+        fill(2, {.green = 1, .z = 1});
+        px = render();
+        ok = ok && near(px[0], 0, 0);
+        g_drawLists = {};
+        g_draw = &recorder;
+        g_aspectView = aspect;
+        g_viewScale = scale;
+        draw.shutdown();
+        if (window) SDL_DestroyWindow(window);
+        SDL_Quit();
     }
+    g_draw = previousDraw;
     g_drawLists = std::move(lists);
-    if (!ok) std::fprintf(stderr, "draw-list depth occlusion contract failed\n");
+    if (!ok) std::fprintf(stderr, "draw-list depth/order contract failed\n");
     return ok;
 }
 
@@ -642,7 +735,7 @@ int main() {
     if (failed(callMethod(machine, gmVariable(list), "setDebugID", &debugId, 1, &debugResult)) ||
         debugResult.m_type != GM_NULL) return 1;
     ensureVideoLibrary(machine);
-    if (!depthOcclusionContract(machine)) return 1;
+    if (!depthOrderContract(machine)) return 1;
     if (!colourInheritanceContract(machine) || !entityShaderContract(machine)) return 1;
     if (machine.ExecuteString(R"GM(
         global standaloneShape = Video.beginShape(4);
