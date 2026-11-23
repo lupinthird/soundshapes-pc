@@ -1,0 +1,42 @@
+# Running `gm_run`
+
+Run from the `pc` directory, for example `./build/gm_run --fullscreen --display 2`.
+
+## Display options
+
+| Option | Meaning |
+| --- | --- |
+| `--resolution R` | Window size in real pixels: `720p` (default), `1080p`, `1440p`, `2160p`/`4k`, or a 16:9 `WIDTHxHEIGHT` such as `2560x1440`. On scaled desktops the window is sized so the image still has this many pixels. |
+| `--fullscreen` | Borderless fullscreen at the display's own resolution (`--resolution` is ignored). |
+| `--display N` | Open on display `N` (numbered from 1). With `--fullscreen`, this picks the monitor that becomes fullscreen. |
+| `--list-displays` | Print the display numbers, names, pixel sizes and refresh rates, then exit. |
+
+The window stays 16:9 when resized. A display wider than 16:9 (21:9, 32:9)
+shows a centred 16:9 image with black bars at the sides; 16:9 displays use
+the whole screen. Taller displays such as 16:10 also fill the screen, so the
+picture is stretched slightly vertically.
+
+The game scripts always see the PS3 engine's fixed 1920x1080 screen
+reference, so changing the resolution only makes the picture sharper; it does
+not change layout or gameplay.
+
+## Other options
+
+| Option | Meaning |
+| --- | --- |
+| `--level NAME` | Start a level directly instead of the menus. |
+| `--psarc PATH` | Use a specific `game_data.psarc`. |
+| `--save-dir PATH` | Keep saves in another directory (default `pc/saves`). |
+| `--community-levels DIR` | See [community-levels.md](community-levels.md). |
+
+## Host keys
+
+These keys are handled by the PC host and never reach the game:
+
+- **F12** saves a screenshot to `pc/screenshots/<level>_x<screenX>y<screenY>_<date>_<time>.png`.
+- **TAB** during play (not in the editor) freezes the game and audio so you can
+  look at other screens of the level with the arrow keys. **TAB** or **Esc**
+  returns to your screen and resumes.
+
+Game controls are mapped in `hostKey` and `hostPadButton` in
+`pc/src/gm_run.cpp`.

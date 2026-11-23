@@ -1,8 +1,10 @@
 #include "audio.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <numbers>
+#include <thread>
 
 bool slickerContract() {
     AudioMixer mixer;
@@ -67,7 +69,14 @@ bool slickerContract() {
     const auto checkStretch = [&](double note, double factor, size_t first, size_t second,
                                   int firstCrossings, int secondCrossings) {
         const int id = mixer.spawnSlicker(source, 400, note, factor, 0);
-        if (!id || mixer.playSlicker(id, 3000, 0, 1) != id) return false;
+        if (!id) return false;
+        // Rendering streams on a worker; it starts empty and finishes without further calls.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!mixer.slickerRendered(id)) {
+            if (std::chrono::steady_clock::now() > deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (mixer.playSlicker(id, 3000, 0, 1) != id) return false;
         const size_t frames = second + 4800;
         std::vector<float> pcm(frames * 2);
         mixer.mix(pcm.data(), (int)frames);

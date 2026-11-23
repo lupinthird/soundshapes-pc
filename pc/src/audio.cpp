@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <numbers>
+#include <thread>
 
 namespace {
 
@@ -51,51 +52,80 @@ void slickerFFT(std::array<std::complex<double>, 2048>& values, bool inverse) {
     if (inverse) for (auto& value : values) value /= values.size();
 }
 
-// Offline phase-vocoder fallback, not a bit-exact implementation of retail Dirac.
-Sample prepareSlicker(const Sample& source, double noteOffset, double timeFactor, uint32_t positionMs) {
-    Sample output;
+// Phase-vocoder fallback, not a bit-exact implementation of retail Dirac. The PS3 streams Dirac
+// on an SPU after spawnSoundSlicker (Main.gm spawns a step early "to allow time for dirac to spin
+// up"), so the render runs on a worker and publishes finalized frames progressively.
+struct SlickerJob {
+    std::vector<float> input;
+    double stretch = 1;
+    size_t hop = 1;
+};
+
+bool planSlicker(const Sample& source, double noteOffset, double timeFactor, uint32_t positionMs,
+                 Sample& output, SlickerJob& job) {
+    output = Sample{};
     output.rate = 48000;
     const double pitch = std::pow(2.0, noteOffset / 12.0);
     const double outputFrames = source.mono.size() * (48000.0 / source.rate) * timeFactor;
     const double inputFrames = source.mono.size() * (48000.0 / source.rate) / pitch;
-    // Bound offline working memory; the PS3 uses a streaming SPU implementation.
+    // Bound working memory; the PS3 uses a streaming SPU implementation.
     constexpr double maxFrames = 48000 * 120;
     if (source.rate <= 0 || source.mono.empty() || !std::isfinite(pitch) || pitch <= 0 ||
         !std::isfinite(timeFactor) || timeFactor <= 0 ||
         !std::isfinite(outputFrames) || outputFrames < 1 || outputFrames > maxFrames ||
-        !std::isfinite(inputFrames) || inputFrames < 1 || inputFrames > maxFrames) return output;
+        !std::isfinite(inputFrames) || inputFrames < 1 || inputFrames > maxFrames) return false;
     const uint64_t lengthMs = source.mono.size() * 1000ULL / source.rate;
-    if (!lengthMs) return output;
+    if (!lengthMs) return false;
     const size_t start = (size_t)((positionMs % lengthMs) * source.rate * 0.001f);
-    const size_t inputSize = (size_t)std::llround(inputFrames);
-    std::vector<float> input(inputSize);
+    job.input.assign((size_t)std::llround(inputFrames), 0.0f);
     const double speed = pitch * source.rate / 48000.0;
-    for (size_t i = 0; i < input.size(); ++i) {
+    for (size_t i = 0; i < job.input.size(); ++i) {
         const double position = std::fmod(start + i * speed, (double)source.mono.size());
         const size_t first = (size_t)position;
         const size_t second = (first + 1) % source.mono.size();
-        input[i] = source.mono[first] + (source.mono[second] - source.mono[first]) * (position - first);
+        job.input[i] = source.mono[first] + (source.mono[second] - source.mono[first]) * (position - first);
     }
     output.mono.resize((size_t)std::llround(outputFrames));
-    const double stretch = (double)output.mono.size() / input.size();
-    if (std::abs(stretch - 1) < 1e-12) {
-        output.mono = std::move(input);
-        return output;
+    job.stretch = (double)output.mono.size() / job.input.size();
+    if (std::abs(job.stretch - 1) < 1e-12) {
+        output.mono = std::move(job.input);
+        job.input.clear();
+        return true;
     }
+    job.hop = (size_t)std::max(1.0, std::min(256.0, 256.0 / job.stretch));
+    if ((output.mono.size() + 2048 / 2) / (job.hop * job.stretch) > 90000) {
+        output.mono.clear();
+        return false;
+    }
+    return true;
+}
+
+// Fills `out` (already sized) and advances `ready` as frames become final. Returns early when
+// `abandoned` reports that nobody can play the result any more.
+template <class Abandoned>
+void renderSlicker(const SlickerJob& job, float* out, size_t outSize, std::atomic<size_t>* ready,
+                   Abandoned abandoned) {
     constexpr size_t windowSize = 2048;
-    const size_t hop = (size_t)std::max(1.0, std::min(256.0, 256.0 / stretch));
+    const auto& input = job.input;
+    const size_t hop = job.hop;
+    const double synthesisHop = hop * job.stretch;
     std::array<double, windowSize> window{};
     std::array<double, windowSize / 2 + 1> previous{}, phase{};
     std::array<std::complex<double>, windowSize> spectrum{};
-    std::vector<double> sum(output.mono.size()), weights(output.mono.size());
+    std::vector<double> sum(outSize), weights(outSize);
     for (size_t i = 0; i < windowSize; ++i)
         window[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / windowSize);
-    const double synthesisHop = hop * stretch;
-    if ((output.mono.size() + windowSize / 2) / synthesisHop > 90000) {
-        output.mono.clear();
-        return output;
-    }
-    for (size_t frame = 0; frame * synthesisHop < output.mono.size() + windowSize / 2; ++frame) {
+    size_t finalized = 0;
+    auto finalize = [&](size_t limit) {
+        limit = std::min(limit, outSize);
+        if (limit <= finalized) return;
+        for (size_t i = finalized; i < limit; ++i)
+            out[i] = weights[i] > 1e-8 ? (float)(sum[i] / weights[i]) : 0;
+        finalized = limit;
+        if (ready) ready->store(finalized, std::memory_order_release);
+    };
+    for (size_t frame = 0; frame * synthesisHop < outSize + windowSize / 2; ++frame) {
+        if ((frame & 15) == 0 && abandoned()) return;
         for (size_t i = 0; i < windowSize; ++i) {
             const int64_t index = (int64_t)(frame * hop + i) - (int64_t)windowSize / 2;
             const int64_t length = (int64_t)input.size();
@@ -125,10 +155,11 @@ Sample prepareSlicker(const Sample& source, double noteOffset, double timeFactor
                 weights[(size_t)(index + j)] += window[i] * window[i] * weight;
             }
         }
+        // Later frames only touch outputs at or beyond their (floored) start position.
+        const double nextStart = (frame + 1) * synthesisHop - windowSize / 2.0;
+        if (nextStart > 0) finalize((size_t)std::floor(nextStart));
     }
-    for (size_t i = 0; i < output.mono.size(); ++i)
-        output.mono[i] = weights[i] > 1e-8 ? (float)(sum[i] / weights[i]) : 0;
-    return output;
+    finalize(outSize);
 }
 
 Sample decodeWav(const uint8_t* data, size_t size) {
@@ -311,8 +342,23 @@ int AudioMixer::spawnSlicker(std::shared_ptr<const Sample> sample, double gateMs
     if (!sample || tracked_.size() >= kMaxVoices || slickerVoices() >= (int)kMaxSlickers ||
         !std::isfinite(gateMs) ||
         gateMs <= 0 || gateMs * 1000 > std::numeric_limits<int>::max()) return 0;
-    auto prepared = std::make_shared<const Sample>(prepareSlicker(*sample, noteOffset, timeFactor, positionMs));
-    if (prepared->mono.empty()) return 0;
+    auto rendered = std::make_shared<Sample>();
+    auto job = std::make_shared<SlickerJob>();
+    if (!planSlicker(*sample, noteOffset, timeFactor, positionMs, *rendered, *job) || rendered->mono.empty()) return 0;
+    if (!job->input.empty()) {
+        auto ready = std::make_shared<std::atomic<size_t>>(0);
+        rendered->streamed = ready;
+        std::weak_ptr<Sample> owner = rendered;
+        float* out = rendered->mono.data();
+        const size_t outSize = rendered->mono.size();
+        // The worker keeps only a weak reference: once the voice is reclaimed it stops early.
+        std::thread([job, ready, owner, out, outSize] {
+            auto keep = owner.lock();
+            if (!keep) return;
+            renderSlicker(*job, out, outSize, ready.get(), [&] { return keep.use_count() <= 1; });
+        }).detach();
+    }
+    std::shared_ptr<const Sample> prepared = std::move(rendered);
     const int id = nextId_++;
     Tracked voice;
     voice.sample = std::move(prepared);
@@ -330,6 +376,14 @@ int AudioMixer::slickerVoices() const {
     for (const auto& [id, voice] : tracked_)
         if (voice.alive && voice.slicker) ++count;
     return count;
+}
+
+bool AudioMixer::slickerRendered(int id) const {
+    reclaim();
+    const auto found = tracked_.find(id);
+    if (found == tracked_.end() || !found->second.alive || !found->second.slicker) return false;
+    const Sample& sample = *found->second.sample;
+    return !sample.streamed || sample.streamed->load(std::memory_order_acquire) >= sample.mono.size();
 }
 
 int AudioMixer::playSlicker(int id, double gateMs, float pan, float volume) {
@@ -688,6 +742,7 @@ void AudioMixer::mixLocked(float* buf, int frames) {
         Voice& v = voices_[n];
         if (!v.alive || v.paused) continue;
         const auto& mono = v.sample->mono;
+        const size_t ready = v.sample->streamed ? v.sample->streamed->load(std::memory_order_acquire) : mono.size();
         float left = master_ * v.volume * std::min(1.f, 1.f - v.pan);
         float right = master_ * v.volume * std::min(1.f, 1.f + v.pan);
         for (int i = 0; i < frames; ++i) {
@@ -728,7 +783,8 @@ void AudioMixer::mixLocked(float* buf, int frames) {
             size_t i1 = i0 + 1;
             if (i1 >= mono.size()) i1 = v.loop || v.virtualFrames > 0 ? 0 : i0;
             float frac = (float)(v.pos - (double)i0);
-            float s = mono[i0] * (1.f - frac) + mono[i1] * frac;
+            // A streamed time-stretch that has not caught up yet underruns to silence.
+            float s = i0 < ready && i1 < ready ? mono[i0] * (1.f - frac) + mono[i1] * frac : 0.f;
             buf[(size_t)i * 2] += s * left;
             buf[(size_t)i * 2 + 1] += s * right;
             v.pos += v.speed;

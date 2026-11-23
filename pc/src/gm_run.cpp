@@ -13,6 +13,7 @@
 #include "gmStringLib.h"
 #include "vfs.hpp"
 
+#include <set>
 #include <SDL3/SDL.h>
 
 #include <dirent.h>
@@ -41,6 +42,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <thread>
 #include <memory>
 #include <numeric>
 #include <new>
@@ -961,6 +963,21 @@ struct Colour {
 
 Draw* g_draw = nullptr;
 
+// Decoded palette-index frames are immutable after loading; instances share them.
+class SharedIndexFrames {
+public:
+    size_t size() const { return frames_ ? frames_->size() : 0; }
+    const std::vector<uint8_t>& operator[](size_t i) const { return (*frames_)[i]; }
+    const std::vector<uint8_t>& back() const { return frames_->back(); }
+    void push_back(std::vector<uint8_t> frame) {
+        if (!frames_ || frames_.use_count() > 1)
+            frames_ = std::make_shared<std::vector<std::vector<uint8_t>>>(frames_ ? *frames_ : std::vector<std::vector<uint8_t>>{});
+        frames_->push_back(std::move(frame));
+    }
+private:
+    std::shared_ptr<std::vector<std::vector<uint8_t>>> frames_;
+};
+
 struct HostAnim {
     struct Sequence {
         std::vector<std::pair<int, float>> frames;
@@ -968,7 +985,7 @@ struct HostAnim {
     };
     std::vector<int> frames;
     std::vector<std::vector<uint8_t>> rgbaCache;
-    std::vector<std::vector<uint8_t>> index;
+    SharedIndexFrames index;
     std::vector<uint8_t> paletteBits;
     std::vector<int> frameW;
     std::vector<int> frameH;
@@ -6736,6 +6753,30 @@ struct Aff {
         r.tz = tz + o.tz;
         return r;
     }
+    bool inverted(Aff& r) const {
+        const float det = a * d - b * c;
+        if (!std::isfinite(det) || std::fabs(det) < 1e-12f) return false;
+        r.a = d / det;
+        r.b = -b / det;
+        r.c = -c / det;
+        r.d = a / det;
+        r.tx = -(r.a * tx + r.b * ty);
+        r.ty = -(r.c * tx + r.d * ty);
+        r.tz = -tz;
+        return true;
+    }
+};
+
+// Retail multMatrix records a reference to the MATRIX4 object, not its value: cached
+// entity lists (ShootInvader, PJInvaderBullet, SpiralDeadlyMover, CraigCompKicked) are
+// recorded once and follow the body through the matrix the script updates every frame.
+struct LiveMatrixSpan {
+    int matrix = 0;
+    size_t depth = 0;
+    size_t beginTri = 0, endTri = SIZE_MAX;
+    size_t beginCall = 0, endCall = SIZE_MAX;
+    Aff pre;
+    Aff recorded;
 };
 
 struct RecTri {
@@ -6783,6 +6824,7 @@ struct DlState {
     float lineWidth = 0.01f;
     std::vector<RecTri> tris;
     std::vector<DrawListCall> calls;
+    std::vector<LiveMatrixSpan> liveSpans;
     bool consumed = false;
     bool dirty = false;
     bool staticCapture = false;
@@ -6836,6 +6878,14 @@ int g_buildType = kShapeTriangleFan;
 gmTableObject* g_buildList = nullptr;
 bool g_aspectView = false;
 float g_camX = 0, g_camY = 0, g_camZ = 0, g_viewScale = 1;
+// Size in pixels of the (letterboxed) game image; 0 before a window exists.
+int g_outputW = 0, g_outputH = 0;
+// Host-only TAB screen browser: gameplay is frozen and the camera views another screen.
+struct ScreenBrowser {
+    bool active = false;
+    int x = 0, y = 0, originX = 0, originY = 0;
+    std::vector<int> pausedVoices;
+} g_screenBrowser;
 int g_triCount = 0;
 int g_processDrawLayer = 0;
 
@@ -6921,8 +6971,31 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         if (!anim.paletteBits.empty())
             tri.selection.palette4 = anim.paletteBits[(size_t)std::max(0, anim.cur) % anim.paletteBits.size()] == 4;
     };
-    auto append = [&](const RecTri& original) {
+    std::vector<std::pair<const LiveMatrixSpan*, Aff>> live;
+    for (auto it = list.liveSpans.rbegin(); it != list.liveSpans.rend(); ++it) {
+        const auto& span = *it;
+        if (span.matrix < 0 || span.matrix >= (int)g_drawLists.size() || g_drawLists[(size_t)span.matrix].mats.empty())
+            continue;
+        const Aff& current = g_drawLists[(size_t)span.matrix].mats.back();
+        Aff inverse;
+        if (!span.pre.applied(span.recorded).inverted(inverse)) continue;
+        Aff delta = span.pre.applied(current).applied(inverse);
+        delta.tz = current.tz - span.recorded.tz;
+        if (delta.a == 1 && delta.b == 0 && delta.c == 0 && delta.d == 1 && delta.tx == 0 && delta.ty == 0 &&
+            delta.tz == 0)
+            continue;
+        live.emplace_back(&span, delta);
+    }
+    auto liveTri = [&](RecTri& tri, size_t index) {
+        for (const auto& [span, delta] : live) {
+            if (index < span->beginTri || index >= span->endTri) continue;
+            for (auto& vertex : tri.v) delta.mul(vertex.x, vertex.y, vertex.x, vertex.y);
+            tri.z += delta.tz;
+        }
+    };
+    auto append = [&](const RecTri& original, size_t index) {
         RecTri tri = original;
+        liveTri(tri, index);
         select(tri);
         if (tri.animation >= 0 && tri.animation < (int)g_hostAnims.size()) {
             auto& anim = g_hostAnims[(size_t)tri.animation];
@@ -6937,8 +7010,15 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         output.push_back(std::move(tri));
     };
     size_t triangle = 0;
-    for (const auto& call : list.calls) {
-        while (triangle < std::min(call.beforeTriangle, list.tris.size())) append(list.tris[triangle++]);
+    for (size_t callIndex = 0; callIndex < list.calls.size(); ++callIndex) {
+        const auto& recordedCall = list.calls[callIndex];
+        while (triangle < std::min(recordedCall.beforeTriangle, list.tris.size())) {
+            append(list.tris[triangle], triangle);
+            ++triangle;
+        }
+        DrawListCall call = recordedCall;
+        for (const auto& [span, delta] : live)
+            if (callIndex >= span->beginCall && callIndex < span->endCall) call.transform = delta.applied(call.transform);
         std::vector<RecTri> child;
         appendDrawListTriangles(call.source, child, stack);
         for (auto tri : child) {
@@ -6963,7 +7043,10 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
             output.push_back(tri);
         }
     }
-    while (triangle < list.tris.size()) append(list.tris[triangle++]);
+    while (triangle < list.tris.size()) {
+        append(list.tris[triangle], triangle);
+        ++triangle;
+    }
     stack.pop_back();
 }
 
@@ -7164,6 +7247,7 @@ void flushDeferredDrawLists() {
         if (!list.staticCapture && !list.retained) {
             list.tris.clear();
             list.calls.clear();
+            list.liveSpans.clear();
         }
         list.dirty = false;
         list.consumed = false;
@@ -7219,9 +7303,8 @@ void emitLine(gmTableObject* list, float x0, float y0, float x1, float y1) {
     const float w = listOf(list).lineWidth * 0.5f;
     float nx = -dy / len * w, ny = dx / len * w;
     float coverage = 1;
-    if (auto* window = SDL_GL_GetCurrentWindow()) {
-        int width = 0, height = 0;
-        SDL_GetWindowSizeInPixels(window, &width, &height);
+    if (g_outputW > 0 && g_outputH > 0) {
+        const int width = g_outputW, height = g_outputH;
         float left, right, bottom, top;
         viewRect(left, right, bottom, top);
         const auto& matrix = listOf(list).mats.back();
@@ -7655,8 +7738,16 @@ int GM_CDECL gm_dlPushMatrix(gmThread* a_thread) {
 int GM_CDECL gm_dlPopMatrix(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     if (!self) return GM_OK;
-    auto& mats = listOf(self).mats;
-    if (mats.size() > 1) mats.pop_back();
+    auto& list = listOf(self);
+    auto& mats = list.mats;
+    if (mats.size() > 1) {
+        for (auto& span : list.liveSpans) {
+            if (span.endTri != SIZE_MAX || span.depth < mats.size()) continue;
+            span.endTri = list.tris.size();
+            span.endCall = list.calls.size();
+        }
+        mats.pop_back();
+    }
     return GM_OK;
 }
 
@@ -7664,8 +7755,20 @@ int GM_CDECL gm_dlMultMatrix(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     if (!self || a_thread->Param(0).m_type != GM_TABLE) return GM_OK;
     auto* matrix = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), a_thread->Param(0).m_value.m_ref);
+    const int matrixIndex = drawListIndex(matrix);
     const Aff transform = listOf(matrix).mats.back();
-    auto& mats = listOf(self).mats;
+    auto& list = listOf(self);
+    auto& mats = list.mats;
+    if (matrixIndex != drawListIndex(self)) {
+        LiveMatrixSpan span;
+        span.matrix = matrixIndex;
+        span.depth = mats.size();
+        span.beginTri = list.tris.size();
+        span.beginCall = list.calls.size();
+        span.pre = mats.back();
+        span.recorded = transform;
+        list.liveSpans.push_back(span);
+    }
     mats.back() = mats.back().applied(transform);
     return GM_OK;
 }
@@ -8145,6 +8248,7 @@ int GM_CDECL gm_dlAspectView(gmThread*) {
 }
 
 int GM_CDECL gm_setCamera(gmThread* a_thread) {
+    if (g_screenBrowser.active) return GM_OK;
     g_camX = a_thread->ParamFloatOrInt(0, 0.0f);
     g_camY = a_thread->ParamFloatOrInt(1, 0.0f);
     if (a_thread->GetNumParams() > 2) g_camZ = a_thread->ParamFloatOrInt(2, 0.0f);
@@ -13883,7 +13987,7 @@ const RetailScale* retailScale(gmMachine* machine, gmTableObject* receiver, int 
         {"CHR", {48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64}, 12}
     };
     auto* self = behaviorForEntityShell(machine, receiver);
-    if (index < 0) index = scaleInteger(machine, self, "currentScaleIndex");
+    if (index < 0) index = scaleInteger(machine, self, "_hostScaleIndex");
     return index >= 0 && index < 4 ? &scales[index] : nullptr;
 }
 
@@ -13899,7 +14003,7 @@ int scalePositionIndex(float y, int offset, int count) {
 int scalePitch(gmMachine* machine, gmTableObject* receiver, const RetailScale& scale, int index) {
     auto* self = behaviorForEntityShell(machine, receiver);
     const int count = (int)scale.notes.size();
-    const int64_t mode = scaleInteger(machine, self, "modeIndex");
+    const int64_t mode = scaleInteger(machine, self, "_hostModeIndex");
     const int64_t octave = index / count;
     const int base = index % count;
     int64_t pitch;
@@ -13911,7 +14015,7 @@ int scalePitch(gmMachine* machine, gmTableObject* receiver, const RetailScale& s
         const int position = (int)((base + count - magnitude % count) % count);
         pitch = scale.notes[(size_t)position] - 12 * (octave + magnitude / count + 1);
     }
-    pitch += scaleInteger(machine, self, "transposeValue");
+    pitch += scaleInteger(machine, self, "_hostTranspose");
     return (int)std::clamp<int64_t>(pitch, 0, 95);
 }
 
@@ -13950,20 +14054,20 @@ int scaleProperty(gmThread* a_thread, const char* field, bool setter) {
     return GM_OK;
 }
 
-int GM_CDECL gm_scaleGetIndex(gmThread* thread) { return scaleProperty(thread, "currentScaleIndex", false); }
-int GM_CDECL gm_scaleSetIndex(gmThread* thread) { return scaleProperty(thread, "currentScaleIndex", true); }
-int GM_CDECL gm_scaleGetTranspose(gmThread* thread) { return scaleProperty(thread, "transposeValue", false); }
-int GM_CDECL gm_scaleSetTranspose(gmThread* thread) { return scaleProperty(thread, "transposeValue", true); }
-int GM_CDECL gm_scaleGetMode(gmThread* thread) { return scaleProperty(thread, "modeIndex", false); }
-int GM_CDECL gm_scaleSetMode(gmThread* thread) { return scaleProperty(thread, "modeIndex", true); }
+int GM_CDECL gm_scaleGetIndex(gmThread* thread) { return scaleProperty(thread, "_hostScaleIndex", false); }
+int GM_CDECL gm_scaleSetIndex(gmThread* thread) { return scaleProperty(thread, "_hostScaleIndex", true); }
+int GM_CDECL gm_scaleGetTranspose(gmThread* thread) { return scaleProperty(thread, "_hostTranspose", false); }
+int GM_CDECL gm_scaleSetTranspose(gmThread* thread) { return scaleProperty(thread, "_hostTranspose", true); }
+int GM_CDECL gm_scaleGetMode(gmThread* thread) { return scaleProperty(thread, "_hostModeIndex", false); }
+int GM_CDECL gm_scaleSetMode(gmThread* thread) { return scaleProperty(thread, "_hostModeIndex", true); }
 
 int scaleCycle(gmThread* thread, bool previous) {
     auto* machine = thread->GetMachine();
     auto* self = behaviorForEntityShell(machine, thisTable(thread));
     if (!self) return GM_EXCEPTION;
-    const int value = scaleInteger(machine, self, "currentScaleIndex");
+    const int value = scaleInteger(machine, self, "_hostScaleIndex");
     const int next = previous ? (value <= 0 ? 3 : value - 1) : (int)(((int64_t)value + 1) % 4);
-    self->Set(machine, "currentScaleIndex", gmVariable(next));
+    self->Set(machine, "_hostScaleIndex", gmVariable(next));
     return GM_OK;
 }
 
@@ -15143,8 +15247,10 @@ void GM_CDECL opTableSub(gmThread* a_thread, gmVariable* ops) {
 
 void GM_CDECL opTableMul(gmThread* a_thread, gmVariable* ops) {
     gmMachine* machine = a_thread->GetMachine();
-    float x, y, scale;
-    if (vecXY(machine, ops[0], x, y) && asNum(ops[1], scale)) ops[0] = makeVec(machine, x * scale, y * scale);
+    float x, y, scale, bx, by;
+    // Retail vectors multiply component-wise (ColinQuicksand: down*speed + forward*lateral).
+    if (vecXY(machine, ops[0], x, y) && vecXY(machine, ops[1], bx, by)) ops[0] = makeVec(machine, x * bx, y * by);
+    else if (vecXY(machine, ops[0], x, y) && asNum(ops[1], scale)) ops[0] = makeVec(machine, x * scale, y * scale);
     else if (asNum(ops[0], scale) && vecXY(machine, ops[1], x, y)) ops[0] = makeVec(machine, x * scale, y * scale);
     else ops[0].Nullify();
 }
@@ -15192,6 +15298,9 @@ void ensureGlobalVertexBuffers(gmMachine& machine) {
     }
 }
 
+std::vector<std::pair<float, float>> retailQuadFillVerts(const std::vector<std::pair<float, float>>& local,
+                                                         float dist, float px, float py);
+
 int fillVerts(gmThread* a_thread, bool triangle) {
     gmMachine* machine = a_thread->GetMachine();
     if (a_thread->GetNumParams() < 2 || a_thread->ParamType(0) != GM_TABLE || a_thread->ParamType(1) != GM_TABLE) return GM_OK;
@@ -15213,11 +15322,20 @@ int fillVerts(gmThread* a_thread, bool triangle) {
     pickNum(cd, machine, "posY", py);
     std::vector<std::pair<float, float>> pts = {{ax, ay}, {bx, by}, {cx, cy}};
     if (hasD) pts.push_back({dx, dy});
+    const float dist = a_thread->ParamFloatOrInt(2, 0.0f);
+    if (hasD) {
+        const auto verts = retailQuadFillVerts(pts, dist, px, py);
+        const int prevCount = dest->Count();
+        for (size_t i = 0; i < verts.size(); ++i)
+            dest->Set(machine, (int)i, makeVecLite(machine, verts[i].first, verts[i].second));
+        const gmVariable nullValue(GM_NULL, 0);
+        for (int i = (int)verts.size(); i < prevCount; ++i) dest->Set(machine, i, nullValue);
+        return GM_OK;
+    }
     // Triangle editor rotation is already baked into the saved corners.
     for (auto& point : pts) {
         point = {px + point.first, py + point.second};
     }
-    const float dist = a_thread->ParamFloatOrInt(2, 0.0f);
     if (std::fabs(dist) > 1e-8f && pts.size() >= 3) {
         auto unit = [](float x, float y) {
             const float len = std::hypot(x, y);
@@ -18293,9 +18411,62 @@ void revealPlayerWhenSpawned(gmMachine& machine) {
     player->Set(&machine, "_hostSpawnRevealed", gmVariable(1));
 }
 
+// GAME_CalculateFillVerts (ELF 0x196a20): inset the local quad corners, then chamfer every
+// corner at min(0.4 * edge, 0.2318) along both edges. The two-sample sin bulge is retained
+// for operation-order parity; it contributes only sin(pi) rounding.
+std::vector<std::pair<float, float>> retailQuadFillVerts(const std::vector<std::pair<float, float>>& local,
+                                                         float dist, float px, float py) {
+    std::vector<std::pair<float, float>> out;
+    if (local.size() != 4) return out;
+    float qx[4], qy[4];
+    for (int i = 0; i < 4; ++i) {
+        const auto& cur = local[(size_t)i];
+        const auto& prev = local[(size_t)((i + 3) % 4)];
+        const auto& next = local[(size_t)((i + 1) % 4)];
+        float nx = next.first - cur.first, ny = next.second - cur.second;
+        float vx = prev.first - cur.first, vy = prev.second - cur.second;
+        const float nl = std::sqrt(nx * nx + ny * ny), vl = std::sqrt(vx * vx + vy * vy);
+        nx = nl > 0.0f ? nx / nl : 0.0f;
+        ny = nl > 0.0f ? ny / nl : 0.0f;
+        vx = vl > 0.0f ? vx / vl : 0.0f;
+        vy = vl > 0.0f ? vy / vl : 0.0f;
+        qx[i] = (nx + vx) * dist + cur.first;
+        qy[i] = (ny + vy) * dist + cur.second;
+    }
+    const float maxCut = 0.2318f;  // 0x3E6D5CFB
+    auto cutPoint = [&](int from, int to, float& ox, float& oy) {
+        const float ex = qx[to] - qx[from], ey = qy[to] - qy[from];
+        const float len = std::sqrt(ex * ex + ey * ey);
+        const float ux = len > 0.0f ? ex / len : 0.0f, uy = len > 0.0f ? ey / len : 0.0f;
+        float cut = (float)((double)len * 0.4);
+        if (maxCut - cut < 0.0f) cut = maxCut;
+        ox = ux * cut + qx[from];
+        oy = uy * cut + qy[from];
+    };
+    for (int i = 0; i < 4; ++i) {
+        float axc, ayc, bxc, byc;
+        cutPoint(i, (i + 3) % 4, axc, ayc);
+        cutPoint(i, (i + 1) % 4, bxc, byc);
+        const float ddx = bxc - axc, ddy = byc - ayc;
+        const float hx = qx[i] - (ddx * 0.5f + axc), hy = qy[i] - (ddy * 0.5f + ayc);
+        const float dlen = std::sqrt(ddx * ddx + ddy * ddy);
+        const float bulge = (float)((double)std::sqrt(hx * hx + hy * hy) * 0.39);
+        const float ux = dlen > 0.0f ? ddx / dlen : 0.0f, uy = dlen > 0.0f ? ddy / dlen : 0.0f;
+        float x = axc, y = ayc, t = 0.0f;
+        for (int step = 0; step < 2; ++step) {
+            const float sine = std::sin(t);
+            out.push_back({sine * (bulge * uy) + x + px, -(sine * (ux * bulge)) + y + py});
+            t += 3.14159274f;
+            x += ddx;
+            y += ddy;
+        }
+    }
+    return out;
+}
+
 // Records every table read so cached results can be validated by mutation stamps.
 bool groundPolyUncached(gmMachine& machine, gmTableObject* table, std::vector<std::pair<float, float>>& corners,
-                        std::vector<gmTableObject*>& deps) {
+                        std::vector<gmTableObject*>& deps, std::vector<std::pair<float, float>>* outline = nullptr) {
     corners.clear();
     deps.push_back(table);
     gmVariable nameVar = table->Get(&machine, "_hostProc");
@@ -18318,12 +18489,17 @@ bool groundPolyUncached(gmMachine& machine, gmTableObject* table, std::vector<st
     if (hasPosition && std::strstr(name, "GroundResizeNoRotate") &&
         tableNumber(cd, &machine, "w", width) && tableNumber(cd, &machine, "h", height)) {
         const float angle = std::atan2(fieldFloat(cd, &machine, "ry", 0.0f), fieldFloat(cd, &machine, "rx", 1.0f));
-        corners = {{-width * 0.5f, -height * 0.5f}, {width * 0.5f, -height * 0.5f},
-                   {width * 0.5f, height * 0.5f}, {-width * 0.5f, height * 0.5f}};
-        for (auto& corner : corners) {
+        std::vector<std::pair<float, float>> local = {{-width * 0.5f, -height * 0.5f}, {width * 0.5f, -height * 0.5f},
+                                                      {width * 0.5f, height * 0.5f}, {-width * 0.5f, height * 0.5f}};
+        for (auto& corner : local) {
             const float x = corner.first, y = corner.second;
-            corner = {configuredX + x * std::cos(angle) - y * std::sin(angle),
-                      configuredY + x * std::sin(angle) + y * std::cos(angle)};
+            corner = {x * std::cos(angle) - y * std::sin(angle), x * std::sin(angle) + y * std::cos(angle)};
+        }
+        // The retail body is the script's GAME_CalculateFillVerts polygon; drawing keeps the authored quad.
+        corners = retailQuadFillVerts(local, 0.0f, configuredX, configuredY);
+        if (outline) {
+            outline->clear();
+            for (const auto& corner : local) outline->push_back({configuredX + corner.first, configuredY + corner.second});
         }
         return true;
     }
@@ -18446,6 +18622,7 @@ bool groundPolyUncached(gmMachine& machine, gmTableObject* table, std::vector<st
 struct GroundPolyCacheEntry {
     std::vector<std::pair<gmTableObject*, unsigned long long>> deps;
     std::vector<std::pair<float, float>> corners;
+    std::vector<std::pair<float, float>> outline;
     bool result = false;
     bool circle = false;
     float minX = 0, minY = 0, maxX = 0, maxY = 0;
@@ -18466,7 +18643,8 @@ const GroundPolyCacheEntry& groundPolyEntry(gmMachine& machine, gmTableObject* t
     if (found == g_groundPolyCache.end() && g_groundPolyCache.size() > 65536) g_groundPolyCache.clear();
     GroundPolyCacheEntry& entry = g_groundPolyCache[table];
     std::vector<gmTableObject*> deps;
-    entry.result = groundPolyUncached(machine, table, entry.corners, deps);
+    entry.outline.clear();
+    entry.result = groundPolyUncached(machine, table, entry.corners, deps, &entry.outline);
     entry.deps.clear();
     for (gmTableObject* dep : deps) entry.deps.push_back({dep, dep->GetStamp()});
     const gmVariable nameVar = table->Get(&machine, "_hostProc");
@@ -18498,6 +18676,13 @@ bool groundPoly(gmMachine& machine, gmTableObject* table, std::vector<std::pair<
         return true;
     }
     corners = entry.corners;
+    return entry.result;
+}
+
+// Drawing outline: the authored quad for chamfered collision terrain, otherwise the collision polygon.
+bool groundOutlinePoly(gmMachine& machine, gmTableObject* table, std::vector<std::pair<float, float>>& corners) {
+    const GroundPolyCacheEntry& entry = groundPolyEntry(machine, table);
+    corners = entry.outline.empty() ? entry.corners : entry.outline;
     return entry.result;
 }
 
@@ -19200,6 +19385,8 @@ struct EntityGeometryEntry {
     HostBounds bounds{INFINITY, INFINITY, -INFINITY, -INFINITY};
     bool hasGround = false, groundOk = false;
     HostGround ground;
+    // Motion-inert: no native physics pass changes this entity's bodies.
+    bool inertKnown = false, inert = false;
     // Spatial-index membership, meaningful only for the current index generation.
     unsigned generation = 0;
     int slot = -1;
@@ -19218,8 +19405,11 @@ struct EntityGeometryIndex {
     bool stale = true;
     unsigned generation = 1;
     std::vector<gmTableObject*> slots;
+    std::unordered_map<const gmTableObject*, int> slotOf;
     std::unordered_map<long long, std::vector<int>> cells;
     std::vector<int> large, pending;
+    // Advances whenever an entry cached as motion-inert is invalidated.
+    unsigned inertEpoch = 1;
 };
 
 EntityGeometryIndex& geometryIndex() {
@@ -19256,12 +19446,14 @@ void geometryWatchHook(gmTableObject* table, bool destructing) {
 void resetGeometryIndex() {
     EntityGeometryIndex& index = geometryIndex();
     index.entries.clear();
+    ++index.inertEpoch;
     index.watchers.clear();
     index.dirty->clear();
     index.all = nullptr;
     index.stale = true;
     ++index.generation;
     index.slots.clear();
+    index.slotOf.clear();
     index.cells.clear();
     index.large.clear();
     index.pending.clear();
@@ -19329,6 +19521,7 @@ void processGeometryDirty() {
             auto entry = index.entries.find(key);
             if (entry == index.entries.end()) continue;
             unindexGeometry(entry->second);
+            if (entry->second.inertKnown && entry->second.inert) ++index.inertEpoch;
             if (entry->second.generation == index.generation && entry->second.slot >= 0)
                 index.pending.push_back(entry->second.slot);
             index.entries.erase(entry);
@@ -19462,8 +19655,8 @@ void indexGeometrySlot(gmMachine* machine, int slot) {
 
 // Slots of __ss_all whose cached geometry bounds may overlap the query, in
 // registry order. Returns false when the registry is unavailable.
-bool geometryCandidates(gmMachine* machine, const HostBounds& query, std::vector<int>& out) {
-    out.clear();
+// Synchronizes the index with the current registry and pending mutations.
+bool refreshGeometryIndex(gmMachine* machine) {
     gmTableObject* all = entityAllTable(machine);
     if (!all) return false;
     processGeometryDirty();
@@ -19476,21 +19669,30 @@ bool geometryCandidates(gmMachine* machine, const HostBounds& query, std::vector
         index.large.clear();
         index.pending.clear();
         index.slots.clear();
+        index.slotOf.clear();
         watchGeometryTable(all, nullptr);
         for (int i = 0; i < all->Count(); ++i) {
             const gmVariable value = all->Get(i);
             index.slots.push_back(value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref) : nullptr);
+            if (index.slots.back()) index.slotOf[index.slots.back()] = i;
         }
         for (int i = 0; i < (int)index.slots.size(); ++i) indexGeometrySlot(machine, i);
     }
     // Rebuilding entries can itself process later mutations; drain until stable.
     while (!index.pending.empty() || !index.dirty->empty()) {
         processGeometryDirty();
-        if (index.stale) return geometryCandidates(machine, query, out);
+        if (index.stale) return refreshGeometryIndex(machine);
         std::vector<int> pending;
         pending.swap(index.pending);
         for (const int slot : pending) indexGeometrySlot(machine, slot);
     }
+    return true;
+}
+
+bool geometryCandidates(gmMachine* machine, const HostBounds& query, std::vector<int>& out) {
+    out.clear();
+    if (!refreshGeometryIndex(machine)) return false;
+    EntityGeometryIndex& index = geometryIndex();
     auto consider = [&](int slot) {
         if (slot < 0 || slot >= (int)index.slots.size() || !index.slots[slot]) return;
         const auto found = index.entries.find(index.slots[slot]);
@@ -19507,6 +19709,114 @@ bool geometryCandidates(gmMachine* machine, const HostBounds& query, std::vector
         }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
+    return true;
+}
+
+// EntityManager.getEntitiesNear/getEntitiesRoughlyWithin query the physics
+// broadphase: each entity owning a live fixture whose fat AABB overlaps the box
+// is reported once. Entities without bodies (including culled ones) are absent.
+int entitiesInPhysicsBox(gmThread* thread, HostBounds query) {
+    auto* machine = thread->GetMachine();
+    auto* items = machine->AllocTableObject();
+    auto* it = machine->AllocTableObject();
+    thread->PushTable(it);
+    it->Set(machine, "_hostItems", gmVariable(items));
+    it->Set(machine, "_hostIdx", gmVariable(0));
+    bindMethod(machine, it, "isValid", gm_iterValid);
+    bindMethod(machine, it, "goToNext", gm_iterNext);
+    bindMethod(machine, it, "reset", gm_iterReset);
+    bindMethod(machine, it, "get", gm_iterGet);
+    std::vector<int> slots;
+    if (!(query[0] <= query[2]) || !(query[1] <= query[3]) || !geometryCandidates(machine, query, slots))
+        return GM_OK;
+    constexpr float kFatMargin = 0.1f;  // b2_aabbExtension
+    const EntityGeometryIndex& index = geometryIndex();
+    std::unordered_set<gmTableObject*> seen;
+    for (const int slot : slots) {
+        gmTableObject* behavior = behaviorForEntityShell(machine, index.slots[slot]);
+        if (!behavior || !seen.insert(behavior).second) continue;
+        const gmVariable physicsVar = behavior->Get(machine, "PhysicsData");
+        if (physicsVar.m_type != GM_TABLE) continue;
+        auto* bodies = physicsBodyList(machine, (gmTableObject*)GM_MOBJECT(machine, physicsVar.m_value.m_ref));
+        bool hit = false;
+        for (int b = 0; !hit && b < bodies->Count(); ++b) {
+            const gmVariable bodyVar = bodies->Get(b);
+            if (bodyVar.m_type != GM_TABLE) continue;
+            auto* body = (gmTableObject*)GM_MOBJECT(machine, bodyVar.m_value.m_ref);
+            if (fieldFloat(body, machine, "_hostRetired", 0) != 0) continue;
+            for (int i = 0; !hit; ++i) {
+                gmTableObject* shape = bodyShapeAt(machine, body, i);
+                if (!shape) break;
+                HostBounds box{INFINITY, INFINITY, -INFINITY, -INFINITY};
+                auto add = [&](float x, float y, float r) {
+                    box = {std::min(box[0], x - r), std::min(box[1], y - r), std::max(box[2], x + r), std::max(box[3], y + r)};
+                };
+                float x, y;
+                if (shapeWorldVertex(machine, body, shape, 0, true, x, y) &&
+                    shape->Get(machine, "poly").m_type != GM_TABLE && fieldFloat(shape, machine, "box", 0) == 0) {
+                    add(x, y, fieldFloat(shape, machine, "r", 0));
+                } else {
+                    for (int v = 0; shapeWorldVertex(machine, body, shape, v, false, x, y); ++v) add(x, y, 0);
+                }
+                hit = box[0] - kFatMargin <= query[2] && query[0] <= box[2] + kFatMargin &&
+                    box[1] - kFatMargin <= query[3] && query[1] <= box[3] + kFatMargin;
+            }
+        }
+        if (hit) items->Set(machine, items->Count(), gmVariable(behavior));
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_getEntitiesNear(gmThread* thread) {
+    if (thread->GetNumParams() < 4) return GM_EXCEPTION;
+    const float x = thread->ParamFloatOrInt(0, 0), y = thread->ParamFloatOrInt(1, 0);
+    const float rx = thread->ParamFloatOrInt(2, 0), ry = thread->ParamFloatOrInt(3, 0);
+    return entitiesInPhysicsBox(thread, {x - rx, y - ry, x + rx, y + ry});
+}
+
+int GM_CDECL gm_getEntitiesRoughlyWithin(gmThread* thread) {
+    if (thread->GetNumParams() < 4) return GM_EXCEPTION;
+    return entitiesInPhysicsBox(thread, {thread->ParamFloatOrInt(0, 0), thread->ParamFloatOrInt(1, 0),
+                                         thread->ParamFloatOrInt(2, 0), thread->ParamFloatOrInt(3, 0)});
+}
+
+bool ridesGround(const char* type);
+
+// True when every body is static and at rest with no pending thrust, forces or
+// carry, so pre-physics, integration and carrier passes are exact no-ops.
+// Cached with the entity's watched geometry, so any table write recomputes it.
+bool entityMotionInert(gmMachine& machine, gmTableObject* entity) {
+    EntityGeometryEntry& entry = entityGeometryEntry(&machine, entity);
+    if (entry.inertKnown) return entry.inert;
+    entry.inertKnown = true;
+    entry.inert = false;
+    const std::string type = entityInstanceTypeName(entity, &machine);
+    if (type.find("Platformer_Player") != std::string::npos || ridesGround(type.c_str()) ||
+        type.find("BlockCannonBullet") != std::string::npos ||
+        type == "Platformer_EntityPacks_HappyAfricaChaseBass") return false;
+    std::vector<gmTableObject*> bodies;
+    const gmVariable physics = entity->Get(&machine, "PhysicsData");
+    if (physics.m_type == GM_TABLE) {
+        const gmVariable list = ((gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref))->Get(&machine, "bodies");
+        if (list.m_type == GM_TABLE) {
+            auto* items = (gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref);
+            for (int i = 0; i < items->Count(); ++i) {
+                const gmVariable value = items->Get(i);
+                if (value.m_type == GM_TABLE) bodies.push_back((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+            }
+        }
+    }
+    const gmVariable primary = entity->Get(&machine, "mainpb");
+    if (primary.m_type == GM_TABLE) bodies.push_back((gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref));
+    for (gmTableObject* body : bodies) {
+        if (fieldFloat(body, &machine, "mass", 0) > 0 ||
+            body->Get(&machine, "_hostCarrierBody").m_type == GM_TABLE) return false;
+        for (const char* key : {"vx", "vy", "rotateVel", "_hostPendingThrust", "_hostPendingRotate", "_hostThrust",
+                                "_hostReverseThrust", "_hostBrake", "_hostRotateLeft", "_hostRotateRight",
+                                "_hostForceX", "_hostForceY", "_hostTorque"})
+            if (fieldFloat(body, &machine, key, 0) != 0) return false;
+    }
+    entry.inert = true;
     return true;
 }
 
@@ -20392,7 +20702,10 @@ public:
     explicit HostContactEvents(gmMachine& machine) : machine(machine), roots(machine.AllocTableObject()) {
         machine.AddCPPOwnedGMObject(roots);
     }
-    ~HostContactEvents() { machine.RemoveCPPOwnedGMObject(roots); }
+    ~HostContactEvents() {
+        if (collectionSuspended) machine.EnableGC(collectionWasEnabled);
+        machine.RemoveCPPOwnedGMObject(roots);
+    }
     HostContactEvents(const HostContactEvents&) = delete;
     HostContactEvents& operator=(const HostContactEvents&) = delete;
 
@@ -20515,65 +20828,22 @@ public:
     }
 
 private:
+    // Script callbacks may detach bodies and fixtures that this step still
+    // references. Suspending collection for the events' lifetime keeps every
+    // such object alive without rooting the whole physics graph each step.
     void holdCallbackPhysics() {
         if (callbackPhysicsHeld) return;
         callbackPhysicsHeld = true;
-        const gmVariable history = machine.GetGlobals()->Get(&machine, "__ss_playerTouchHistory");
-        if (history.m_type == GM_TABLE) roots->Set(&machine, roots->Count(), history);
-        const gmVariable all = machine.GetGlobals()->Get(&machine, "__ss_all");
-        if (all.m_type != GM_TABLE) return;
-        auto* entities = (gmTableObject*)GM_MOBJECT(&machine, all.m_value.m_ref);
-        roots->Set(&machine, roots->Count(), all);
-        const gmVariable joints = machine.GetGlobals()->Get(&machine, "__ss_joints");
-        if (joints.m_type == GM_TABLE) {
-            auto* list = (gmTableObject*)GM_MOBJECT(&machine, joints.m_value.m_ref);
-            roots->Set(&machine, roots->Count(), joints);
-            for (int i = 0; i < list->Count(); ++i)
-                if (list->Get(i).m_type == GM_TABLE) roots->Set(&machine, roots->Count(), list->Get(i));
-        }
-        const gmVariable main = levelMain(&machine);
-        if (main.m_type == GM_TABLE) {
-            roots->Set(&machine, roots->Count(), main);
-            const gmVariable wall = ((gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref))->Get(&machine, "wallEntity");
-            if (wall.m_type == GM_TABLE) {
-                auto* entity = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, wall.m_value.m_ref));
-                if (entity) holdEntityPhysics(entity);
-            }
-        }
-        for (int i = 0; i < entities->Count(); ++i) {
-            const gmVariable value = entities->Get(i);
-            if (value.m_type != GM_TABLE) continue;
-            holdEntityPhysics((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
-        }
+        suspendCollection();
     }
 
-    void holdEntityPhysics(gmTableObject* entity) {
-        roots->Set(&machine, roots->Count(), gmVariable(entity));
-        const gmVariable physics = entity->Get(&machine, "PhysicsData");
-        if (physics.m_type != GM_TABLE) return;
-        roots->Set(&machine, roots->Count(), physics);
-        auto holdBody = [&](const gmVariable& body) {
-            if (body.m_type != GM_TABLE) return;
-            roots->Set(&machine, roots->Count(), body);
-            const gmVariable shapes = ((gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref))->Get(&machine, "_hostShapes");
-            if (shapes.m_type == GM_TABLE) {
-                auto* fixtures = (gmTableObject*)GM_MOBJECT(&machine, shapes.m_value.m_ref);
-                roots->Set(&machine, roots->Count(), shapes);
-                for (int k = 0; k < fixtures->Count(); ++k) {
-                    const gmVariable fixture = fixtures->Get(k);
-                    if (fixture.m_type == GM_TABLE) roots->Set(&machine, roots->Count(), fixture);
-                }
-            }
-        };
-        auto* data = (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref);
-        const gmVariable list = data->Get(&machine, "bodies");
-        if (list.m_type == GM_TABLE) {
-            auto* bodies = (gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref);
-            roots->Set(&machine, roots->Count(), list);
-            for (int j = 0; j < bodies->Count(); ++j) holdBody(bodies->Get(j));
-        } else {
-            holdBody(data->Get(&machine, "body"));
-        }
+    void holdEntityPhysics(gmTableObject*) { suspendCollection(); }
+
+    void suspendCollection() {
+        if (collectionSuspended) return;
+        collectionSuspended = true;
+        collectionWasEnabled = machine.IsGCEnabled();
+        machine.EnableGC(false);
     }
 
     struct Event {
@@ -20588,6 +20858,7 @@ private:
     gmMachine& machine;
     gmTableObject* roots;
     bool callbackPhysicsHeld = false;
+    bool collectionSuspended = false, collectionWasEnabled = true;
     std::vector<Event> events;
 };
 
@@ -20915,6 +21186,44 @@ void ensureJumpNormal(gmMachine& machine) {
     }
 }
 
+void activatePlayScreen(gmMachine& machine, const gmVariable& mainVar, int sx, int sy) {
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    main->Set(&machine, "currentScreenX", gmVariable(sx));
+    main->Set(&machine, "currentScreenY", gmVariable(sy));
+    callMethod(machine, mainVar, "enterCurrentScreen", nullptr, 0, nullptr);
+    const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
+    if (rooted.m_type == GM_TABLE) {
+        auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+        const int count = all->Count();
+        gmVariable enabled(1);
+        gmVariable disabled(0);
+        for (int index = 0; index < count; ++index) {
+            gmVariable value = all->Get(index);
+            if (value.m_type != GM_TABLE) continue;
+            auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            gmVariable name = table->Get(&machine, "_hostProc");
+            if (name.m_type != GM_STRING) continue;
+            const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
+            if (!text || std::strstr(text, "Process") || std::strstr(text, "Platformer_Player")) continue;
+            if (std::strstr(text, "Ground") || std::strstr(text, "Wall")) continue;
+            if (entityIsVehicle(table, &machine) && fieldFloat(table, &machine, "shouldRegister", 1) == 0) continue;
+            ensureEntityConfigured(machine, table);
+            const bool occupied = entityOccupiesScreen(&machine, table, sx, sy);
+            const bool wasEnabled = fieldFloat(table, &machine, "_hostEnabled", 1) != 0;
+            // enterCurrentScreen may already have activated or culled this entity.
+            if (occupied == wasEnabled) continue;
+            if (occupied) {
+                callMethod(machine, value, "reset", nullptr, 0, nullptr);
+                callMethod(machine, value, "setIsEnabled", &enabled, 1, nullptr);
+                callMethod(machine, value, "onEnable", nullptr, 0, nullptr);
+            } else {
+                callMethod(machine, value, "setIsEnabled", &disabled, 1, nullptr);
+                callMethod(machine, value, "onDisable", nullptr, 0, nullptr);
+            }
+        }
+    }
+}
+
 void stepPlayCamera(gmMachine& machine, float dtMs) {
     gmVariable mainVar = levelMain(&machine);
     if (mainVar.m_type != GM_TABLE) return;
@@ -20936,8 +21245,7 @@ void stepPlayCamera(gmMachine& machine, float dtMs) {
         }
         return;
     }
-    auto* vehicle = playerVehicleController(&machine, beh);
-    gmVariable pb = (vehicle ? vehicle : beh)->Get(&machine, "mainpb");
+    gmVariable pb = beh->Get(&machine, "mainpb");
     if (pb.m_type != GM_TABLE) return;
     auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
     const float px = fieldFloat(body, &machine, "x", 0.0f);
@@ -20963,42 +21271,7 @@ void stepPlayCamera(gmMachine& machine, float dtMs) {
             }
         }
     }
-    if (sx != cx || sy != cy) {
-        main->Set(&machine, "currentScreenX", gmVariable(sx));
-        main->Set(&machine, "currentScreenY", gmVariable(sy));
-        callMethod(machine, mainVar, "enterCurrentScreen", nullptr, 0, nullptr);
-        const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
-        if (rooted.m_type == GM_TABLE) {
-            auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
-            const int count = all->Count();
-            gmVariable enabled(1);
-            gmVariable disabled(0);
-            for (int index = 0; index < count; ++index) {
-                gmVariable value = all->Get(index);
-                if (value.m_type != GM_TABLE) continue;
-                auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-                gmVariable name = table->Get(&machine, "_hostProc");
-                if (name.m_type != GM_STRING) continue;
-                const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
-                if (!text || std::strstr(text, "Process") || std::strstr(text, "Platformer_Player")) continue;
-                if (std::strstr(text, "Ground") || std::strstr(text, "Wall")) continue;
-                if (entityIsVehicle(table, &machine) && fieldFloat(table, &machine, "shouldRegister", 1) == 0) continue;
-                ensureEntityConfigured(machine, table);
-                const bool occupied = entityOccupiesScreen(&machine, table, sx, sy);
-                const bool wasEnabled = fieldFloat(table, &machine, "_hostEnabled", 1) != 0;
-                // enterCurrentScreen may already have activated or culled this entity.
-                if (occupied == wasEnabled) continue;
-                if (occupied) {
-                    callMethod(machine, value, "reset", nullptr, 0, nullptr);
-                    callMethod(machine, value, "setIsEnabled", &enabled, 1, nullptr);
-                    callMethod(machine, value, "onEnable", nullptr, 0, nullptr);
-                } else {
-                    callMethod(machine, value, "setIsEnabled", &disabled, 1, nullptr);
-                    callMethod(machine, value, "onDisable", nullptr, 0, nullptr);
-                }
-            }
-        }
-    }
+    if (sx != cx || sy != cy) activatePlayScreen(machine, mainVar, sx, sy);
     g_camX = (float)sx * screenW + screenW * 0.5f;
     g_camY = (float)sy * screenH + screenH * 0.5f;
     (void)dtMs;
@@ -21068,10 +21341,19 @@ void settleMover(gmMachine& machine, const std::vector<HostGround>& cachedGround
     body->Set(&machine, "vy", gmVariable(vy));
 }
 
+// Box2D mixes fixture frictions as sqrt(a*b); unset fixtures keep the shape
+// definition's reset friction of 0.2 (ELF 0x38084/0x380b0).
+float mixedContactFriction(gmMachine& machine, gmTableObject* body, gmTableObject* surface) {
+    constexpr float defaultFriction = 0.2f;
+    const float a = std::max(0.0f, fieldFloat(body, &machine, "friction", defaultFriction));
+    const float b = std::max(0.0f, surface ? fieldFloat(surface, &machine, "friction", defaultFriction) : defaultFriction);
+    return std::sqrt(a * b);
+}
+
 void resolveBodyContact(gmMachine& machine, gmTableObject* body, const PolySep& contact,
-                         float inverseInertia, float surfaceVX, float surfaceVY) {
+                         float inverseInertia, float surfaceVX, float surfaceVY, gmTableObject* surface) {
     const float inverseMass = 1 / fieldFloat(body, &machine, "mass", 1);
-    const float friction = fieldFloat(body, &machine, "friction", 0);
+    const float friction = mixedContactFriction(machine, body, surface);
     float x = 0, y = 0;
     bodyWorldMassCenter(&machine, body, x, y);
     float vx = fieldFloat(body, &machine, "vx", 0) - surfaceVX;
@@ -21132,8 +21414,51 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         bool worldPinned = false;
     };
     struct Joint { gmTableObject* table; int a, b; };
+    std::unordered_set<gmTableObject*> jointBodies;
+    for (int i = 0; i < registry->Count(); ++i) {
+        const gmVariable value = registry->Get(i);
+        if (value.m_type != GM_TABLE) continue;
+        auto* joint = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (fieldFloat(joint, &machine, "_ready", 0) == 0) continue;
+        const gmVariable av = joint->Get(&machine, "_a"), bv = joint->Get(&machine, "_b");
+        auto* a = av.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, av.m_value.m_ref) : nullptr;
+        auto* b = bv.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, bv.m_value.m_ref) : nullptr;
+        if (!a) continue;
+        // Joints between static or sleeping bodies are skipped below; avoid the owner scan for them.
+        if ((fieldFloat(a, &machine, "mass", 0) <= 0 || fieldFloat(a, &machine, "_hostSleeping", 0) != 0) &&
+            (!b || fieldFloat(b, &machine, "mass", 0) <= 0 || fieldFloat(b, &machine, "_hostSleeping", 0) != 0)) continue;
+        jointBodies.insert(a);
+        if (b) jointBodies.insert(b);
+    }
+    if (jointBodies.empty()) return {};
     std::unordered_map<gmTableObject*, gmTableObject*> owners;
-    for (int i = 0; i < all->Count(); ++i) {
+    // A body belongs to the PhysicsData recorded on it; resolve that owner through the
+    // registry index and fall back to a full registry scan when it cannot be confirmed.
+    bool resolved = refreshGeometryIndex(&machine);
+    for (gmTableObject* body : jointBodies) {
+        if (!resolved) break;
+        resolved = false;
+        const gmVariable physicsValue = body->Get(&machine, "_hostPhysics");
+        if (physicsValue.m_type != GM_TABLE) break;
+        auto* physics = (gmTableObject*)GM_MOBJECT(&machine, physicsValue.m_value.m_ref);
+        const gmVariable ownerValue = physics->Get(&machine, "_hostOwner");
+        if (ownerValue.m_type != GM_TABLE) break;
+        auto* owner = (gmTableObject*)GM_MOBJECT(&machine, ownerValue.m_value.m_ref);
+        if (!geometryIndex().slotOf.contains(owner)) {
+            const gmVariable behavior = owner->Get(&machine, "_hostBehavior");
+            if (behavior.m_type != GM_TABLE) break;
+            owner = (gmTableObject*)GM_MOBJECT(&machine, behavior.m_value.m_ref);
+            if (!geometryIndex().slotOf.contains(owner)) break;
+        }
+        const gmVariable ownerPhysics = owner->Get(&machine, "PhysicsData");
+        if (ownerPhysics.m_type != GM_TABLE || ownerPhysics.m_value.m_ref != physicsValue.m_value.m_ref) break;
+        auto* list = physicsBodyList(&machine, physics);
+        for (int j = 0; j < list->Count() && !resolved; ++j)
+            resolved = list->Get(j).m_type == GM_TABLE && list->Get(j).m_value.m_ref == (gmptr)body;
+        if (resolved && fieldFloat(owner, &machine, "_hostEnabled", 1) != 0) owners[body] = owner;
+    }
+    if (!resolved) owners.clear();
+    for (int i = 0; !resolved && i < all->Count(); ++i) {
         const gmVariable value = all->Get(i);
         if (value.m_type != GM_TABLE) continue;
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
@@ -21143,7 +21468,8 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         auto* list = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
         for (int j = 0; j < list->Count(); ++j) {
             const gmVariable body = list->Get(j);
-            if (body.m_type == GM_TABLE) owners[(gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref)] = entity;
+            auto* table = body.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref) : nullptr;
+            if (table && jointBodies.contains(table)) owners[table] = entity;
         }
     }
     std::vector<Body> bodies;
@@ -21214,6 +21540,11 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         }
         groundBounds.push_back(bounds);
     }
+    auto hasPreSolve = [&](gmTableObject* entity) {
+        return entity && entity->Get(&machine, "onEntityCollidePreSolve").m_type == GM_FUNCTION;
+    };
+    std::vector<char> groundPreSolve;
+    for (const auto& ground : grounds) groundPreSolve.push_back(hasPreSolve(ground.entity));
     float travel = 0;
     for (const auto& body : bodies) {
         integrated.insert(body.table);
@@ -21348,9 +21679,12 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
                 PolySep best;
                 best.pen = -1e9f;
                 gmTableObject* surface = nullptr;
+                // A pinned, non-vehicle body discards the separation; only pre-solve
+                // dispatch could observe the query.
+                const bool observed = body.inverseMass != 0 || body.vehicle || hasPreSolve(body.entity);
                 for (size_t i = 0; i < grounds.size(); ++i) {
                     const auto& ground = grounds[i];
-                    if (ground.entity == body.entity) continue;
+                    if (ground.entity == body.entity || (!observed && !groundPreSolve[i])) continue;
                     const auto& fixedBounds = groundBounds[i];
                     if (!events.hasPreSolveCallbacks() &&
                         (bounds[2] < fixedBounds[0] - 0.02f || bounds[0] > fixedBounds[2] + 0.02f ||
@@ -21367,7 +21701,7 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
                 add(body.table, "x", best.nx * best.pen);
                 add(body.table, "y", best.ny * best.pen);
                 resolveBodyContact(machine, body.table, best, body.inverseInertia,
-                    fieldFloat(surface, &machine, "vx", 0), fieldFloat(surface, &machine, "vy", 0));
+                    fieldFloat(surface, &machine, "vx", 0), fieldFloat(surface, &machine, "vy", 0), surface);
             }
         }
     }
@@ -21436,14 +21770,23 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
     };
     std::vector<Body> bodies;
     std::unordered_map<gmTableObject*, size_t> indices;
-    for (int i = 0; i < all->Count(); ++i) {
-        const gmVariable entityValue = all->Get(i);
-        if (entityValue.m_type != GM_TABLE) continue;
-        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entityValue.m_value.m_ref);
-        if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
+    std::unordered_map<const gmTableObject*, std::vector<size_t>> entityBodies;
+    std::vector<bool> shaped;
+    auto ensureShapes = [&](size_t index) {
+        if (shaped[index]) return;
+        shaped[index] = true;
+        bodyShapes(&machine, bodies[index].table, bodies[index].shapes);
+        bodies[index].bounds = geometryBounds({}, bodies[index].shapes);
+    };
+    std::vector<size_t> parents;
+    // Inert entities hold only static, thrust-free bodies; they are gathered
+    // on demand when a dynamic body's broadphase query reaches them.
+    std::unordered_set<const gmTableObject*> deferred;
+    auto addEntity = [&](gmTableObject* entity) {
         const gmVariable physics = entity->Get(&machine, "PhysicsData");
-        if (physics.m_type != GM_TABLE) continue;
+        if (physics.m_type != GM_TABLE) return;
         auto* list = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
+        auto& owned = entityBodies[entity];
         for (int j = 0; j < list->Count(); ++j) {
             const gmVariable value = list->Get(j);
             if (value.m_type != GM_TABLE) continue;
@@ -21453,18 +21796,19 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
                 fieldFloat(body, &machine, "_hostPendingRotate", 0) != 0)
                 wakeBody(&machine, body);
             indices[body] = bodies.size();
-            Body entry{body, entity, fieldFloat(body, &machine, "mass", 0) > 0, {}, {}};
-            bodyShapes(&machine, body, entry.shapes);
-            entry.bounds = geometryBounds({}, entry.shapes);
-            bodies.push_back(std::move(entry));
+            owned.push_back(bodies.size());
+            parents.push_back(bodies.size());
+            bodies.push_back(Body{body, entity, fieldFloat(body, &machine, "mass", 0) > 0, {}, {}});
+            shaped.push_back(false);
         }
-    }
-    std::vector<size_t> parents(bodies.size()), order;
-    for (size_t i = 0; i < bodies.size(); ++i) {
-        parents[i] = i;
-        if (!bodies[i].shapes.empty() &&
-            std::all_of(bodies[i].bounds.begin(), bodies[i].bounds.end(),
-                        [](float value) { return std::isfinite(value); })) order.push_back(i);
+    };
+    for (int i = 0; i < all->Count(); ++i) {
+        const gmVariable entityValue = all->Get(i);
+        if (entityValue.m_type != GM_TABLE) continue;
+        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entityValue.m_value.m_ref);
+        if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
+        if (entityMotionInert(machine, entity)) deferred.insert(entity);
+        else addEntity(entity);
     }
     auto root = [&](size_t index) {
         while (parents[index] != index) {
@@ -21476,43 +21820,86 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
     auto connect = [&](size_t a, size_t b) {
         if (bodies[a].dynamic && bodies[b].dynamic) parents[root(a)] = root(b);
     };
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return bodies[a].bounds[0] < bodies[b].bounds[0];
+    auto usable = [&](size_t index) {
+        ensureShapes(index);
+        return !bodies[index].shapes.empty() &&
+            std::all_of(bodies[index].bounds.begin(), bodies[index].bounds.end(),
+                        [](float value) { return std::isfinite(value); });
+    };
+    // Broadphase like Box2D: only pairs involving a dynamic body can join islands,
+    // so static terrain is only shaped where the geometry index places it near one.
+    std::vector<std::pair<size_t, size_t>> candidatePairs;
+    std::vector<int> slots;
+    for (size_t d = 0; d < bodies.size(); ++d) {
+        if (!bodies[d].dynamic || !usable(d)) continue;
+        std::vector<size_t> nearby;
+        if (geometryCandidates(&machine, bodies[d].bounds, slots)) {
+            for (const int slot : slots) {
+                const gmVariable value = all->Get(slot);
+                if (value.m_type != GM_TABLE) continue;
+                auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                if (deferred.erase(entity)) addEntity(entity);
+                const auto found = entityBodies.find(entity);
+                if (found != entityBodies.end()) nearby.insert(nearby.end(), found->second.begin(), found->second.end());
+            }
+        } else {
+            for (auto* entity : std::vector<const gmTableObject*>(deferred.begin(), deferred.end()))
+                addEntity(const_cast<gmTableObject*>(entity));
+            deferred.clear();
+            nearby.resize(bodies.size());
+            std::iota(nearby.begin(), nearby.end(), 0);
+        }
+        for (const size_t other : nearby) {
+            if (other == d || (bodies[other].dynamic && other < d) || !usable(other)) continue;
+            if (boundsOverlap(bodies[d].bounds, bodies[other].bounds)) candidatePairs.emplace_back(d, other);
+        }
+    }
+    // Visit pairs in the original sweep order: ascending minimum x, then partner.
+    std::vector<size_t> involved;
+    for (const auto& [a, b] : candidatePairs) involved.push_back(a), involved.push_back(b);
+    std::sort(involved.begin(), involved.end());
+    involved.erase(std::unique(involved.begin(), involved.end()), involved.end());
+    std::sort(involved.begin(), involved.end(), [&](size_t a, size_t b) {
+        return bodies[a].bounds[0] < bodies[b].bounds[0] || (bodies[a].bounds[0] == bodies[b].bounds[0] && a < b);
     });
-    for (size_t i = 0; i < order.size(); ++i) {
-        Body& a = bodies[order[i]];
-        for (size_t j = i + 1; j < order.size(); ++j) {
-            Body& b = bodies[order[j]];
-            if (b.bounds[0] > a.bounds[2] + 0.02f) break;
-            if ((!a.dynamic && !b.dynamic) || !boundsOverlap(a.bounds, b.bounds)) continue;
-            HostGround surface;
-            surface.entity = b.entity;
-            surface.shapes = b.shapes;
-            PolySep contact = separateBodyGround(&machine, a.table, a.shapes, surface, nullptr, true);
-            if (!contact.hit) continue;
-            if (events && ((a.dynamic && fieldFloat(a.table, &machine, "_hostSleeping", 0) == 0) ||
-                           (b.dynamic && fieldFloat(b.table, &machine, "_hostSleeping", 0) == 0))) {
-                events->preSolve(a.entity, b.entity, contact);
-                if (events->hasPreSolveCallbacks()) {
-                    a.shapes.clear();
-                    b.shapes.clear();
-                    bodyShapes(&machine, a.table, a.shapes);
-                    bodyShapes(&machine, b.table, b.shapes);
-                    surface.shapes = b.shapes;
-                    contact = separateBodyGround(&machine, a.table, a.shapes, surface, nullptr, true);
-                    if (!contact.hit) continue;
-                }
+    std::unordered_map<size_t, size_t> rank;
+    for (size_t i = 0; i < involved.size(); ++i) rank[involved[i]] = i;
+    for (auto& pair : candidatePairs)
+        if (rank[pair.first] > rank[pair.second]) std::swap(pair.first, pair.second);
+    std::sort(candidatePairs.begin(), candidatePairs.end(), [&](const auto& x, const auto& y) {
+        return std::pair{rank[x.first], rank[x.second]} < std::pair{rank[y.first], rank[y.second]};
+    });
+    candidatePairs.erase(std::unique(candidatePairs.begin(), candidatePairs.end()), candidatePairs.end());
+    for (const auto& [first, second] : candidatePairs) {
+        Body& a = bodies[first];
+        Body& b = bodies[second];
+        HostGround surface;
+        surface.entity = b.entity;
+        surface.shapes = b.shapes;
+        PolySep contact = separateBodyGround(&machine, a.table, a.shapes, surface, nullptr, true);
+        if (!contact.hit) continue;
+        if (events && ((a.dynamic && fieldFloat(a.table, &machine, "_hostSleeping", 0) == 0) ||
+                       (b.dynamic && fieldFloat(b.table, &machine, "_hostSleeping", 0) == 0))) {
+            events->preSolve(a.entity, b.entity, contact);
+            if (events->hasPreSolveCallbacks()) {
+                a.shapes.clear();
+                b.shapes.clear();
+                bodyShapes(&machine, a.table, a.shapes);
+                bodyShapes(&machine, b.table, b.shapes);
+                surface.shapes = b.shapes;
+                contact = separateBodyGround(&machine, a.table, a.shapes, surface, nullptr, true);
+                if (!contact.hit) continue;
             }
-            connect(order[i], order[j]);
-            for (const auto pair : {std::pair{order[i], order[j]}, std::pair{order[j], order[i]}}) {
-                auto& dynamic = bodies[pair.first];
-                auto& fixed = bodies[pair.second];
-                if (dynamic.dynamic && !fixed.dynamic &&
-                    (fieldFloat(fixed.table, &machine, "vx", 0) != 0 ||
-                     fieldFloat(fixed.table, &machine, "vy", 0) != 0 ||
-                     fieldFloat(fixed.table, &machine, "rotateVel", 0) != 0))
-                    wakeBody(&machine, dynamic.table);
-            }
+        }
+        connect(first, second);
+        for (const auto pair : {std::pair{first, second}, std::pair{second, first}}) {
+            auto& dynamic = bodies[pair.first];
+            auto& fixed = bodies[pair.second];
+            if (dynamic.dynamic && !fixed.dynamic &&
+                (fieldFloat(fixed.table, &machine, "vx", 0) != 0 ||
+                 fieldFloat(fixed.table, &machine, "vy", 0) != 0 ||
+                 fieldFloat(fixed.table, &machine, "rotateVel", 0) != 0))
+                wakeBody(&machine, dynamic.table);
         }
     }
     auto* joints = jointRegistry(&machine);
@@ -21590,12 +21977,47 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
             fieldFloat((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref), &machine, "_hostEnabled", 1) != 0)
             enabled.push_back(value);
     }
-    for (const gmVariable value : enabled)
-        stepEntityPrePhysics(machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+    for (const gmVariable value : enabled) {
+        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        if (!entityMotionInert(machine, entity)) stepEntityPrePhysics(machine, entity);
+    }
+    // Enabled entities not cached as motion-inert. The list is rebuilt whenever
+    // any inert entry is invalidated, so filtering through it matches checking
+    // entityMotionInert per entity at the start of each loop.
+    std::vector<gmVariable> active;
+    unsigned activeEpoch = 0;
+    auto motionActive = [&]() -> const std::vector<gmVariable>& {
+        processGeometryDirty();
+        while (activeEpoch != geometryIndex().inertEpoch) {
+            activeEpoch = geometryIndex().inertEpoch;
+            active.clear();
+            for (const gmVariable value : enabled)
+                if (!entityMotionInert(machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref)))
+                    active.push_back(value);
+            processGeometryDirty();
+        }
+        return active;
+    };
+    // Motion-active entities plus those whose primary body is in `bodies`, in
+    // registry order: inert entities outside `bodies` are no-ops for the caller.
+    auto activeOrPrimaryIn = [&](const auto& bodies) {
+        if (bodies.empty()) return std::vector<gmVariable>(motionActive());
+        std::unordered_set<gmTableObject*> activeSet;
+        for (const gmVariable value : motionActive()) activeSet.insert((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+        std::vector<gmVariable> out;
+        for (const gmVariable value : enabled) {
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            const gmVariable primary = activeSet.contains(entity) ? gmVariable() : entity->Get(&machine, "mainpb");
+            if (activeSet.contains(entity) ||
+                (primary.m_type == GM_TABLE && bodies.contains((gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref))))
+                out.push_back(value);
+        }
+        return out;
+    };
     if (fieldFloat(machine.GetGlobals(), &machine, "__ss_hasForces", 0) != 0) {
         for (const gmVariable value : enabled) {
             auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-            if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
+            if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0 || entityMotionInert(machine, entity)) continue;
             const gmVariable physics = entity->Get(&machine, "PhysicsData");
             if (physics.m_type != GM_TABLE) continue;
             auto* bodies = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
@@ -21636,7 +22058,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     }
     std::unordered_set<gmTableObject*> constrainedBodies, integratedMotion, previousCarriers;
     std::unordered_map<gmTableObject*, std::pair<float, float>> previousCarryVelocity;
-    for (const gmVariable value : enabled) {
+    for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         const gmVariable primary = entity->Get(&machine, "mainpb");
         if (primary.m_type != GM_TABLE) continue;
@@ -21670,9 +22092,10 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 constrainedBodies.insert((gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref));
         }
     }
-    for (const gmVariable value : enabled) {
+    for (const gmVariable value : activeOrPrimaryIn(previousCarriers)) {
         auto* platform = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (fieldFloat(platform, &machine, "_hostEnabled", 1) == 0) continue;
+        if (fieldFloat(platform, &machine, "_hostEnabled", 1) == 0 ||
+            (previousCarriers.empty() && entityMotionInert(machine, platform))) continue;
         const std::string type = entityInstanceTypeName(platform, &machine);
         if (type.find("Platformer_Player") != std::string::npos || ridesGround(type.c_str()) ||
             type.find("BlockCannonBullet") != std::string::npos ||
@@ -21700,7 +22123,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         const int steps = travel == 0 ? 0 : (int)std::clamp(std::ceil(travel / 0.1f), 1.0f, 256.0f);
         integratedMotion.insert(body);
         std::unordered_set<gmTableObject*> supportedRiders;
-        for (const gmVariable value : enabled) {
+        for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
             auto* rider = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
             if (rider == platform || fieldFloat(rider, &machine, "_hostEnabled", 1) == 0) continue;
             const gmVariable primary = rider->Get(&machine, "mainpb");
@@ -21713,7 +22136,25 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         struct Obstacle { gmVariable entity; HostGround ground; HostBounds bounds; };
         std::vector<Obstacle> obstacles;
         if (steps > 0) {
-            for (int otherIndex = 0; otherIndex < count; ++otherIndex) {
+            // Without pre-solve callbacks an obstacle only acts while its bounds
+            // overlap the moving shapes, so cull to the swept bounds in registry order.
+            std::vector<int> candidates;
+            bool culled = false;
+            if (!events.hasPreSolveCallbacks()) {
+                std::vector<HostShape> start;
+                bodyShapes(&machine, body, start);
+                HostBounds query = geometryBounds({}, start);
+                const float margin = travel + 1.0f;
+                query[0] -= margin; query[1] -= margin; query[2] += margin; query[3] += margin;
+                culled = !start.empty() && std::isfinite(query[0]) && std::isfinite(query[2]) &&
+                    geometryCandidates(&machine, query, candidates);
+            }
+            if (!culled) {
+                candidates.resize(count);
+                std::iota(candidates.begin(), candidates.end(), 0);
+            }
+            for (const int otherIndex : candidates) {
+                if (otherIndex >= count) continue;
                 const gmVariable other = all->Get(otherIndex);
                 if (other.m_type != GM_TABLE || other.m_value.m_ref == value.m_value.m_ref) continue;
                 auto* terrain = (gmTableObject*)GM_MOBJECT(&machine, other.m_value.m_ref);
@@ -21751,10 +22192,12 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 }
                 PolySep sep = separateBodyGround(&machine, body, moving, current, &hitBody, true);
                 if (!sep.hit) continue;
-                if (obstacle.entity.m_type == GM_TABLE)
-                    events.add(HostContactEvent::Collide, platform,
-                        (gmTableObject*)GM_MOBJECT(&machine, obstacle.entity.m_value.m_ref), body, hitBody,
+                if (obstacle.entity.m_type == GM_TABLE) {
+                    auto* other = (gmTableObject*)GM_MOBJECT(&machine, obstacle.entity.m_value.m_ref);
+                    events.add(HostContactEvent::Collide, platform, other, body, hitBody,
                         !obstacle.ground.polygon.empty());
+                    events.add(HostContactEvent::Collide, other, platform, hitBody, body);
+                }
                 if (obstacle.entity.m_type == GM_TABLE) {
                     sep = solveBodyGround(machine, platform, body, obstacle.ground, events, &hitBody);
                     if (!sep.hit) continue;
@@ -21776,7 +22219,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         body->Set(&machine, "vx", gmVariable(fieldFloat(body, &machine, "vx", 0) + carrierVX));
         body->Set(&machine, "vy", gmVariable(fieldFloat(body, &machine, "vy", 0) + carrierVY));
         const float dx = fieldFloat(body, &machine, "x", 0) - oldX, dy = fieldFloat(body, &machine, "y", 0) - oldY;
-        for (const gmVariable riderVar : enabled) {
+        for (const gmVariable riderVar : std::vector<gmVariable>(motionActive())) {
             auto* rider = (gmTableObject*)GM_MOBJECT(&machine, riderVar.m_value.m_ref);
             if (rider == platform) continue;
             if (fieldFloat(rider, &machine, "_hostEnabled", 1) == 0) continue;
@@ -21862,9 +22305,9 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         }
     }
     const auto jointedBodies = stepJointedMotion(machine, all, dtMs, events);
-    for (const gmVariable value : enabled) {
+    for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
+        if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0 || entityMotionInert(machine, entity)) continue;
         const gmVariable primary = entity->Get(&machine, "mainpb");
         const gmVariable physics = entity->Get(&machine, "PhysicsData");
         if (primary.m_type != GM_TABLE || physics.m_type != GM_TABLE) continue;
@@ -21899,7 +22342,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         if (groundGeometry(machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref), ground))
             grounds.push_back(std::move(ground));
     }
-    for (const gmVariable value : enabled) {
+    for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
         const gmVariable pb = entity->Get(&machine, "mainpb");
@@ -21955,7 +22398,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 const bool onCarrier = bodyCarriers.contains(body) && bodyCarriers.at(body) == hitBody;
                 const float surfaceVX = onCarrier ? 0 : (hitBody ? fieldFloat(hitBody, &machine, "vx", 0) : 0) - carrierVX;
                 const float surfaceVY = onCarrier ? 0 : (hitBody ? fieldFloat(hitBody, &machine, "vy", 0) : 0) - carrierVY;
-                resolveBodyContact(machine, body, best, inverseInertia, surfaceVX, surfaceVY);
+                resolveBodyContact(machine, body, best, inverseInertia, surfaceVX, surfaceVY, hitBody);
             }
         }
         body->Set(&machine, "vx", gmVariable(fieldFloat(body, &machine, "vx", 0) + carrierVX));
@@ -21973,9 +22416,54 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
             if (existing != grounds.end()) *existing = std::move(updated);
         }
     }
-    for (const gmVariable value : enabled) {
+    // Box2D begins sensor contacts for dynamic bodies too: a crate entering a
+    // DoorSensor scan box must reach onEntityCollide on both entities once.
+    {
+        static std::set<std::pair<int, int>> previousOverlaps;
+        std::set<std::pair<int, int>> overlaps;
+        for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0 || entityTaggedForDeletion(entity, &machine)) continue;
+            const gmVariable pb = entity->Get(&machine, "mainpb");
+            const gmVariable physics = entity->Get(&machine, "PhysicsData");
+            if (pb.m_type != GM_TABLE || physics.m_type != GM_TABLE) continue;
+            auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+            if (fieldFloat(body, &machine, "mass", 0) <= 0 || fieldFloat(body, &machine, "_hostForceDriven", 0) == 0 ||
+                fieldFloat(body, &machine, "_hostRetired", 0) != 0 || fieldFloat(body, &machine, "collidable", 1) == 0 ||
+                jointedBodies.contains(body) ||
+                entityInstanceTypeName(entity, &machine).find("Platformer_Player") != std::string::npos) continue;
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, body, shapes);
+            if (shapes.empty()) continue;
+            HostBounds query = geometryBounds({}, shapes);
+            query[0] -= 0.05f; query[1] -= 0.05f; query[2] += 0.05f; query[3] += 0.05f;
+            std::vector<int> candidates;
+            if (!geometryCandidates(&machine, query, candidates)) continue;
+            const int selfID = ensureObjectID(&machine, entity).m_value.m_int;
+            auto* selfPhysics = (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref);
+            for (const int index : candidates) {
+                if (index >= count) continue;
+                const gmVariable otherValue = all->Get(index);
+                if (otherValue.m_type != GM_TABLE || otherValue.m_value.m_ref == value.m_value.m_ref) continue;
+                auto* other = (gmTableObject*)GM_MOBJECT(&machine, otherValue.m_value.m_ref);
+                if (fieldFloat(other, &machine, "_hostEnabled", 1) == 0 || entityTaggedForDeletion(other, &machine) ||
+                    entityInstanceTypeName(other, &machine).find("Platformer_Player") != std::string::npos) continue;
+                if (!fillShapeContacts(&machine, selfPhysics, other, nullptr)) continue;
+                const std::pair<int, int> key{selfID, ensureObjectID(&machine, other).m_value.m_int};
+                overlaps.insert(key);
+                if (previousOverlaps.contains(key)) continue;
+                const gmVariable otherPb = other->Get(&machine, "mainpb");
+                auto* otherBody = otherPb.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, otherPb.m_value.m_ref) : nullptr;
+                events.add(HostContactEvent::Collide, other, entity, otherBody, body);
+                events.add(HostContactEvent::Collide, entity, other, body, otherBody);
+            }
+        }
+        previousOverlaps = std::move(overlaps);
+    }
+    for (const gmVariable value : activeOrPrimaryIn(carriedVelocity)) {
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (fieldFloat(table, &machine, "_hostEnabled", 1) == 0) continue;
+        if (fieldFloat(table, &machine, "_hostEnabled", 1) == 0 ||
+            (carriedVelocity.empty() && entityMotionInert(machine, table))) continue;
         gmVariable pb = table->Get(&machine, "mainpb");
         if (pb.m_type != GM_TABLE) continue;
         auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
@@ -22111,30 +22599,6 @@ void stepHostMotion(gmMachine& machine, float dtMs, bool explicitFlush = false) 
     const ScopedHostContactSnapshot live(machine);
     HostContactEvents events(machine);
     stepHostMotionStep(machine, dtMs, events);
-    const gmVariable main = levelMain(&machine);
-    if (main.m_type == GM_TABLE) {
-        const gmVariable playerValue = ((gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref))->Get(&machine, "player");
-        if (playerValue.m_type == GM_TABLE) {
-            auto* player = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, playerValue.m_value.m_ref));
-            auto* vehicle = playerVehicleController(&machine, player);
-            const gmVariable bodyValue = player ? player->Get(&machine, "mainpb") : gmVariable(GM_NULL, 0);
-            const gmVariable carValue = vehicle ? vehicle->Get(&machine, "mainpb") : gmVariable(GM_NULL, 0);
-            const gmVariable relativeValue = vehicle ? vehicle->Get(&machine, "relativePlayerPos") : gmVariable(GM_NULL, 0);
-            if (bodyValue.m_type == GM_TABLE && carValue.m_type == GM_TABLE && relativeValue.m_type == GM_TABLE) {
-                auto* body = (gmTableObject*)GM_MOBJECT(&machine, bodyValue.m_value.m_ref);
-                auto* car = (gmTableObject*)GM_MOBJECT(&machine, carValue.m_value.m_ref);
-                auto* relative = (gmTableObject*)GM_MOBJECT(&machine, relativeValue.m_value.m_ref);
-                const float angle = fieldFloat(car, &machine, "ang", 0);
-                const float rx = fieldFloat(relative, &machine, "x", 0), ry = fieldFloat(relative, &machine, "y", 0);
-                body->Set(&machine, "x", gmVariable(fieldFloat(car, &machine, "x", 0) +
-                    std::cos(angle) * rx - std::sin(angle) * ry));
-                body->Set(&machine, "y", gmVariable(fieldFloat(car, &machine, "y", 0) +
-                    std::sin(angle) * rx + std::cos(angle) * ry));
-                body->Set(&machine, "vx", gmVariable(fieldFloat(car, &machine, "vx", 0)));
-                body->Set(&machine, "vy", gmVariable(fieldFloat(car, &machine, "vy", 0)));
-            }
-        }
-    }
     events.dispatch();
 }
 
@@ -22234,20 +22698,82 @@ void dispatchPlayerTouches(gmMachine& machine) {
     if (!player) return;
     HostContactEvents lifetime(machine);
     lifetime.retainCurrentPhysics();
-    const gmVariable playerPB = player->Get(&machine, "mainpb");
     std::vector<std::pair<gmTableObject*, gmTableObject*>> now;
-    for (int index = 0; index < count; ++index) {
+    // Box2D reports contacts for every body, so an entity controlling the player
+    // (a vehicle impersonating it) touches sensors such as checkpoints too.
+    auto scanActor = [&](gmTableObject* player, gmVariable playerWho, bool solidMainOnly, gmTableObject* skip) {
+    const gmVariable playerPB = player->Get(&machine, "mainpb");
+    // Broadphase as in collectTouchingGrounds; replayed snapshots bypass geometry.
+    std::vector<int> candidates;
+    const gmVariable playerPhysicsValue = player->Get(&machine, "PhysicsData");
+    bool culled = false;
+    if (playerPhysicsValue.m_type == GM_TABLE &&
+        machine.GetGlobals()->Get(&machine, "__ss_contactSnapshot").m_type != GM_TABLE) {
+        std::vector<HostShape> playerShapes;
+        physicsShapes(&machine, (gmTableObject*)GM_MOBJECT(&machine, playerPhysicsValue.m_value.m_ref), playerShapes);
+        HostBounds query = geometryBounds({}, playerShapes);
+        if (playerShapes.empty()) culled = true;
+        else if (std::all_of(query.begin(), query.end(), [](float value) { return std::isfinite(value); })) {
+            query[0] -= 0.1f; query[1] -= 0.1f; query[2] += 0.1f; query[3] += 0.1f;
+            culled = geometryCandidates(&machine, query, candidates);
+        }
+    }
+    if (!culled) {
+        candidates.resize(count);
+        std::iota(candidates.begin(), candidates.end(), 0);
+    } else {
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    }
+    // Callbacks can move the player or entities (a checkpoint places the player on
+    // its vehicle); refresh later candidates so culling matches the full ordered scan.
+    auto refreshCandidates = [&](size_t next, int after) {
+        if (!culled) return;
+        auto& geometry = geometryIndex();
+        if (!geometry.stale && geometry.dirty->empty()) return;
+        const gmVariable physics = player->Get(&machine, "PhysicsData");
+        std::vector<int> fresh;
+        bool ok = false;
+        if (physics.m_type == GM_TABLE) {
+            std::vector<HostShape> playerShapes;
+            physicsShapes(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref), playerShapes);
+            HostBounds query = geometryBounds({}, playerShapes);
+            if (playerShapes.empty()) ok = true;
+            else if (std::all_of(query.begin(), query.end(), [](float value) { return std::isfinite(value); })) {
+                query[0] -= 0.1f; query[1] -= 0.1f; query[2] += 0.1f; query[3] += 0.1f;
+                ok = geometryCandidates(&machine, query, fresh);
+            }
+        }
+        candidates.resize(next);
+        if (!ok) {
+            for (int index = after + 1; index < count; ++index) candidates.push_back(index);
+            culled = false;
+            return;
+        }
+        std::sort(fresh.begin(), fresh.end());
+        fresh.erase(std::unique(fresh.begin(), fresh.end()), fresh.end());
+        for (const int index : fresh)
+            if (index > after && index < count) candidates.push_back(index);
+    };
+    for (size_t position = 0; position < candidates.size(); ++position) {
+        const int index = candidates[position];
+        struct Refresh {
+            decltype(refreshCandidates)& refresh;
+            size_t next;
+            int index;
+            ~Refresh() { refresh(next, index); }
+        } refresh{refreshCandidates, position + 1, index};
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (table == player) continue;
+        if (table == player || table == skip) continue;
         if (fieldFloat(table, &machine, "_hostEnabled", 1) == 0) continue;
         const gmVariable entityPhysics = table->Get(&machine, "PhysicsData");
         const gmVariable playerPhysics = player->Get(&machine, "PhysicsData");
         if (entityPhysics.m_type != GM_TABLE || playerPhysics.m_type != GM_TABLE || playerPB.m_type != GM_TABLE ||
             !fillShapeContacts(&machine,
                 (gmTableObject*)GM_MOBJECT(&machine, playerPhysics.m_value.m_ref), table, nullptr,
-                (gmTableObject*)GM_MOBJECT(&machine, playerPB.m_value.m_ref))) continue;
+                solidMainOnly ? (gmTableObject*)GM_MOBJECT(&machine, playerPB.m_value.m_ref) : nullptr)) continue;
         now.push_back({player, table});
         bool fresh = true;
         for (const auto& prev : previous) {
@@ -22269,6 +22795,17 @@ void dispatchPlayerTouches(gmMachine& machine) {
         callMethod(machine, value, "onEntityCollide", &playerWho, 1, nullptr);
         callMethod(machine, playerWho, "onEntityCollide", &other, 1, nullptr);
     }
+    };
+    scanActor(player, playerWho, true, nullptr);
+    const int controllerID = (int)fieldFloat(player, &machine, "entityControllerEntityID", -1);
+    if (controllerID > 0)
+        if (gmTableObject* controller = findEntity(&machine, controllerID, false);
+            controller && controller != player && fieldFloat(controller, &machine, "_hostEnabled", 1) != 0 &&
+            !entityTaggedForDeletion(controller, &machine)) {
+            gmVariable controllerWho = controller->Get(&machine, "Entity");
+            if (controllerWho.m_type != GM_TABLE) controllerWho = gmVariable(controller);
+            scanActor(controller, controllerWho, false, player);
+        }
     for (const auto& prev : previous) {
         bool still = false;
         for (const auto& cur : now) {
@@ -22277,14 +22814,16 @@ void dispatchPlayerTouches(gmMachine& machine) {
                 break;
             }
         }
-        if (still || prev.first != player || prev.second == nullptr ||
+        if (still || prev.first == nullptr || prev.second == nullptr ||
             fieldFloat(prev.second, &machine, "_hostEnabled", 1) == 0 ||
             entityTaggedForDeletion(prev.second, &machine)) continue;
         gmVariable other(prev.second);
         gmVariable ent = prev.second->Get(&machine, "Entity");
         if (ent.m_type == GM_TABLE) other = ent;
-        callMethod(machine, gmVariable(prev.second), "onEntitySeparate", &playerWho, 1, nullptr);
-        callMethod(machine, playerWho, "onEntitySeparate", &other, 1, nullptr);
+        gmVariable actorWho = prev.first->Get(&machine, "Entity");
+        if (actorWho.m_type != GM_TABLE) actorWho = gmVariable(prev.first);
+        callMethod(machine, gmVariable(prev.second), "onEntitySeparate", &actorWho, 1, nullptr);
+        callMethod(machine, actorWho, "onEntitySeparate", &other, 1, nullptr);
     }
     auto* saved = machine.AllocTableObject();
     machine.GetGlobals()->Set(&machine, "__ss_playerTouchHistory", gmVariable(saved));
@@ -22369,7 +22908,7 @@ void stepGameplayBehaviors(gmMachine& machine, const gmVariable& active, const c
         if (!text || !std::strstr(text, "Platformer_Player")) continue;
         playerBehavior = table;
         vehicle = playerVehicleController(&machine, table);
-        gmVariable pb = (vehicle ? vehicle : table)->Get(&machine, "mainpb");
+        gmVariable pb = table->Get(&machine, "mainpb");
         if (pb.m_type != GM_TABLE) break;
         auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
         px = fieldFloat(body, &machine, "x", 0.0f);
@@ -22384,7 +22923,12 @@ void stepGameplayBehaviors(gmMachine& machine, const gmVariable& active, const c
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (table->Get(&machine, "_hostProc").m_type != GM_STRING) continue;
+        const gmVariable proc = table->Get(&machine, "_hostProc");
+        if (proc.m_type != GM_STRING) continue;
+        // Outside update, the gates below are side-effect free except tutorial-message
+        // initialization, so an entity lacking the method can be skipped up front.
+        if (std::strcmp(method, "update") != 0 && table->Get(&machine, method).m_type != GM_FUNCTION &&
+            !procIsTutorialMessage(((gmStringObject*)GM_MOBJECT(&machine, proc.m_value.m_ref))->GetString())) continue;
         if (!procShouldStep(machine, table)) continue;
         if (std::strcmp(method, "update") == 0) ensureEntityConfigured(machine, table);
         if (fieldFloat(entityFlagOwner(&machine, table), &machine, "_hostNoUpdate", 0) != 0) continue;
@@ -22787,7 +23331,7 @@ void drawLevelGrounds(gmMachine& machine) {
             curveShapes = std::move(curve.shapes);
             for (const auto& shape : curveShapes)
                 corners.insert(corners.end(), shape.polygon.begin(), shape.polygon.end());
-        } else if (!groundPoly(machine, table, corners)) continue;
+        } else if (!groundOutlinePoly(machine, table, corners)) continue;
         if (std::all_of(corners.begin(), corners.end(), [&](const auto& p) { return p.first < left; }) ||
             std::all_of(corners.begin(), corners.end(), [&](const auto& p) { return p.first > right; }) ||
             std::all_of(corners.begin(), corners.end(), [&](const auto& p) { return p.second < bottom; }) ||
@@ -30950,12 +31494,202 @@ void dumpHostApi(gmMachine& machine, const std::string& path) {
     std::fclose(out);
 }
 
+// Scripts always see the ELF's fixed 1920x1080 reference (Video.getScreenWidth/Height);
+// this only selects the host framebuffer size.
+bool parseResolution(const std::string& text, int& width, int& height) {
+    std::string lower = text;
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    if (lower == "720p") { width = 1280; height = 720; return true; }
+    if (lower == "1080p") { width = 1920; height = 1080; return true; }
+    if (lower == "1440p") { width = 2560; height = 1440; return true; }
+    if (lower == "2160p" || lower == "4k") { width = 3840; height = 2160; return true; }
+    int w = 0, h = 0;
+    char extra = 0;
+    if (std::sscanf(lower.c_str(), "%dx%d%c", &w, &h, &extra) != 2 || w < 320 || h < 180 || w > 16384 || h > 16384)
+        return false;
+    // Allow rounding in common 16:9 modes such as 1366x768.
+    if (std::abs(w * 9 - h * 16) > 16 * 2) return false;
+    width = w;
+    height = h;
+    return true;
+}
+
+// Screens wider than 16:9 (21:9, 32:9) are pillarboxed to a centred 16:9 image.
+// Anything else fills the framebuffer: 16:9 exactly, or slightly stretched when taller.
+struct OutputRect {
+    int x = 0, y = 0, width = 0, height = 0;
+};
+
+OutputRect fitGameOutput(int framebufferW, int framebufferH) {
+    OutputRect rect{0, 0, framebufferW, framebufferH};
+    if (framebufferW <= 0 || framebufferH <= 0) return rect;
+    const int width = (int)((long long)framebufferH * 16 / 9);
+    // Ignore rounding-sized differences such as 1366x768.
+    if (framebufferW - width > 1) {
+        rect.width = width;
+        rect.x = (framebufferW - width) / 2;
+    }
+    return rect;
+}
+
+// SDL sizes windows in logical units; the pixel density can differ from the display's UI scale.
+int logicalWindowExtent(int pixels, float density) {
+    if (!(density > 0)) density = 1;
+    return std::max(1, (int)std::lround(pixels / density));
+}
+
+std::filesystem::path g_screenshotDirectory = "screenshots";
+bool g_screenshotRequested = false;
+
+void applyScreenBrowserCamera() {
+    const float screenW = 39.0365f;
+    const float screenH = screenW * 9.0f / 16.0f;
+    g_camX = (float)g_screenBrowser.x * screenW + screenW * 0.5f;
+    g_camY = (float)g_screenBrowser.y * screenH + screenH * 0.5f;
+}
+
+bool screenBrowserAvailable(gmMachine& machine, const gmVariable& active) {
+    if (g_isLoading || pauseProcessIndex(&machine) >= 0 || !levelStarted(machine, active)) return false;
+    const gmVariable mainVar = levelMain(&machine);
+    if (mainVar.m_type != GM_TABLE) return false;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    gmVariable player = main->Get(&machine, "player");
+    if (player.m_type != GM_TABLE) return false;
+    const gmVariable linked = ((gmTableObject*)GM_MOBJECT(&machine, player.m_value.m_ref))->Get(&machine, "_hostBehavior");
+    if (linked.m_type == GM_TABLE) player = linked;
+    // The editor binds TAB itself.
+    gmVariable wizard(GM_NULL, 0);
+    return !(!failed(callMethod(machine, player, "isWizard", nullptr, 0, &wizard)) &&
+             wizard.m_type == GM_INT && wizard.m_value.m_int != 0);
+}
+
+// Only screens Main has screen data for belong to the level; getScreenData would create new ones.
+bool levelScreenExists(gmMachine& machine, gmTableObject* main, int x, int y) {
+    const gmVariable data = main->Get(&machine, "screenData");
+    if (data.m_type != GM_TABLE) return true;
+    const gmVariable column = ((gmTableObject*)GM_MOBJECT(&machine, data.m_value.m_ref))->Get(gmVariable(x));
+    if (column.m_type != GM_TABLE) return false;
+    return ((gmTableObject*)GM_MOBJECT(&machine, column.m_value.m_ref))->Get(gmVariable(y)).m_type == GM_TABLE;
+}
+
+void setScreenBrowser(gmMachine& machine, bool on) {
+    if (on == g_screenBrowser.active) return;
+    const gmVariable mainVar = levelMain(&machine);
+    if (mainVar.m_type != GM_TABLE) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    if (on) {
+        g_screenBrowser.originX = g_screenBrowser.x = screenField(main, &machine, "currentScreenX");
+        g_screenBrowser.originY = g_screenBrowser.y = screenField(main, &machine, "currentScreenY");
+        g_screenBrowser.pausedVoices.clear();
+        for (int id : g_audio.activeVoices())
+            if (!g_audio.isPaused(id)) {
+                g_audio.setPaused(id, true);
+                g_screenBrowser.pausedVoices.push_back(id);
+            }
+        g_screenBrowser.active = true;
+        applyScreenBrowserCamera();
+        std::fprintf(stderr, "screen browser: on at %d,%d (arrows move, TAB/Esc return)\n",
+                     g_screenBrowser.x, g_screenBrowser.y);
+        return;
+    }
+    g_screenBrowser.active = false;
+    if (g_screenBrowser.x != g_screenBrowser.originX || g_screenBrowser.y != g_screenBrowser.originY)
+        activatePlayScreen(machine, mainVar, g_screenBrowser.originX, g_screenBrowser.originY);
+    for (int id : g_screenBrowser.pausedVoices)
+        if (g_audio.alive(id)) g_audio.setPaused(id, false);
+    g_screenBrowser.pausedVoices.clear();
+    std::fprintf(stderr, "screen browser: off\n");
+}
+
+void moveScreenBrowser(gmMachine& machine, int dx, int dy) {
+    const gmVariable mainVar = levelMain(&machine);
+    if (!g_screenBrowser.active || mainVar.m_type != GM_TABLE) return;
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    const int x = g_screenBrowser.x + dx, y = g_screenBrowser.y + dy;
+    if (!levelScreenExists(machine, main, x, y)) return;
+    g_screenBrowser.x = x;
+    g_screenBrowser.y = y;
+    activatePlayScreen(machine, mainVar, x, y);
+    applyScreenBrowserCamera();
+    std::fprintf(stderr, "screen browser: %d,%d\n", x, y);
+}
+
+// Returns true when the key is consumed by a host feature instead of reaching scripts.
+bool hostShortcutKey(gmMachine& machine, const gmVariable& active, const SDL_KeyboardEvent& key) {
+    if (key.scancode == SDL_SCANCODE_F12) {
+        if (!key.repeat) g_screenshotRequested = true;
+        return true;
+    }
+    if (!g_screenBrowser.active) {
+        if (key.scancode != SDL_SCANCODE_TAB || key.repeat || !screenBrowserAvailable(machine, active)) return false;
+        setScreenBrowser(machine, true);
+        return true;
+    }
+    switch (key.scancode) {
+    case SDL_SCANCODE_TAB:
+    case SDL_SCANCODE_ESCAPE:
+        if (!key.repeat) setScreenBrowser(machine, false);
+        break;
+    case SDL_SCANCODE_LEFT: moveScreenBrowser(machine, -1, 0); break;
+    case SDL_SCANCODE_RIGHT: moveScreenBrowser(machine, 1, 0); break;
+    case SDL_SCANCODE_UP: moveScreenBrowser(machine, 0, 1); break;
+    case SDL_SCANCODE_DOWN: moveScreenBrowser(machine, 0, -1); break;
+    default: break;
+    }
+    return true;
+}
+
+void saveScreenshot(gmMachine& machine, std::vector<uint8_t> pixels, int width, int height) {
+    std::string level = "menu";
+    int sx = 0, sy = 0;
+    if (const gmVariable mainVar = levelMain(&machine); mainVar.m_type == GM_TABLE) {
+        auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+        char buffer[256];
+        const gmVariable name = main->Get(&machine, "levelName");
+        if (name.m_type == GM_STRING) level = name.AsString(&machine, buffer, sizeof(buffer));
+        sx = screenField(main, &machine, "currentScreenX");
+        sy = screenField(main, &machine, "currentScreenY");
+    }
+    for (char& c : level)
+        if (!std::isalnum((unsigned char)c) && c != '-' && c != '_') c = '_';
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &local);
+    const std::string base = level + "_x" + std::to_string(sx) + "y" + std::to_string(sy) + "_" + stamp;
+    std::error_code error;
+    std::filesystem::create_directories(g_screenshotDirectory, error);
+    std::filesystem::path path = g_screenshotDirectory / (base + ".png");
+    for (int n = 2; std::filesystem::exists(path, error); ++n)
+        path = g_screenshotDirectory / (base + "_" + std::to_string(n) + ".png");
+    for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
+    // OpenGL rows are bottom-up; encode off the frame thread.
+    std::thread([path, width, height, pixels = std::move(pixels)]() {
+        png_image image{};
+        image.version = PNG_IMAGE_VERSION;
+        image.width = (png_uint_32)width;
+        image.height = (png_uint_32)height;
+        image.format = PNG_FORMAT_RGBA;
+        const png_int_32 stride = -(png_int_32)(width * 4);
+        if (png_image_write_to_file(&image, path.c_str(), 0, pixels.data(), stride, nullptr))
+            std::fprintf(stderr, "screenshot saved: %s\n", path.c_str());
+        else
+            std::fprintf(stderr, "screenshot failed: %s (%s)\n", path.c_str(), image.message);
+        png_image_free(&image);
+    }).detach();
+}
+
 int main(int argc, char** argv) {
     g_saveDirectory = std::filesystem::path(argv[0]).parent_path().parent_path() / "saves";
+    g_screenshotDirectory = std::filesystem::path(argv[0]).parent_path().parent_path() / "screenshots";
     std::string psarc;
     std::vector<std::string> patches;
     std::vector<std::string> assetDirectories;
     bool discoverPatch = true;
+    int requestedW = 1280, requestedH = 720;
+    bool fullscreen = false, listDisplays = false;
+    int displayNumber = 0;
     std::string scriptPath = "Main.gm";
     std::string level;
     std::string levelPath = "Platformer/levels";
@@ -31013,6 +31747,24 @@ int main(int argc, char** argv) {
         else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (arg == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
         else if (arg == "--save-dir" && i + 1 < argc) g_saveDirectory = argv[++i];
+        else if (arg == "--fullscreen") fullscreen = true;
+        else if (arg == "--list-displays") listDisplays = true;
+        else if (arg == "--display") {
+            int value = 0;
+            const char* text = i + 1 < argc ? argv[++i] : "";
+            const auto parsed = std::from_chars(text, text + std::strlen(text), value);
+            if (parsed.ec != std::errc() || *parsed.ptr || value < 1) {
+                std::fprintf(stderr, "--display expects a display number from --list-displays (1, 2, ...)\n");
+                return 1;
+            }
+            displayNumber = value;
+        }
+        else if (arg == "--resolution") {
+            if (i + 1 >= argc || !parseResolution(argv[++i], requestedW, requestedH)) {
+                std::fprintf(stderr, "--resolution expects 720p, 1080p, 1440p, 2160p/4k or a 16:9 WIDTHxHEIGHT such as 2560x1440\n");
+                return 1;
+            }
+        }
         else if (arg == "--dump-api" && i + 1 < argc) dumpApiPath = argv[++i];
     }
     const bool retailTest = campaignTest || menuTest || carTest || pixeljamTest;
@@ -31461,8 +32213,8 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("getAllNonManualEntities", gm_getAllEntities, "EntityManager");
     machine.RegisterLibraryFunction("getAllPlayerEntities", gm_getAllPlayers, "EntityManager");
     machine.RegisterLibraryFunction("getAllPlayerEntitiesRandomly", gm_getAllPlayersRandomly, "EntityManager");
-    machine.RegisterLibraryFunction("getEntitiesNear", gm_getAllEntities, "EntityManager");
-    machine.RegisterLibraryFunction("getEntitiesRoughlyWithin", gm_getAllEntities, "EntityManager");
+    machine.RegisterLibraryFunction("getEntitiesNear", gm_getEntitiesNear, "EntityManager");
+    machine.RegisterLibraryFunction("getEntitiesRoughlyWithin", gm_getEntitiesRoughlyWithin, "EntityManager");
     machine.RegisterLibraryFunction("getNumEntities", gm_entityCount, "EntityManager");
     machine.RegisterLibraryFunction("getNumPlayers", gm_playerCount, "EntityManager");
     machine.RegisterLibraryFunction("flush", gm_entityFlush, "EntityManager");
@@ -31727,31 +32479,111 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    SDL_DisplayID targetDisplay = 0;
+    {
+        int count = 0;
+        SDL_DisplayID* displays = SDL_GetDisplays(&count);
+        if (listDisplays) {
+            const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+            for (int i = 0; i < count; ++i) {
+                SDL_Rect bounds{};
+                SDL_GetDisplayBounds(displays[i], &bounds);
+                const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(displays[i]);
+                const char* name = SDL_GetDisplayName(displays[i]);
+                std::printf("%d: %s  %dx%d pixels @ %.0f Hz, at %d,%d%s\n", i + 1, name ? name : "display",
+                            mode ? (int)std::lround(mode->w * mode->pixel_density) : bounds.w,
+                            mode ? (int)std::lround(mode->h * mode->pixel_density) : bounds.h, mode ? mode->refresh_rate : 0.0f,
+                            bounds.x, bounds.y, displays[i] == primary ? " (primary)" : "");
+            }
+            SDL_free(displays);
+            SDL_Quit();
+            return 0;
+        }
+        if (displayNumber > 0) {
+            if (!displays || displayNumber > count) {
+                std::fprintf(stderr, "--display %d: only %d display(s) found; see --list-displays\n", displayNumber, count);
+                SDL_free(displays);
+                SDL_Quit();
+                return 1;
+            }
+            targetDisplay = displays[displayNumber - 1];
+        }
+        SDL_free(displays);
+    }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    const int screenW = 1280;
-    const int screenH = 720;
+    int screenW = requestedW;
+    int screenH = requestedH;
+    // Fullscreen is borderless at the display's own resolution; a chosen display also
+    // decides where the window opens (and which output Wayland uses for fullscreen).
+    auto createGameWindow = [&]() {
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Sound Shapes");
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, requestedW);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, requestedH);
+        if (targetDisplay) {
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(targetDisplay));
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(targetDisplay));
+        }
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+        // Request the resolution in framebuffer pixels, even on scaled displays.
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen);
+        SDL_Window* created = SDL_CreateWindowWithProperties(props);
+        SDL_DestroyProperties(props);
+        return created;
+    };
     // PS3 renders into a 2x multisampled surface (tile compression C32_2X1 at 0x59864).
     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 2);
-    SDL_Window* window = SDL_CreateWindow("Sound Shapes", screenW, screenH, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+    SDL_Window* window = createGameWindow();
     Draw draw;
-    if (!window || !draw.init(window)) {
+    bool drawReady = window && draw.init(window);
+    if (!drawReady) {
         std::fprintf(stderr, "multisampled OpenGL window failed (%s); using single-sample rendering\n", SDL_GetError());
         draw.shutdown();
         if (window) SDL_DestroyWindow(window);
         SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
         SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
-        window = SDL_CreateWindow("Sound Shapes", screenW, screenH, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+        window = createGameWindow();
+        drawReady = window && draw.init(window);
     }
-    if (!window || !draw.init(window)) {
+    if (!drawReady) {
         std::fprintf(stderr, "OpenGL window failed: %s\n", SDL_GetError());
         if (window) SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
     }
     g_draw = &draw;
+    // The pixel density is only known once the window exists on its display.
+    if (fullscreen) SDL_SyncWindow(window);
+    else {
+        if (const float density = SDL_GetWindowPixelDensity(window); density > 0 && density != 1) {
+            SDL_SetWindowSize(window, logicalWindowExtent(requestedW, density), logicalWindowExtent(requestedH, density));
+            SDL_SyncWindow(window);
+        }
+        SDL_SetWindowAspectRatio(window, 16.0f / 9.0f, 16.0f / 9.0f);
+    }
+    // The compositor or display may not grant the requested size; render at what we got,
+    // pillarboxing displays wider than 16:9.
+    OutputRect output{0, 0, screenW, screenH};
+    auto refreshFramebufferSize = [&]() {
+        int width = 0, height = 0;
+        if (SDL_GetWindowSizeInPixels(window, &width, &height) && width > 0 && height > 0) {
+            output = fitGameOutput(width, height);
+            screenW = output.width;
+            screenH = output.height;
+            g_outputW = output.width;
+            g_outputH = output.height;
+            draw.setOutputRect(output.x, output.y, width, height);
+        }
+    };
+    refreshFramebufferSize();
+    if (fullscreen || screenW != requestedW || screenH != requestedH)
+        std::fprintf(stderr, "%srendering at %dx%d\n", fullscreen ? "fullscreen: " : "requested size unavailable; ",
+                     screenW, screenH);
     g_audio.setMaster(g_masterVolume);
     g_audio.setProfiling(profile.enabled);
     if (!g_audio.open()) std::fprintf(stderr, "audio open failed: %s\n", SDL_GetError());
@@ -31808,17 +32640,25 @@ int main(int argc, char** argv) {
         // collection. Drop the raw pointers before any script runs.
         g_shapeList.clear();
         g_buildList = nullptr;
+        refreshFramebufferSize();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) quit = true;
             else if (retailTest) continue;
-            else if (event.type == SDL_EVENT_KEY_DOWN) hostKey((int)event.key.scancode, true);
+            else if (event.type == SDL_EVENT_KEY_DOWN) {
+                if (!hostShortcutKey(machine, active, event.key)) hostKey((int)event.key.scancode, true);
+            }
             else if (event.type == SDL_EVENT_KEY_UP) hostKey((int)event.key.scancode, false);
             else if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                      event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                int width = 0, height = 0;
-                SDL_GetWindowSize(window, &width, &height);
-                hostMouseEvent(event, width, height);
+                // Map window coordinates into the letterboxed game image.
+                const float density = std::max(0.01f, SDL_GetWindowPixelDensity(window));
+                SDL_Event mapped = event;
+                float& x = event.type == SDL_EVENT_MOUSE_MOTION ? mapped.motion.x : mapped.button.x;
+                float& y = event.type == SDL_EVENT_MOUSE_MOTION ? mapped.motion.y : mapped.button.y;
+                x = x * density - output.x;
+                y = y * density - output.y;
+                hostMouseEvent(mapped, output.width, output.height);
             }
             else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) hostPadButton((int)event.gbutton.button, true);
             else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) hostPadButton((int)event.gbutton.button, false);
@@ -31921,18 +32761,22 @@ int main(int argc, char** argv) {
             if (menuFrame == 1100) hostKey(SDL_SCANCODE_RIGHT, true);
             if (menuFrame == 1150) hostKey(SDL_SCANCODE_RIGHT, false);
         }
-        if (pauseProcessIndex(&machine) < 0) g_simMs += dt;
+        if (g_screenBrowser.active && levelMain(&machine).m_type != GM_TABLE) g_screenBrowser = {};
+        const bool browsing = g_screenBrowser.active;
+        if (pauseProcessIndex(&machine) < 0 && !browsing) g_simMs += dt;
         uploadPendingAnimFrames();
-        if (pauseProcessIndex(&machine) < 0) stepHostAnims(dt);
+        if (pauseProcessIndex(&machine) < 0 && !browsing) stepHostAnims(dt);
         // Music cues must not overtake the scripted motion that they trigger.
-        stepSequencer(machine, dt);
+        if (!browsing) stepSequencer(machine, dt);
         profile.mark(0);
         ensureVideoLibrary(machine);
-        machine.Execute((gmuint32)dt);
-        stepEntityManager(machine);
+        if (!browsing) {
+            machine.Execute((gmuint32)dt);
+            stepEntityManager(machine);
+        }
         const gmVariable gameDt(dt);
         runGameCallback(machine, "GAME_Update", &gameDt, 1);
-        stepSelection(machine, dt);
+        if (!browsing) stepSelection(machine, dt);
         pruneTerminatedProcesses(machine);
         profile.mark(1);
         {
@@ -31993,6 +32837,7 @@ int main(int argc, char** argv) {
             if (carTest) checkCarGameplay(machine, ran, campaignFailures);
             if (pixeljamTest) checkPixeljamGameplay(machine, ran, campaignFailures);
             profile.mark(2);
+            if (browsing) applyScreenBrowserCamera();
             if (presentFrame) {
                 // Draw before update so update can clear loadingScreen after it was rendered this frame.
                 runGameCallback(machine, "GAME_PreDraw");
@@ -32012,7 +32857,7 @@ int main(int argc, char** argv) {
                 g_processDrawLayer = savedLayer;
             }
             profile.mark(3);
-            if (!stop) {
+            if (!stop && !browsing) {
                 if (processCanUpdate(&machine, active)) {
                     if (active.m_type == GM_TABLE)
                         updateEntityVoices(&machine, (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref));
@@ -32041,8 +32886,15 @@ int main(int argc, char** argv) {
         flushDeferredDrawLists();
         float left = 0, right = 0, bottom = 0, top = 0;
         viewRect(left, right, bottom, top);
-        if (presentFrame && draw.ready()) draw.flush(screenW, screenH, left, right, bottom, top);
+        const bool screenshot = g_screenshotRequested && presentFrame && draw.ready();
+        std::vector<uint8_t> screenshotPixels;
+        if (presentFrame && draw.ready())
+            draw.flush(screenW, screenH, left, right, bottom, top, screenshot ? &screenshotPixels : nullptr);
         else draw.clearCommands();
+        if (screenshot) {
+            g_screenshotRequested = false;
+            saveScreenshot(machine, std::move(screenshotPixels), screenW, screenH);
+        }
         profile.mark(6);
         if (profile.finish(ran)) {
             const auto audio = g_audio.takeProfile();

@@ -167,6 +167,44 @@ Observed by the user; outstanding confirmations are noted below:
   verifies two idle completions followed by a successful disk write through
   the unmodified retail save states. The specific menu action that submits
   the user's empty batch still needs identification.
+- colinFactory slowed progressively around its BuzzSawSmall screens and stalled
+  for 0.6–0.9 s on entering the ten-gear room. `EntityManager.getEntitiesNear`
+  and `getEntitiesRoughlyWithin` were aliased to the all-entities list, so every
+  per-entity proximity query scanned the whole level. Both now perform the
+  retail spatial query against live physics bounds. World-pinned gears skip the
+  jointed pre-solve pass, and motion steps cull motion-inert bodies. The `gears`
+  fixture walks the original route and requires a median frame of at most 20 ms;
+  the worst entry frame fell from 924 ms to about 60 ms. Steady-state profiles
+  show drawing about 1 ms, scripts 5–6 ms and physics 8–9 ms per frame: the
+  stalls were CPU-side algorithmic scans, not missing GPU acceleration.
+- In colinUnderwater, the player could not enter water: it stopped dead at the
+  surface as if it were a wall. `ColinQuicksand.doQuicksand` computes
+  `down*downSpeed+forward*lateralMovement`, a vector-by-vector product, which
+  the host's vector multiply returned as null; `setVel(null)` then zeroed the
+  velocity every step. Vector×vector multiplication is now component-wise,
+  matching the script's intent (`forward` (1,0) × lateral (vx,0) → (vx,0)).
+  This is the only retail vector×vector use. The retail REALPOINT operator
+  registration has not been located in the ELF, so component-wise semantics are
+  inferred rather than disassembly-verified. The `water` fixture drops the
+  player into the first pool and requires a sustained quicksand touch plus at
+  least one unit of sinking. The pool's floor is authored FIRE ground (style 2),
+  so touching it kills a player without fire immunity, as the scripts dictate.
+- RAM ballooned during play and after completing colinUnderwater. Each
+  animation instance deep-copied its source's decoded palette-index frames, and
+  instances are never reclaimed. One colinUnderwater session held about 978 MB
+  of copies of 24 MB of unique frame data. Index frames are now immutable and
+  shared between instances.
+- craig2's horizontal lift (platform 1866) turned back at DoorGuard 1863, but
+  the guard never fell. Moving-platform obstacle contacts only notified the
+  platform; they now notify both entities, as Box2D begin-contact does. The
+  `lift` fixture requires the guard to reach FALL and the lift to return home.
+- craig2 DoorSensors threw `getdot failed` at `DoorSensor.gm:121`. Retail claims
+  crates ("boulders") in `onEntityCollide`; that line, reached only when a
+  scanned crate is unclaimed, references an undefined `who`. Force-driven
+  bodies' sensor overlaps with non-player entities never dispatched
+  `onEntityCollide`. They now dispatch once on overlap entry to both entities.
+  The `doorsensor` fixture drops spawned crate 9819 into sensor 9812 and
+  requires the claim and SensoredDoor 9811 opening, with no exceptions.
 
 ## Verified engine parameters
 
@@ -252,8 +290,8 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
    All script-used constants above are now registered. The time-stretch
    constants do not establish slicker parity. Dedicated spawn/play bindings
    now implement the native prepared-voice lifecycle and independent pitch/time
-   controls (see Audio below); retail Dirac waveform and asynchronous preparation
-   parity remain open.
+   controls (see Audio below). Preparation now streams asynchronously; retail
+   Dirac waveform parity remains open.
 2. **`PX2SW`/`SW` precision.** Done: use the ELF's 0.61 and 0.61/15 (see above).
 3. **PHYSICSBODY and MULTIBODYPHYSICSDATA:**
    - `setRestitution` (29, also on PHYSICSSHAPECOLLECTIONDEF),
@@ -335,6 +373,16 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      terrain without a live body uses ground category 1 and mask 65535.
      The custom solver and authored-polygon fallback remain approximations,
      not evidence of full Box2D collision parity.
+   - Contact friction: `PHYSICSSHAPECOLLECTIONDEF.reset` (0x8d134 →
+     0x38068) sets fixture friction 0.2 (offset 28, accessors
+     0x8cab4/0x8cb60), a separate player friction 0.3 (offset 32,
+     `setFrictionForPlayer` 0x8cbe4) and restitution 0. Dynamic-body
+     contacts in the host solver now mix both fixtures' frictions as Box2D's
+     `sqrt(a*b)`, with unset fixtures using 0.2, instead of only the moving
+     body's own friction. Using the crate's friction of 2 alone stopped the
+     craig2 ComputerBoulder flat on the server tower; with mixing it tumbles
+     onto PlatformController 709, which wakes and moves its lift (retail fixture
+     `crate`). Player contact friction and `setFrictionForPlayer` are unchanged.
    - Body and multibody `setCollisionGroup` update all existing fixtures with
      a signed 32-bit group (0x333d0/0x2f284). Equal nonzero groups override
      category masks: positive collides and negative does not (0x15a978).
@@ -845,7 +893,13 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      0–95 follow 0x1a3358/0x1a3454 and the constructor at 0x1a37dc–0x1a3f0c.
      `get/setScaleIndex`, `get/setTranspose`, `get/setModeIndex`,
      `nextScale`/`lastScale`, description, octave size, root note and
-     transpose-region queries follow 0x1a45a8–0x1a4f84. Invalid scale
+     transpose-region queries follow 0x1a45a8–0x1a4f84. The scale index,
+     transpose and mode are native members (+2780/+2784/+2788, zeroed at
+     0x1a3f00), independent of the script's `currentScaleIndex`,
+     `transposeValue` and `modeIndex` fields. The host keeps them in private
+     `_host*` fields: `ScaleOfTheWorld.resetChain` zeroes its script field
+     every 3 s, which previously reset the level's authored transpose and
+     mispitched time-stretched loops (beckCities, -2). Invalid scale
      indices return a host exception instead of accessing outside the native
      array. `getCurrentTransposeIndex` uses the highest player-body Y and
      starts at -9999999 when the player list is empty (0x1a3238–0x1a3324).
@@ -1034,8 +1088,13 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      Loop counts limit virtual-stream wraps, not each short source repetition;
      seeking and later playback gates operate on the stream timeline.
    - The host uses bounded offline resampling plus a phase-vocoder fallback,
-     not the proprietary Dirac/SPU implementation. Preparation is synchronous
-     on the game thread and may stall a frame. Audio callbacks never allocate,
+     not the proprietary Dirac/SPU implementation. Like the PS3's SPU stream
+     (Main.gm spawns a step early "to allow time for dirac to spin up"),
+     the stretch renders on a detached worker that publishes finalized output
+     frames progressively; the mixer plays published frames and outputs
+     silence past them, and an abandoned render stops once its sample is
+     released. Synchronous rendering stalled craig2 for ~715 ms on every
+     eighth sequencer step. Audio callbacks never allocate,
      lock or free; generation-tagged retirement preserves sample ownership
      when a slicker ID is restarted. Offline input/output intermediates are
      limited to 120 seconds at 48 kHz and 90000 spectral frames; non-finite,
@@ -1668,7 +1727,16 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
   `make -C pc build/retail_parity_contract_test`, then run
   `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy ./pc/build/retail_parity_contract_test CASE`
   for `car`, `ufo`, `fireflies`, `bubbles`, `editor`, `editor-stick`,
-  `editor-note`, `editor-toolbox`, `editor-manipulation`, `editing` or `selection`.
+  `editor-note`, `editor-toolbox`, `editor-manipulation`, `editing`, `selection`
+  or `crate` (craig2: the button-spawned ComputerBoulder must tumble off the
+  server tower, wake PlatformController 709 and move its lift; set
+  `SS_CRATE_TRACE=1` to log the crate's pose) or `lift` (craig2: wake
+  PlatformController 1867; its horizontal platform must reach the door guard,
+  return to STOP at home and the controller must sleep again; set
+  `SS_LIFT_TRACE=1` to log platform states).
+  `GAME_CalculateFillVerts` chamfers quad fill corners (radius
+  `min(edge*0.4, 0.2318)`); the host's ground outlines must match, or the
+  craig2 lift snags on sharp corners near its home and oscillates.
   `Video.getTextureMemFree` reports the PS3 texture heap: a 0x0AA00000-byte
   capacity (`0x173c58`) minus 64-byte-aligned allocations (`0x7a680 →
   0x4f23c`, `0x30eba4`). Texture creation (`0x57e50`) charges indexed 8-bit
@@ -1705,6 +1773,12 @@ These should exist and return benign values so debug branches do not throw.
 - Native support-geometry caching and the shell/behavior bridge do not conflict
   with any ELF API. The new PHYSICSBODY setters must invalidate the per-step
   support cache the same way existing reconfiguration does.
+- Like Box2D, the host only pairs contacts involving non-static bodies: a
+  spatial index of entity geometry culls player touches and sleeping-island
+  checks, and motion-inert entities are skipped. Player-touch culling must
+  refresh its candidates after any callback changes geometry (a checkpoint
+  moves the player onto its vehicle within the same pass). Contact-event
+  dispatch suspends GC for its lifetime instead of rooting physics tables.
 - Entity update flags (`constructorSetNo*`) must apply to the corresponding
   update phases, not indiscriminately to drawing or collision geometry.
 

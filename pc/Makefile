@@ -14,7 +14,7 @@ GM_CXXFLAGS := -std=c++14 -fpermissive -O2 -I$(GM_ROOT)/platform/linux64 -I$(GM_
 SRCS = src/main.cpp src/vfs.cpp src/gm.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/host.cpp
 OBJS = $(SRCS:.cpp=.o)
 
-.PHONY: all clean gm_run libgm psarc_extract audio_contract_test entity_audio_contract_test physics_contract_test sequencer_contract_test alarm_contract_test string_contract_test animation_contract_test draw_contract_test colour_contract_test math_contract_test tick_contract_test entity_manager_contract_test community_levels_contract_test
+.PHONY: all clean gm_run libgm psarc_extract audio_contract_test entity_audio_contract_test physics_contract_test sequencer_contract_test alarm_contract_test string_contract_test animation_contract_test draw_contract_test colour_contract_test math_contract_test tick_contract_test entity_manager_contract_test community_levels_contract_test resolution_contract_test
 
 all: soundshapes
 
@@ -78,6 +78,15 @@ audio_contract_test: build/audio_contract_test
 build/audio_contract_test: tests/audio_contract.cpp src/audio.cpp src/audio.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/audio_contract.cpp src/audio.cpp \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+resolution_contract_test: build/resolution_contract_test
+	./build/resolution_contract_test
+
+build/resolution_contract_test: libgm tests/resolution_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/resolution_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
 	  $(SYS_LIB_DIRS) $(LDFLAGS)
 
 entity_audio_contract_test: build/entity_audio_contract_test
