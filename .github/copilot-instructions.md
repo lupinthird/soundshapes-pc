@@ -420,6 +420,9 @@ includes minor bugs and missing behaviors.
   Running without `--level` follows the PS3 startup/menu path. Preserve viewport
   sizing and first-run tutorial gates. Global `GAME_Update`/draw callbacks drive
   save completion and overlays; do not replace them with process-only updates.
+  Play mode calls Main's `postUpdate`, which owns screen changes (bullet
+  despawn, entity enable/disable and body culling); do not switch screens or
+  cull entity updates by position in the host.
   Saves normally live beside the build directory in `pc/saves`; `--save-dir PATH`
   selects an isolated directory without changing completion/unlock flags.
   Host-only keys (consumed before scripts): F12 saves the framebuffer to
