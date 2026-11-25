@@ -32,7 +32,8 @@ Each item below selects behaviour by entity name and should become generic:
 2. [ ] Ground identification in `groundPolyUncached`: "Ground"/"Wall" substrings,
    BrianMover/BlockCannon/MarshmallowTree admission, Wallpaper/CurvedGround
    exclusion, and per-type GroundResizeNoRotate/SingleCircleGround/TriangleGround
-   geometry. Follow `registerGrounds` instead.
+   geometry. Follow `registerGrounds` instead. Bodies with more than one solid
+   shape already bypass the single-polygon collapse (beckThePeople pills).
 3. [ ] CurvedGround-specific branch in `drawLevelGrounds`.
 4. [ ] Flower cases: `surfaceBodyKey` (headpb), `bodyInverseInertia`,
    `flowerHeadShapes`, `entityAnchor` headWidth (SwayingTree/MarshmallowTree).

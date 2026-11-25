@@ -18839,6 +18839,19 @@ bool groundPolyUncached(gmMachine& machine, gmTableObject* table, std::vector<st
             if (shapesVar.m_type == GM_TABLE) {
                 auto* shapes = (gmTableObject*)GM_MOBJECT(&machine, shapesVar.m_value.m_ref);
                 deps.push_back(shapes);
+                // A single polygon only represents a one-shape body. Compound bodies (for example a
+                // pill's two end circles and centre box) use the exact per-shape ground path instead.
+                int solidShapes = 0;
+                for (int i = 0; i < shapes->Count(); ++i) {
+                    const gmVariable shapeVar = shapes->Get(i);
+                    if (shapeVar.m_type != GM_TABLE) continue;
+                    auto* shape = (gmTableObject*)GM_MOBJECT(&machine, shapeVar.m_value.m_ref);
+                    deps.push_back(shape);
+                    if (fieldFloat(shape, &machine, "sensor", 0.0f) == 0.0f &&
+                        (int)fieldFloat(shape, &machine, "category", fieldFloat(body, &machine, "category", 1)) != 1024)
+                        ++solidShapes;
+                }
+                if (solidShapes > 1) return false;
                 for (int i = 0; i < shapes->Count(); ++i) {
                     const gmVariable shapeVar = shapes->Get(i);
                     if (shapeVar.m_type != GM_TABLE) continue;
@@ -23556,7 +23569,17 @@ void stepScriptedEntityDraw(gmMachine& machine, const gmVariable& active) {
         }
         if (tutorialMsg) ensureEntityInited(machine, table);
         const char* method = "draw";
-        if (table->Get(&machine, method).m_type != GM_FUNCTION) {
+        // The retail entity draw (ELF 0x1c25a0) only calls the script draw when the SauceBase flag
+        // (+0xda) is clear; SauceBase entities always draw their idle/pulse layers natively.
+        const bool sauce = fieldFloat(entityFlagOwner(&machine, table), &machine, "_hostSauceBase", 0) != 0;
+        if (sauce || table->Get(&machine, method).m_type != GM_FUNCTION) {
+            if (sauce) {
+                if (table->Get(&machine, "idleAnimData").m_type == GM_TABLE) {
+                    drawSauceEntity(machine, table);
+                    queueEntityDrawLists(machine, table);
+                }
+                continue;
+            }
             if (table->Get(&machine, "drawStatic").m_type == GM_FUNCTION) method = "drawStatic";
             else {
                 if (table->Get(&machine, "idleAnimData").m_type == GM_TABLE) {

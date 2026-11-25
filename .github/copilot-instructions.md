@@ -246,6 +246,13 @@ opening elevator's draw bounds and the clock and both ceiling lights. SauceBase
 drawing was moved into the retail engine: entities without script draw methods
 need native idle/pulse-layer drawing with registration, body transforms and palette
 colours. Dispatch script `drawStatic` callbacks through the depth-sorted draw pass.
+The retail entity draw (ELF 0x1c25a0) calls script `draw`/`drawStatic` only when the
+SauceBase flag is clear; `setIsSauceBase(true)` entities always use native layers,
+even with a script draw. ThePeople BG shapes' own draws pass a null `idleAnim` and
+previously emitted untextured white quads; the `beck-people` fixture checks them.
+A single ground polygon only represents a one-solid-shape body: compound bodies
+(ThePeoplePillGround's two end circles and box) must use the exact per-shape
+geometry, or the player falls through every shape except the first.
 FSA frames can also contain embedded PNGs. Decode their actual pixels/transparency
 and preserve their IHDR dimensions without BCI width/height normalization;
 otherwise Craig2 PCs become placeholders with double-width collision boxes.

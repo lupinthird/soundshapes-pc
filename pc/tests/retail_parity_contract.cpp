@@ -33,6 +33,12 @@ float smokestackDrift = -1;
 int cannonCount = 0, cannonBulletsCreated = 0, cannonMaxLive = 0, cannonReclaims = 0, cannonFrames = 0, cannonExplosions = 0;
 int cannonLiveAway = -1, cannonLiveAfterReturn = 0;
 int bassPatrols = -1;
+float peopleTopMin = 1e9f, peopleUnderMin = 1e9f;
+int peopleShapes = 0, peopleShapesTextured = 0;
+std::string peopleCapture(const char* suffix) {
+    const char* base = std::getenv("SS_PARITY_CAPTURE");
+    return base ? std::string(base) + "." + suffix + ".png" : std::string();
+}
 float rollBeforeSeam = 0, rollAfterSeam = 0;
 int rollAfterFrames = 0;
 int targetID = 0;
@@ -989,6 +995,59 @@ void stepFixture() {
                 smokestackChecks = fieldFloat(stack, &machine, "_hostEnabled", 1) != 0;
             }
         }
+        return;
+    }
+    if (fixture == "beck-people") {
+        // beckThePeople (-1,0): the compound pill (two end circles plus centre box) must support the
+        // player along its whole top and hold a sticky player underneath, not just the first circle.
+        static int start = 0;
+        if (!start) start = fixtureFrame;
+        const int elapsed = fixtureFrame - start - 300;
+        if (elapsed == -60 && std::getenv("SS_PARITY_CAPTURE")) captureParityFrame(peopleCapture("spawn").c_str());
+        if (elapsed == 260) {
+            // Screen (-5,0): ThePeopleBGShape/BGGeoShape are SauceBase PixelBG entities whose own
+            // draw() would pass a null idleAnim; PS3 draws their idle layers natively instead.
+            machine.ExecuteString(R"(local p=GameSystem.getProcess("Platformer_Main").player;
+                p.mainpb.setPos(vector2D(-175.7,12.0)); p.mainpb.setVel(vector2D());
+                p.msSinceJump=1000; p.checkHangTime_lastInfo=null; p.state.changeState(p.DECISION_STATEID);)", nullptr, true, "people.gm");
+        }
+        if (elapsed == 360) {
+            auto* all = entityAllTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable entry = all->Get(i);
+                if (entry.m_type != GM_TABLE) continue;
+                auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+                const gmVariable type = entity->Get(&machine, "_hostProc");
+                if (type.m_type != GM_STRING) continue;
+                const std::string name = ((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString();
+                if (name != "Platformer_EntityPacks_ThePeopleBGShape" && name != "Platformer_EntityPacks_ThePeopleBGGeoShape")
+                    continue;
+                if (!procShouldStep(machine, entity)) continue;
+                auto* list = tableField(machine, entity, "drawList");
+                if (!list) continue;
+                const auto& tris = listOf(list).tris;
+                const bool textured = !tris.empty() && std::all_of(tris.begin(), tris.end(),
+                    [](const RecTri& tri) { return tri.tex > 0 && tri.animation >= 0; });
+                ++peopleShapes;
+                if (textured) ++peopleShapesTextured;
+            }
+            if (std::getenv("SS_PARITY_CAPTURE")) captureParityFrame(peopleCapture("ovals").c_str());
+        }
+        if (elapsed < 0 || elapsed > 240) return;
+        const float drops[][2] = {{-25.0f, 9.0f}, {-25.0f, 4.80f}};
+        if (elapsed % 120 == 0 && elapsed < 240) {
+            char script[512];
+            std::snprintf(script, sizeof(script), R"(local p=GameSystem.getProcess("Platformer_Main").player;
+                p.invincible=true; p.mainpb.setPos(vector2D(%.3f,%.3f)); p.mainpb.setVel(vector2D());
+                p.msSinceJump=1000; p.checkHangTime_lastInfo=null; p.state.changeState(p.DECISION_STATEID);)",
+                drops[elapsed / 120][0], drops[elapsed / 120][1]);
+            machine.ExecuteString(script, nullptr, true, "people.gm");
+            return;
+        }
+        const float y = fieldFloat(playerBody, &machine, "y", 0);
+        if (elapsed % 120 < 60) return;
+        if (elapsed < 120) peopleTopMin = std::min(peopleTopMin, y);
+        else peopleUnderMin = std::min(peopleUnderMin, y);
         return;
     }
     if (fixture == "beck-chasebass") {
@@ -2304,12 +2363,12 @@ int main(int argc, char** argv) {
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
         fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames" &&
-        fixture != "pixeljam-cannons" && fixture != "beck-chasebass") return 1;
+        fixture != "pixeljam-cannons" && fixture != "beck-chasebass" && fixture != "beck-people") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2317,7 +2376,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "beck-chasebass" ? "2050" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : "1000",
                                      "--save-dir", directory};
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
@@ -2424,6 +2483,13 @@ int main(int argc, char** argv) {
                      smokestackChecks, smokestackDrift);
         return result || g_scriptExceptions || !flamesCaptured || !smokestackChecks ||
             smokestackDrift < 0 || smokestackDrift > 0.001f;
+    }
+    if (fixture == "beck-people") {
+        std::fprintf(stderr, "beckThePeople pill: topMin=%.3f underMin=%.3f bgShapes=%d textured=%d\n",
+                     peopleTopMin, peopleUnderMin, peopleShapes, peopleShapesTextured);
+        // Pill top is y 7.32 and bottom 5.37 at x -25; the player radius is 0.49.
+        return result || g_scriptExceptions || peopleTopMin < 7.7f || peopleTopMin > 7.9f ||
+            peopleUnderMin < 4.7f || peopleUnderMin > 5.0f || peopleShapes < 6 || peopleShapesTextured != peopleShapes;
     }
     if (fixture == "beck-chasebass") {
         std::fprintf(stderr, "beckCities chase bass: patrolling=%d of 2\n", bassPatrols);
