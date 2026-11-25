@@ -6827,6 +6827,9 @@ struct LiveMatrixSpan {
     Aff recorded;
 };
 
+// Set while gm_dlPrint emits glyphs: they use TextureDist with the list's font attributes.
+bool g_emittingGlyphs = false;
+
 struct RecTri {
     int tex = 0;
     int animation = -1;
@@ -6856,6 +6859,10 @@ struct RecTri {
     // Nonzero: draw-list command 4 (VMDRAWLIST.clear, ELF 0x800e0), VIDEO_*SURFACE bits.
     // It executes in list order with the colour in v[0]; positions are unused.
     int clearFlags = 0;
+    // Stencil state when recorded. Until a list issues its own stencil command (or a
+    // popAttributes, which restores the default), it runs under its caller's stencil.
+    DrawStencil stencil;
+    bool inheritStencil = false;
 };
 
 struct DrawListCall {
@@ -6866,6 +6873,8 @@ struct DrawListCall {
     int processLayer = 0;
     std::array<float, 4> colour{{1, 1, 1, 1}};
     bool colourSet = false;
+    DrawStencil stencil;
+    bool stencilSet = false;
     uint64_t seq = 0;
 };
 
@@ -6880,11 +6889,27 @@ struct DlState {
     // true: stencil-only draw, the shape must not paint. Checkpoints clear a
     // large rect this way; drawing it is the solid placeholder block.
     std::vector<char> colourMask{0};
-    std::vector<float> distLo{0};
-    std::vector<float> distHi{0};
+    // TextureDist parameters 2/3 (ELF 0x3e040), shared by setFontRenderAttributes and
+    // setDistanceTextureRenderAttributes; the program's initial values are 0.35/0.5
+    // (0x36b4bc). Print glyphs always use them; other textures only after the list
+    // selects distance texturing.
+    std::vector<float> distLo{0.35f};
+    std::vector<float> distHi{0.5f};
+    std::vector<char> distTexture{0};
     // -1: unset (retail default), 0: disabled, 1: explicitly enabled.
     std::vector<signed char> depthTest{-1};
     std::vector<signed char> depthWrite{-1};
+    // Live stencil state. setAttrStencil (command 0x22) also copies its record into the
+    // attribute block that push/popAttributes save and restore (ELF 0x44d4c). The default
+    // command (0x23) and clears change or restore only the live state. `set` is false while
+    // a list still runs under its caller's stencil.
+    struct StencilState {
+        DrawStencil stencil;
+        bool set = false;
+    };
+    DrawStencil stencil;
+    bool stencilSet = false;
+    std::vector<StencilState> stencilBlock{StencilState{}};
     float lineWidth = 0.01f;
     std::vector<RecTri> tris;
     std::vector<DrawListCall> calls;
@@ -6988,6 +7013,11 @@ int GM_CDECL gm_setScreenViewScale(gmThread* a_thread) {
 
 DlState& listOf(gmTableObject* table) { return dlist(drawListIndex(table)); }
 
+void restoreStencilBlock(DlState& list) {
+    list.stencil = list.stencilBlock.back().stencil;
+    list.stencilSet = list.stencilBlock.back().set;
+}
+
 void markColourSet(DlState& list) {
     if (list.colourSet.empty()) list.colourSet.push_back(1);
     else list.colourSet.back() = 1;
@@ -7001,7 +7031,10 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     if (!g_draw || !list) return;
     DlState& L = listOf(list);
     if (L.mats.empty() || L.colors.empty()) return;
-    if (!L.colourMask.empty() && L.colourMask.back()) return;
+    const bool colourMasked = !L.colourMask.empty() && L.colourMask.back();
+    // A colour-masked draw only matters when it can write stencil values.
+    if (colourMasked && (!L.stencil.enabled ||
+                         (L.stencil.sfail == 1 && L.stencil.zfail == 1 && L.stencil.zpass == 1))) return;
     const Aff& m = L.mats.back();
     const auto& c = L.colors.back();
     const DrawProgram& activeProgram =
@@ -7038,11 +7071,16 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     viewRect(rec.left, rec.right, rec.bottom, rec.top);
     rec.z = L.mats.back().tz;
     rec.processLayer = g_processDrawLayer;
-    if (!L.distLo.empty()) rec.distLo = L.distLo.back();
-    if (!L.distHi.empty()) rec.distHi = L.distHi.back();
+    if (g_emittingGlyphs || (!L.distTexture.empty() && L.distTexture.back())) {
+        rec.distLo = L.distLo.back();
+        rec.distHi = L.distHi.back();
+    }
     rec.depthTest = L.depthTest.empty() || L.depthTest.back() != 0;
     rec.depthWrite = L.depthWrite.empty() || L.depthWrite.back() != 0;
     rec.inheritColour = L.colourSet.empty() || !L.colourSet.back();
+    rec.stencil = L.stencil;
+    rec.stencil.colourWrite = !colourMasked;
+    rec.inheritStencil = !L.stencilSet;
     rec.seq = ++g_drawSeq;
     DlState& target = dlist(li);
     if (!target.dirty) target.seq = rec.seq;
@@ -7199,6 +7237,12 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
                 }
                 tri.inheritColour = !call.colourSet;
             }
+            if (tri.inheritStencil) {
+                const bool colourWrite = tri.stencil.colourWrite;
+                tri.stencil = call.stencil;
+                tri.stencil.colourWrite = colourWrite;
+                tri.inheritStencil = !call.stencilSet;
+            }
             tri.left = call.left;
             tri.right = call.right;
             tri.bottom = call.bottom;
@@ -7240,13 +7284,13 @@ void submitRecTri(const RecTri& t) {
                             program.id == DrawProgram::Palette4bTrans ? t.tex : 0;
         g_draw->addTriangles(texture, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, 0, 0, t.selection,
                              DrawWorld{world.a, world.b, world.c, world.d, world.tx, world.ty},
-                             DrawDepth{t.depthTest, t.depthWrite, t.depthStrict}, program);
+                             DrawDepth{t.depthTest, t.depthWrite, t.depthStrict}, program, t.stencil);
         return;
     }
     for (auto& vertex : v) vertex.z = t.z;
     g_draw->addTriangles(t.tex, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi,
                          t.selection, DrawWorld{t.world.a, t.world.b, t.world.c, t.world.d, t.world.tx, t.world.ty},
-                         DrawDepth{t.depthTest, t.depthWrite, t.depthStrict});
+                         DrawDepth{t.depthTest, t.depthWrite, t.depthStrict}, {}, t.stencil);
 }
 
 // Retail frame order (ELF 0x4c360): lists execute in submission order. Only the entity
@@ -7719,6 +7763,8 @@ int GM_CDECL gm_dlClear(gmThread* a_thread) {
     if (!list.dirty) list.seq = rec.seq;
     list.tris.push_back(rec);
     list.dirty = true;
+    // Clears finish by reapplying the attribute block (ELF 0x44d4c, command 4).
+    restoreStencilBlock(list);
     return GM_OK;
 }
 
@@ -7779,6 +7825,8 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
     call.transform = dst.mats.back();
     if (!dst.colors.empty()) call.colour = dst.colors.back();
     call.colourSet = !dst.colourSet.empty() && dst.colourSet.back();
+    call.stencil = dst.stencil;
+    call.stencilSet = dst.stencilSet;
     call.processLayer = g_processDrawLayer;
     call.seq = ++g_drawSeq;
     viewRect(call.left, call.right, call.bottom, call.top);
@@ -7973,8 +8021,10 @@ int GM_CDECL gm_dlPushAttr(gmThread* a_thread) {
     list.colourMask.push_back(list.colourMask.back());
     list.distLo.push_back(list.distLo.back());
     list.distHi.push_back(list.distHi.back());
+    list.distTexture.push_back(list.distTexture.back());
     list.depthTest.push_back(list.depthTest.back());
     list.depthWrite.push_back(list.depthWrite.back());
+    list.stencilBlock.push_back(list.stencilBlock.back());
     return GM_OK;
 }
 
@@ -7987,8 +8037,49 @@ int GM_CDECL gm_dlPopAttr(gmThread* a_thread) {
     if (list.colourMask.size() > 1) list.colourMask.pop_back();
     if (list.distLo.size() > 1) list.distLo.pop_back();
     if (list.distHi.size() > 1) list.distHi.pop_back();
+    if (list.distTexture.size() > 1) list.distTexture.pop_back();
     if (list.depthTest.size() > 1) list.depthTest.pop_back();
     if (list.depthWrite.size() > 1) list.depthWrite.pop_back();
+    if (list.stencilBlock.size() > 1) list.stencilBlock.pop_back();
+    restoreStencilBlock(list);
+    return GM_OK;
+}
+
+// VMDRAWLIST.setAttrStencil (ELF 0x804d0): (func, op, ref) records {func, op, op, op, ref,
+// 0xff}; (func, sfail, zfail, zpass, ref) records each operation. Values are VIDEOPARAMS_*.
+int GM_CDECL gm_dlSetAttrStencil(gmThread* a_thread) {
+    const int count = a_thread->GetNumParams();
+    if (count != 3 && count != 5) return GM_EXCEPTION;
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    auto arg = [&](int i) { return a_thread->Param(i).m_value.m_int; };
+    DrawStencil stencil;
+    stencil.enabled = true;
+    stencil.func = arg(0);
+    if (count == 3) {
+        stencil.sfail = stencil.zfail = stencil.zpass = arg(1);
+        stencil.ref = arg(2);
+    } else {
+        stencil.sfail = arg(1);
+        stencil.zfail = arg(2);
+        stencil.zpass = arg(3);
+        stencil.ref = arg(4);
+    }
+    DlState& list = listOf(self);
+    list.stencil = stencil;
+    list.stencilSet = true;
+    list.stencilBlock.back() = {stencil, true};
+    return GM_OK;
+}
+
+// setAttrDefaultStencil (command 0x23) disables the live stencil test without changing the
+// saved attribute block.
+int GM_CDECL gm_dlSetAttrDefaultStencil(gmThread* a_thread) {
+    gmTableObject* self = thisTable(a_thread);
+    if (!self) return GM_OK;
+    DlState& list = listOf(self);
+    list.stencil = {};
+    list.stencilSet = true;
     return GM_OK;
 }
 
@@ -8039,14 +8130,24 @@ int GM_CDECL gm_dlSetOrderAlphaTest(gmThread* a_thread) {
     return GM_OK;
 }
 
-int GM_CDECL gm_dlSetDistance(gmThread* a_thread) {
+// RPCS3's compiled TextureDist programs carry these pairs unchanged: fragments with
+// distance <= lo are killed and coverage is smoothstep(lo, hi, distance).
+void setDistanceAttributes(gmThread* a_thread, bool texture) {
     gmTableObject* self = thisTable(a_thread);
-    if (!self) return GM_OK;
+    if (!self) return;
     DlState& list = listOf(self);
-    if (list.distLo.empty()) list.distLo.push_back(0);
-    if (list.distHi.empty()) list.distHi.push_back(0);
     list.distLo.back() = a_thread->ParamFloatOrInt(0, 0.0f);
     list.distHi.back() = a_thread->ParamFloatOrInt(1, 0.0f);
+    if (texture) list.distTexture.back() = 1;
+}
+
+int GM_CDECL gm_dlSetDistance(gmThread* a_thread) {
+    setDistanceAttributes(a_thread, true);
+    return GM_OK;
+}
+
+int GM_CDECL gm_dlSetFontAttributes(gmThread* a_thread) {
+    setDistanceAttributes(a_thread, false);
     return GM_OK;
 }
 
@@ -8482,6 +8583,9 @@ int GM_CDECL gm_videoAspect(gmThread* a_thread) {
 void emitQuad(gmTableObject* list, float x1, float y1, float x2, float y2);
 int textureId(const std::string& path);
 int GM_CDECL gm_setNormalFont(gmThread* a_thread);
+int GM_CDECL gm_setHeavyFont(gmThread* a_thread);
+int GM_CDECL gm_setFont(gmThread* a_thread);
+int GM_CDECL gm_dlSetFontAttributes(gmThread* a_thread);
 int GM_CDECL gm_dlSetOrderLast(gmThread* a_thread);
 int GM_CDECL gm_dlPrint(gmThread* a_thread);
 int GM_CDECL gm_dlSetTextureSubImg(gmThread* a_thread);
@@ -8582,7 +8686,7 @@ void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
     listOf(table);
     bindMethod(machine, table, "reset", gm_dlReset);
     bindMethod(machine, table, "setDebugID", gm_dlNop);
-    bindMethod(machine, table, "setFontRenderAttributes", gm_dlNop);
+    bindMethod(machine, table, "setFontRenderAttributes", gm_dlSetFontAttributes);
     bindMethod(machine, table, "resetFontRenderAttributes", gm_dlNop);
     bindMethod(machine, table, "pushAttributes", gm_dlPushAttr);
     bindMethod(machine, table, "popAttributes", gm_dlPopAttr);
@@ -8593,7 +8697,8 @@ void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
     bindMethod(machine, table, "setDistanceTextureRenderAttributes", gm_dlSetDistance);
     bindMethod(machine, table, "setAttrDepthTest", gm_dlSetAttrDepthTest);
     bindMethod(machine, table, "setAttrDepthWrite", gm_dlSetAttrDepthWrite);
-    bindMethod(machine, table, "setAttrStencil", gm_dlNop);
+    bindMethod(machine, table, "setAttrStencil", gm_dlSetAttrStencil);
+    bindMethod(machine, table, "setAttrDefaultStencil", gm_dlSetAttrDefaultStencil);
     bindMethod(machine, table, "setAttrAlphaBlend", gm_dlNop);
     bindMethod(machine, table, "setAttrBlend", gm_dlNop);
     bindMethod(machine, table, "pushMatrix", gm_dlPushMatrix);
@@ -8637,8 +8742,8 @@ void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
     bindMethod(machine, table, "getAspectRatio", gm_videoAspect);
     bindMethod(machine, table, "loadAnimation", gm_loadAnimation);
     bindMethod(machine, table, "setNormalFont", gm_setNormalFont);
-    bindMethod(machine, table, "setHeavyFont", gm_setNormalFont);
-    bindMethod(machine, table, "setFont", gm_setNormalFont);
+    bindMethod(machine, table, "setHeavyFont", gm_setHeavyFont);
+    bindMethod(machine, table, "setFont", gm_setFont);
     bindMethod(machine, table, "print", gm_dlPrint);
     bindMethod(machine, table, "printTranslated", gm_dlPrint);
     bindMethod(machine, table, "printUntranslated", gm_dlPrint);
@@ -15755,81 +15860,86 @@ constexpr int kTextAlignCenter = 2;
 
 struct HostFont {
     int tex = 0;
-    int imgW = 1;
-    int imgH = 1;
-    float pixels = 64;
     std::unordered_map<int, HostGlyph> glyphs;
 };
 
-HostFont g_font;
-bool g_fontLoaded = false;
+bool loadPng(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, int& w, int& h);
 
-void loadHostFontTtf(const std::string& path) {
-    if (!g_vfs || !g_draw || !g_draw->ready()) return;
-    const auto bytes = g_vfs->read(path);
-    if (!bytes) return;
-    FT_Library library = nullptr;
-    if (FT_Init_FreeType(&library)) return;
-    FT_Face face = nullptr;
-    if (FT_New_Memory_Face(library, bytes->data(), (FT_Long)bytes->size(), 0, &face)) {
-        FT_Done_FreeType(library);
-        return;
+std::unordered_map<std::string, HostFont> g_fonts;
+const HostFont* g_currentFont = nullptr;
+
+float jsonNumberField(const std::string& object, const char* key, float fallback) {
+    const std::string needle = std::string("\"") + key + "\":";
+    const size_t at = object.find(needle);
+    if (at == std::string::npos) return fallback;
+    return std::strtof(object.c_str() + at + needle.size(), nullptr);
+}
+
+// Retail fonts are 64-pixel distance-field atlases (`<name>.json` plus the PNG page it
+// names). Metrics are fractions of the print size; u/v are atlas pixels. The PS3 draws
+// them with TextureDist (see gm_dlPrint), so the PNG's grey level is the distance.
+const HostFont* loadHostFont(const std::string& name) {
+    const auto found = g_fonts.find(name);
+    if (found != g_fonts.end()) return found->second.tex > 0 ? &found->second : nullptr;
+    HostFont& font = g_fonts[name];
+    if (!g_vfs || !g_draw || !g_draw->ready()) return nullptr;
+    const auto json = g_vfs->readText(name + ".json");
+    if (!json) return nullptr;
+    const size_t imageKey = json->find("\"image\":\"");
+    if (imageKey == std::string::npos) return nullptr;
+    const size_t imageStart = imageKey + 9;
+    const std::string image = json->substr(imageStart, json->find('"', imageStart) - imageStart);
+    const auto png = g_vfs->read(image);
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    if (!png || !loadPng(png->data(), png->size(), rgba, w, h) || w <= 0 || h <= 0) return nullptr;
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        rgba[i + 1] = rgba[i + 2] = rgba[i];
+        rgba[i + 3] = 255;
     }
-    const int px = 64;
-    const int atlas = 1024;
-    FT_Set_Pixel_Sizes(face, 0, px);
-    std::vector<uint8_t> rgba((size_t)atlas * atlas * 4, 0);
-    int penX = 2, penY = 2, rowH = 0;
-    g_font.glyphs.clear();
-    g_font.pixels = (float)px;
-    g_font.imgW = atlas;
-    g_font.imgH = atlas;
-    for (int code = 32; code < 256; ++code) {
-        if (FT_Load_Char(face, code, FT_LOAD_RENDER)) continue;
-        FT_GlyphSlot slot = face->glyph;
-        const int w = (int)slot->bitmap.width;
-        const int h = (int)slot->bitmap.rows;
-        if (penX + w + 2 > atlas) {
-            penX = 2;
-            penY += rowH + 2;
-            rowH = 0;
-        }
-        if (penY + h + 2 > atlas) break;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                const uint8_t a = slot->bitmap.buffer[y * slot->bitmap.pitch + x];
-                const size_t di = (size_t)((penY + y) * atlas + (penX + x)) * 4;
-                rgba[di] = rgba[di + 1] = rgba[di + 2] = 255;
-                rgba[di + 3] = a;
-            }
-        }
+    for (size_t at = json->find("{\"charCode\""); at != std::string::npos; at = json->find("{\"charCode\"", at + 1)) {
+        const std::string object = json->substr(at, json->find('}', at) - at);
         HostGlyph g;
-        g.u0 = penX / (float)atlas;
-        g.v0 = penY / (float)atlas;
-        g.u1 = (penX + w) / (float)atlas;
-        g.v1 = (penY + h) / (float)atlas;
-        g.w = w / (float)px;
-        g.h = h / (float)px;
-        g.adv = (slot->advance.x / 64.f) / px;
-        g.bx = slot->bitmap_left / (float)px;
-        g.yo = (slot->bitmap_top - h) / (float)px;
-        g_font.glyphs[code] = g;
-        penX += w + 2;
-        rowH = std::max(rowH, h);
+        g.w = jsonNumberField(object, "width", 0);
+        g.h = jsonNumberField(object, "height", 0);
+        g.adv = jsonNumberField(object, "advance", 0);
+        g.bx = jsonNumberField(object, "bearingX", 0);
+        g.yo = -jsonNumberField(object, "yOfs", 0);
+        g.u0 = jsonNumberField(object, "u0", 0) / w;
+        // Atlas v is measured bottom-up: glyph rows run from h - v1 (top) to h - v0.
+        g.v0 = 1.0f - jsonNumberField(object, "v1", 0) / h;
+        g.u1 = jsonNumberField(object, "u1", 0) / w;
+        g.v1 = 1.0f - jsonNumberField(object, "v0", 0) / h;
+        font.glyphs[(int)jsonNumberField(object, "charCode", -1)] = g;
     }
-    g_font.tex = g_draw->upload(rgba.data(), atlas, atlas);
-    FT_Done_Face(face);
-    FT_Done_FreeType(library);
+    font.tex = g_draw->upload(rgba.data(), w, h);
+    return font.tex > 0 ? &font : nullptr;
+}
+
+void selectHostFont(const std::string& name) {
+    if (const HostFont* font = loadHostFont(name)) g_currentFont = font;
 }
 
 void ensureHostFont() {
-    if (g_fontLoaded) return;
-    g_fontLoaded = true;
-    loadHostFontTtf("HelveticaNeueLTCom-Lt.ttf");
+    if (!g_currentFont) selectHostFont("HelveticaNeueLTCom-Lt");
 }
 
+// Video.setNormalFont / setHeavyFont (ELF 0x174560 / 0x174598) select the light and heavy
+// Helvetica faces for subsequent prints; setFont(name) selects a named retail font.
 int GM_CDECL gm_setNormalFont(gmThread*) {
-    ensureHostFont();
+    selectHostFont("HelveticaNeueLTCom-Lt");
+    return GM_OK;
+}
+
+int GM_CDECL gm_setHeavyFont(gmThread*) {
+    selectHostFont("HelveticaNeueLTCom-Hv");
+    return GM_OK;
+}
+
+int GM_CDECL gm_setFont(gmThread* a_thread) {
+    const char* name = a_thread->GetNumParams() > 0 ? a_thread->ParamString(0, nullptr) : nullptr;
+    if (name && *name) selectHostFont(name);
+    else ensureHostFont();
     return GM_OK;
 }
 
@@ -15840,8 +15950,9 @@ int GM_CDECL gm_dlSetOrderLast(gmThread* a_thread) {
 }
 
 float glyphAdvance(unsigned char ch, float size) {
-    const auto it = g_font.glyphs.find((int)ch);
-    if (it == g_font.glyphs.end()) return 0.0f;
+    if (!g_currentFont) return 0.0f;
+    const auto it = g_currentFont->glyphs.find((int)ch);
+    if (it == g_currentFont->glyphs.end()) return 0.0f;
     return it->second.adv * size;
 }
 
@@ -15938,6 +16049,15 @@ bool localizedTableText(gmMachine* machine, gmVariable value, std::string& out,
     return true;
 }
 
+constexpr int kTextCutoffEllipses = 0x10000;
+constexpr int kTextCutoffScroll = 0x20000;
+
+// drawList.print (ELF 0x816c8 parses, 0x40650 lays out, 0x3f4b8 draws a line). Leading
+// numbers are x | x,y | x,y,z | left,right,y,z; then the text, size, flags and PRINTINFO.
+// Lines start at baseline y and step down 1.13*size; '^' and '\n' break lines, and text
+// wider than right-left wraps unless a cutoff flag is set. PRINTINFO grows from
+// left=right, right=left, top=bottom=y to each line's extent, top y+size and bottom
+// y-0.1*size. Returns 1.13*size*lines, or size for empty text.
 int GM_CDECL gm_dlPrint(gmThread* a_thread) {
     gmTableObject* list = thisTable(a_thread);
     if (!list) return GM_OK;
@@ -15946,66 +16066,69 @@ int GM_CDECL gm_dlPrint(gmThread* a_thread) {
     const auto isText = [&](int index) {
         return index < params && (a_thread->ParamType(index) == GM_STRING || a_thread->ParamType(index) == GM_TABLE);
     };
-    const bool boxed = params >= 5 && isText(4) && !isText(2) && !isText(3);
-    float left = 0, right = 0, boxBottom = 0, boxTop = 0, x = 0, y = 0;
+    int ti = 0;
+    while (ti < params && ti < 4 && !isText(ti)) ++ti;
+    float nums[4] = {0, 0, 0, 0};
+    for (int i = 0; i < ti; ++i) nums[i] = a_thread->ParamFloatOrInt(i, 0.0f);
+    float left = nums[0], right = nums[0], y = nums[1];
+    if (ti >= 4) {
+        right = nums[1];
+        y = nums[2];
+    }
     std::string text;
-    float size = 0.04f;
-    int align = 0;
-    if (boxed) {
-        left = a_thread->ParamFloatOrInt(0, 0.0f);
-        right = a_thread->ParamFloatOrInt(1, 0.0f);
-        boxBottom = a_thread->ParamFloatOrInt(2, 0.0f);
-        boxTop = a_thread->ParamFloatOrInt(3, 0.0f);
+    if (isText(ti)) {
         std::unordered_set<gmTableObject*> visiting;
-        if (!localizedTableText(a_thread->GetMachine(), a_thread->Param(4), text, visiting)) return GM_EXCEPTION;
-        if (params > 5 && a_thread->Param(5).m_type != GM_TABLE) size = a_thread->ParamFloatOrInt(5, 0.04f);
-        if (params > 6 && a_thread->Param(6).m_type != GM_TABLE) align = (int)a_thread->ParamFloatOrInt(6, 0);
-    } else {
-        x = a_thread->ParamFloatOrInt(0, 0.0f);
-        y = a_thread->ParamFloatOrInt(1, 0.0f);
-        size_t ti = 2;
-        while (ti < (size_t)params && !isText((int)ti)) ++ti;
-        if (ti < (size_t)params) {
-            std::unordered_set<gmTableObject*> visiting;
-            if (!localizedTableText(a_thread->GetMachine(), a_thread->Param((int)ti), text, visiting)) return GM_EXCEPTION;
-        }
-        if (ti + 1 < (size_t)params && a_thread->Param((int)ti + 1).m_type != GM_TABLE)
-            size = a_thread->ParamFloatOrInt((int)ti + 1, 0.04f);
-        if (ti + 2 < (size_t)params && a_thread->Param((int)ti + 2).m_type != GM_TABLE)
-            align = (int)a_thread->ParamFloatOrInt((int)ti + 2, 0);
+        if (!localizedTableText(a_thread->GetMachine(), a_thread->Param(ti), text, visiting)) return GM_EXCEPTION;
     }
-    align &= 3;
-    expandPlatformTokens(text);
+    float size = 0;
+    int flags = 0;
     gmTableObject* info = nullptr;
-    if (params > 0 && a_thread->Param(params - 1).m_type == GM_TABLE)
+    if (ti + 1 < params && a_thread->Param(ti + 1).m_type != GM_TABLE) size = a_thread->ParamFloatOrInt(ti + 1, 0.0f);
+    if (ti + 2 < params && a_thread->ParamType(ti + 2) == GM_INT) flags = a_thread->Param(ti + 2).m_value.m_int;
+    if (params > ti + 1 && a_thread->Param(params - 1).m_type == GM_TABLE)
         info = (gmTableObject*)GM_MOBJECT(a_thread->GetMachine(), a_thread->Param(params - 1).m_value.m_ref);
+    const int align = flags & 3;
+    expandPlatformTokens(text);
+    gmMachine* machine = a_thread->GetMachine();
     bool drawText = true;
+    float scrollT = 0;
     if (info) {
-        gmVariable sd = info->Get(a_thread->GetMachine(), "shouldDraw");
-        if (sd.m_type == GM_INT && !sd.m_value.m_int) drawText = false;
-        if (sd.m_type == GM_FLOAT && sd.m_value.m_float == 0.0f) drawText = false;
+        const gmVariable sd = info->Get(machine, "shouldDraw");
+        if ((sd.m_type == GM_INT && !sd.m_value.m_int) || (sd.m_type == GM_FLOAT && sd.m_value.m_float == 0.0f))
+            drawText = false;
+        const gmVariable st = info->Get(machine, "scrollT");
+        if (st.m_type == GM_FLOAT) scrollT = st.m_value.m_float;
+        else if (st.m_type == GM_INT) scrollT = (float)st.m_value.m_int;
+        info->Set(machine, "left", gmVariable(right));
+        info->Set(machine, "right", gmVariable(left));
+        info->Set(machine, "bottom", gmVariable(y));
+        info->Set(machine, "top", gmVariable(y));
+        info->Set(machine, "numLines", gmVariable(0));
     }
+    if (text.empty()) {
+        a_thread->PushFloat(size);
+        return GM_OK;
+    }
+    const float boxW = right - left;
     std::vector<std::string> lines;
-    const float maxW = boxed ? right - left : 0.0f;
     auto pushWrapped = [&](const std::string& para) {
-        if (maxW <= size || para.empty()) {
+        if ((flags & (kTextCutoffEllipses | kTextCutoffScroll)) || boxW <= 0 || lineWidth(para, size) <= boxW) {
             lines.push_back(para);
             return;
         }
         std::string cur;
         float w = 0;
-        auto flush = [&] {
-            lines.push_back(cur);
-            cur.clear();
-            w = 0;
-        };
         size_t i = 0;
         while (i < para.size()) {
             size_t j = para.find(' ', i);
             if (j == std::string::npos) j = para.size();
             const std::string word = para.substr(i, j - i);
             const float ww = lineWidth(word, size);
-            if (!cur.empty() && w + ww > maxW) flush();
+            if (!cur.empty() && w + ww > boxW) {
+                lines.push_back(cur);
+                cur.clear();
+                w = 0;
+            }
             cur += word;
             w += ww;
             if (j < para.size()) {
@@ -16015,72 +16138,89 @@ int GM_CDECL gm_dlPrint(gmThread* a_thread) {
             } else
                 i = j;
         }
-        if (!cur.empty() || lines.empty()) lines.push_back(cur);
+        lines.push_back(cur);
     };
-    for (size_t at = 0; at <= text.size();) {
-        const size_t br = text.find("^^", at);
-        if (br == std::string::npos) {
-            pushWrapped(text.substr(at));
-            break;
-        }
-        pushWrapped(text.substr(at, br - at));
-        at = br + 2;
+    for (size_t at = 0;;) {
+        const size_t br = text.find_first_of("^\n", at);
+        pushWrapped(text.substr(at, br == std::string::npos ? std::string::npos : br - at));
+        if (br == std::string::npos) break;
+        at = br + 1;
     }
-    if (lines.empty()) lines.push_back("");
+    if ((flags & kTextCutoffEllipses) && boxW > 0 && lines.size() == 1 && lineWidth(lines[0], size) > boxW) {
+        std::string& line = lines[0];
+        const float dots = 3 * glyphAdvance('.', size);
+        while (!line.empty() && lineWidth(line, size) + dots > boxW) line.pop_back();
+        line += "...";
+    }
+    const float lineH = 1.13f * size;
     const int nlines = (int)lines.size();
-    float widest = 0;
-    for (auto& ln : lines) widest = std::max(widest, lineWidth(ln, size));
-    const float blockTop = boxed ? (boxTop == 0 && boxBottom == 0 ? nlines * size : boxTop) : y + size;
-    const float anchor = boxed ? (left + right) * 0.5f : x;
-    float pen0 = boxed ? left : x;
-    if (!boxed && align == kTextAlignCenter) pen0 = x - widest * 0.5f;
-    if (!boxed && align == kTextAlignRight) pen0 = x - widest;
-    if (info) {
-        gmMachine* machine = a_thread->GetMachine();
-        info->Set(machine, "left", gmVariable(pen0));
-        info->Set(machine, "right", gmVariable(pen0 + widest));
-        info->Set(machine, "bottom", gmVariable(blockTop - nlines * size));
-        info->Set(machine, "top", gmVariable(blockTop));
-        info->Set(machine, "numLines", gmVariable(nlines));
-    }
-    if (!drawText || g_font.tex <= 0) {
-        a_thread->PushFloat(size);
-        return GM_OK;
-    }
-    if (!text.empty()) ++g_textPrints;
+    float infoLeft = right, infoRight = left;
+    const HostFont* font = g_currentFont;
+    if (drawText && font && !text.empty()) ++g_textPrints;
     for (int li = 0; li < nlines; ++li) {
-        const float baseline = boxed ? blockTop - (li + 1) * size : y - li * size;
-        const float lineW = lineWidth(lines[(size_t)li], size);
-        float pen = boxed ? (align == kTextAlignCenter ? anchor - lineW * 0.5f :
-                             align == kTextAlignRight ? right - lineW : left) : pen0;
-        if (!boxed && align == kTextAlignCenter) pen = x - lineW * 0.5f;
-        if (!boxed && align == kTextAlignRight) pen = x - lineW;
         const std::string& line = lines[(size_t)li];
+        const float baseline = y - li * lineH;
+        const float lineW = lineWidth(line, size);
+        float pen = align == kTextAlignRight ? right - lineW : align == kTextAlignCenter ? left + (boxW - lineW) * 0.5f : left;
+        float scroll = 0;
+        const bool clip = (flags & kTextCutoffScroll) && boxW > 0;
+        if (clip && lineW > boxW) {
+            const float span = lineW + 0.61f;
+            pen = left + 0.61f;
+            scroll = std::clamp(((span + boxW) * scrollT - boxW) / (span - boxW * 0.5882353f), 0.0f, 1.0f) * (span - boxW);
+        }
+        infoLeft = std::min(infoLeft, pen);
+        infoRight = std::max(infoRight, pen + lineW);
+        if (!drawText || !font) continue;
+        pen -= scroll;
         for (size_t i = 0; i < line.size();) {
             std::string name;
             size_t end = 0;
             if (iconTokenAt(line, i, name, end)) {
                 const int icon = iconTexture(name);
-                emitTexTri(list, icon, pen, baseline, 0, 1, pen + size, baseline, 1, 1, pen + size, baseline + size, 1, 0);
-                emitTexTri(list, icon, pen, baseline, 0, 1, pen + size, baseline + size, 1, 0, pen, baseline + size, 0, 0);
+                if (!clip || (pen >= left && pen + size <= right)) {
+                    emitTexTri(list, icon, pen, baseline, 0, 1, pen + size, baseline, 1, 1, pen + size, baseline + size, 1, 0);
+                    emitTexTri(list, icon, pen, baseline, 0, 1, pen + size, baseline + size, 1, 0, pen, baseline + size, 0, 0);
+                }
                 pen += size;
                 i = end;
                 continue;
             }
             const unsigned char ch = (unsigned char)line[i++];
-            const auto it = g_font.glyphs.find((int)ch);
-            if (it == g_font.glyphs.end()) continue;
+            const auto it = font->glyphs.find((int)ch);
+            if (it == font->glyphs.end()) continue;
             const HostGlyph& g = it->second;
-            const float gx = pen + g.bx * size;
-            const float gy = baseline + g.yo * size;
-            const float gw = g.w * size;
-            const float gh = g.h * size;
-            emitTexTri(list, g_font.tex, gx, gy, g.u0, g.v1, gx + gw, gy, g.u1, g.v1, gx + gw, gy + gh, g.u1, g.v0);
-            emitTexTri(list, g_font.tex, gx, gy, g.u0, g.v1, gx + gw, gy + gh, g.u1, g.v0, gx, gy + gh, g.u0, g.v0);
+            float gx0 = pen + g.bx * size, gx1 = gx0 + g.w * size;
+            float u0 = g.u0, u1 = g.u1;
             pen += g.adv * size;
+            if (clip) {
+                if (gx1 <= left || gx0 >= right) continue;
+                const float width = gx1 - gx0;
+                if (gx0 < left) {
+                    u0 += (u1 - u0) * (left - gx0) / width;
+                    gx0 = left;
+                }
+                if (gx1 > right) {
+                    u1 = g.u0 + (g.u1 - g.u0) * (right - (gx1 - width)) / width;
+                    gx1 = right;
+                }
+            }
+            const float gy0 = baseline + g.yo * size;
+            const float gy1 = gy0 + g.h * size;
+            g_emittingGlyphs = true;
+            emitTexTri(list, font->tex, gx0, gy0, u0, g.v1, gx1, gy0, u1, g.v1, gx1, gy1, u1, g.v0);
+            emitTexTri(list, font->tex, gx0, gy0, u0, g.v1, gx1, gy1, u1, g.v0, gx0, gy1, u0, g.v0);
+            g_emittingGlyphs = false;
         }
     }
-    a_thread->PushFloat(size);
+    if (info) {
+        info->Set(machine, "left", gmVariable(infoLeft));
+        info->Set(machine, "right", gmVariable(infoRight));
+        info->Set(machine, "top", gmVariable(std::max(y, y + size)));
+        info->Set(machine, "bottom", gmVariable(std::min(y, y - (nlines - 1) * lineH - 0.1f * size)));
+        info->Set(machine, "numLines", gmVariable(nlines));
+    }
+    a_thread->PushFloat(lineH * nlines);
     return GM_OK;
 }
 
@@ -17524,6 +17664,20 @@ int GM_CDECL gm_videoGetTextureMemFree(gmThread* thread) {
 // cached for reuse, so their heap charges remain until an explicit unload.
 int GM_CDECL gm_videoPurgeUnusedTexturesDelayed(gmThread*) { return GM_OK; }
 
+// GM_TEXTURE_getSubTexture returns the texture's own palette object (texture+0x4c), the same
+// object on every call; COLOURSCHEME_SetGeneratedPaletteColour fills it and setTextureSubImg applies it.
+int GM_CDECL gm_textureGetSubTexture(gmThread* a_thread) {
+    auto* self = thisTable(a_thread);
+    if (!self) { a_thread->PushNull(); return GM_OK; }
+    gmMachine* machine = a_thread->GetMachine();
+    const gmVariable existing = self->Get(machine, "_hostSubTexture");
+    if (existing.m_type == GM_TABLE) { a_thread->PushTable((gmTableObject*)GM_MOBJECT(machine, existing.m_value.m_ref)); return GM_OK; }
+    gmTableObject* palette = machine->AllocTableObject();
+    self->Set(machine, "_hostSubTexture", gmVariable(palette));
+    a_thread->PushTable(palette);
+    return GM_OK;
+}
+
 int GM_CDECL gm_getTexture(gmThread* a_thread) {
     gmMachine* machine = a_thread->GetMachine();
     gmTableObject* texture = machine->AllocTableObject();
@@ -17543,6 +17697,7 @@ int GM_CDECL gm_getTexture(gmThread* a_thread) {
         bindMethod(machine, texture, "getDimensions", gm_getDimensions);
         bindMethod(machine, texture, "getTextureExt", gm_animTextureExt);
         bindMethod(machine, texture, "getResizeFactor", gm_textureResizeFactor);
+        bindMethod(machine, texture, "getSubTexture", gm_textureGetSubTexture);
         a_thread->PushTable(texture);
         return GM_OK;
     }
@@ -17559,6 +17714,7 @@ int GM_CDECL gm_getTexture(gmThread* a_thread) {
     bindMethod(machine, texture, "getDimensions", gm_getDimensions);
     bindMethod(machine, texture, "getTextureExt", gm_animTextureExt);
     bindMethod(machine, texture, "getResizeFactor", gm_textureResizeFactor);
+    bindMethod(machine, texture, "getSubTexture", gm_textureGetSubTexture);
     a_thread->PushTable(texture);
     return GM_OK;
 }
@@ -33162,6 +33318,7 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     int screenW = requestedW;
     int screenH = requestedH;
     // Fullscreen is borderless at the display's own resolution; a chosen display also

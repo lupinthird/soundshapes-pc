@@ -477,14 +477,14 @@ void Draw::addDepthClear() {
 
 void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
                         float distLo, float distHi, const DrawSelection& selection, const DrawWorld& world,
-                        const DrawDepth& depth, const DrawProgram& program) {
+                        const DrawDepth& depth, const DrawProgram& program, const DrawStencil& stencil) {
     if (verts.empty()) return;
     auto sameBatch = [](const DrawCmd& c, float l, float r, float b, float t, float d0, float d1) {
         return c.left == l && c.right == r && c.bottom == b && c.top == t && c.distLo == d0 && c.distHi == d1;
     };
     if (!cmds_.empty() && cmds_.back().type == DrawCmd::Triangles && cmds_.back().texture == texture &&
         cmds_.back().selection == selection && cmds_.back().world == world && cmds_.back().depth == depth &&
-        cmds_.back().program == program && sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
+        cmds_.back().program == program && cmds_.back().stencil == stencil && sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
         cmds_.back().verts.insert(cmds_.back().verts.end(), verts.begin(), verts.end());
         return;
     }
@@ -501,6 +501,7 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     c.world = world;
     c.depth = depth;
     c.program = program;
+    c.stencil = stencil;
     c.verts = verts;
     cmds_.push_back(std::move(c));
 }
@@ -543,7 +544,10 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     const DepthRange depthRange{-2.0f / (zMax - zMin), 1.0f + 2.0f * zMin / (zMax - zMin)};
     glDepthMask(GL_TRUE);
     glClearDepth(1.0);
-    glClear(GL_DEPTH_BUFFER_BIT);
+    glStencilMask(0xff);
+    glClearStencil(0);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glDisable(GL_STENCIL_TEST);
     pUseProgram(program_);
     setViewWorldProjection(locViewWorldProjection_, left, right, bottom, top, {});
     pUniform1i(locSampler_, 0);
@@ -558,6 +562,25 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glDepthFunc(depth.test ? (depth.strict ? GL_LESS : GL_LEQUAL) : GL_ALWAYS);
         glDepthMask(depth.write ? GL_TRUE : GL_FALSE);
     };
+    // VIDEOPARAMS_* index -> GL enum (ELF table 0x36b3a4).
+    auto stencilEnum = [](int index) -> GLenum {
+        static const GLenum table[] = {GL_KEEP, GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT,
+                                       GL_NEVER, GL_LESS, GL_LEQUAL, GL_GREATER, GL_GEQUAL, GL_EQUAL,
+                                       GL_NOTEQUAL, GL_ALWAYS};
+        return index >= 0 && index < (int)(sizeof(table) / sizeof(table[0])) ? table[index] : GL_KEEP;
+    };
+    auto applyStencil = [&](const DrawStencil& stencil) {
+        const GLboolean colour = stencil.colourWrite ? GL_TRUE : GL_FALSE;
+        glColorMask(colour, colour, colour, colour);
+        if (!stencil.enabled) {
+            glDisable(GL_STENCIL_TEST);
+            return;
+        }
+        glEnable(GL_STENCIL_TEST);
+        glStencilMask(0xff);
+        glStencilFunc(stencilEnum(stencil.func), stencil.ref & 0xff, (GLuint)(stencil.mask & 0xff));
+        glStencilOp(stencilEnum(stencil.sfail), stencilEnum(stencil.zfail), stencilEnum(stencil.zpass));
+    };
     for (auto& cmd : cmds_) {
         if (cmd.type == DrawCmd::ClearDepth) {
             glDepthMask(GL_TRUE);
@@ -570,7 +593,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             // The depth test is on with func ALWAYS; colour, depth and stencil writes follow
             // the flags (0x30a1fc, 0x30a144, 0x30a02c). The blend program's fragment record
             // enables SRC_ALPHA, ONE_MINUS_SRC_ALPHA for colour and alpha (ELF 0x54958); the
-            // opaque one disables blending. The host has no stencil buffer, so bit 4 has no effect.
+            // opaque one disables blending. 
             const int flags = cmd.clearFlags;
             pUseProgram(clearScreen_);
             pUniform4f(locClearColour_, cmd.r, cmd.g, cmd.b, cmd.a);
@@ -579,6 +602,15 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             glDepthMask((flags & DepthSurface) ? GL_TRUE : GL_FALSE);
             const GLboolean colour = (flags & ColourSurface) ? GL_TRUE : GL_FALSE;
             glColorMask(colour, colour, colour, colour);
+            // The stencil bit writes ALWAYS/REPLACE with reference 0 (record 0x36b3e0).
+            if (flags & StencilSurface) {
+                glEnable(GL_STENCIL_TEST);
+                glStencilMask(0xff);
+                glStencilFunc(GL_ALWAYS, 0, 0xff);
+                glStencilOp(GL_REPLACE, GL_REPLACE, GL_REPLACE);
+            } else {
+                glDisable(GL_STENCIL_TEST);
+            }
             if (flags & BlendSurface) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             else glDisable(GL_BLEND);
             DrawVert v[3];
@@ -617,6 +649,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             }
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             applyDepth(cmd.depth);
+            applyStencil(cmd.stencil);
             pBindBuf(GL_ARRAY_BUFFER, vbo_);
             pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(),
                         GL_STREAM_DRAW);
@@ -645,6 +678,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             }
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             applyDepth(cmd.depth);
+            applyStencil(cmd.stencil);
             pBindBuf(GL_ARRAY_BUFFER, vbo_);
             pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(),
                         GL_STREAM_DRAW);
@@ -660,6 +694,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             setViewWorldProjection(locPlayerGetVWP_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world, depthRange);
             pUniform3f(locPlayerGetPulse_, cmd.program.pulsePerc, cmd.program.pulseDir, cmd.program.z);
             applyDepth(cmd.depth);
+            applyStencil(cmd.stencil);
             pBindBuf(GL_ARRAY_BUFFER, vbo_);
             pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(),
                         GL_STREAM_DRAW);
@@ -670,6 +705,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         setViewWorldProjection(locViewWorldProjection_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world,
                                depthRange);
         applyDepth(cmd.depth);
+        applyStencil(cmd.stencil);
         pUniform4f(locSelection_, cmd.selection.r, cmd.selection.g, cmd.selection.b, cmd.selection.pulse);
         pUniform4f(locSelectionState_, cmd.selection.alpha, cmd.selection.enabled ? 1 : 0,
                    cmd.selection.palette4 ? 1 : 0, 0);
@@ -685,6 +721,8 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
     }
     cmds_.clear();
+    glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     if (capture) {

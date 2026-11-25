@@ -253,6 +253,16 @@ previously emitted untextured white quads; the `beck-people` fixture checks them
 A single ground polygon only represents a one-solid-shape body: compound bodies
 (ThePeoplePillGround's two end circles and box) must use the exact per-shape
 geometry, or the player falls through every shape except the first.
+Draw-list stencil state belongs to the attribute block: `push/popAttributes` and
+list `clear` restore it, and colour-masked stencil writes still update the buffer.
+CommunityScreen relies on it to hide the title screen's "Home" tab.
+`print` takes `x[,y[,z]]` or `left,right,y,z` (a horizontal box), steps lines by
+1.13×size, breaks on `^`/`\n`, and returns the text height. Fonts are the archive's
+distance-field atlases with bottom-up V, not FreeType. Font and distance-texture
+render attributes share one stacked (lo, hi) pair, defaulting to (0.35, 0.5); only
+`setDistanceTextureRenderAttributes` marks ordinary textures as distance fields.
+`Texture.getSubTexture()` returns that texture's single palette object; gears
+otherwise draw raw key colours.
 FSA frames can also contain embedded PNGs. Decode their actual pixels/transparency
 and preserve their IHDR dimensions without BCI width/height normalization;
 otherwise Craig2 PCs become placeholders with double-width collision boxes.
