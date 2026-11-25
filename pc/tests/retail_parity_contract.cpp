@@ -28,6 +28,11 @@ int fixtureFrame = 0;
 bool rollPlaced = false;
 bool flamesCaptured = false;
 int flamesArrived = 0;
+int smokestackChecks = 0;
+float smokestackDrift = -1;
+int cannonCount = 0, cannonBulletsCreated = 0, cannonMaxLive = 0, cannonReclaims = 0, cannonFrames = 0, cannonExplosions = 0;
+int cannonLiveAway = -1, cannonLiveAfterReturn = 0;
+int bassPatrols = -1;
 float rollBeforeSeam = 0, rollAfterSeam = 0;
 int rollAfterFrames = 0;
 int targetID = 0;
@@ -944,8 +949,168 @@ void stepFixture() {
             if (elapsed - flamesArrived == 10) {
                 captureParityFrame();
                 flamesCaptured = true;
+                injectKey(SDL_SCANCODE_TAB);
+            }
+        } else if (flamesCaptured && !g_screenBrowser.active) {
+            // The static smokestack (HappyAfricaMGuitarGoomba, setMass(0)) must stay where it was saved.
+            static gmTableObject* stack = nullptr;
+            static int liveFrames = 0;
+            if (!stack) {
+                float best = 1e9f;
+                auto* all = entityAllTable(&machine);
+                for (int i = 0; all && i < all->Count(); ++i) {
+                    const gmVariable entry = all->Get(i);
+                    if (entry.m_type != GM_TABLE) continue;
+                    auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+                    const gmVariable type = entity->Get(&machine, "_hostProc");
+                    auto* data = tableField(machine, entity, "configureData");
+                    if (type.m_type != GM_STRING || !data ||
+                        std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                                    "Platformer_EntityPacks_HappyAfricaMGuitarGoomba")) continue;
+                    const float d = std::hypot(fieldFloat(data, &machine, "posX", 0) - 128.0f,
+                                               fieldFloat(data, &machine, "posY", 0) - 10.0f);
+                    if (d < best) { best = d; stack = entity; }
+                }
+                if (!stack) return;
+                auto* data = tableField(machine, stack, "configureData");
+                const gmVariable pos[] = {gmVariable(fieldFloat(data, &machine, "posX", 0)),
+                                          gmVariable(fieldFloat(data, &machine, "posY", 0) + 3.0f)};
+                const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+                callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+                callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+                return;
+            }
+            if (++liveFrames < 60) return;
+            auto* data = tableField(machine, stack, "configureData");
+            auto* body = tableField(machine, stack, "mainpb");
+            if (data && body && smokestackDrift < 0) {
+                smokestackDrift = std::hypot(fieldFloat(body, &machine, "x", 0) - fieldFloat(data, &machine, "posX", 0),
+                                             fieldFloat(body, &machine, "y", 0) - fieldFloat(data, &machine, "posY", 0));
+                smokestackChecks = fieldFloat(stack, &machine, "_hostEnabled", 1) != 0;
             }
         }
+        return;
+    }
+    if (fixture == "beck-chasebass") {
+        // beckCities: UID 1244 starts overlapping a building at screen (5,0)'s left edge and must
+        // separate, travel and turn at the screen wall; UID 671 on (3,0) must keep patrolling.
+        static int start = 0;
+        if (!start) start = fixtureFrame;
+        const int elapsed = fixtureFrame - start;
+        const int visit = elapsed / 900, screens[] = {5, 3};
+        if (visit < 2 && elapsed % 900 == 0) {
+            const float w = 39.0365f;
+            const gmVariable pos[] = {gmVariable(screens[visit] * w + 2.0f), gmVariable(12.0f)};
+            const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+        }
+        machine.ExecuteString(R"(local m=GameSystem.getProcess("Platformer_Main"); m.player.invincible=true;
+            if (!?__ss_bass) { global __ss_bass={}; }
+            foreach(e in __ss_all) {
+                if (e._hostProc!="Platformer_EntityPacks_HappyAfricaChaseBass" || !?e.mainpb || !e.isEnabled()) { continue; }
+                local uid=e.configureData.uid; local x=e.mainpb.getPos().x; local r=__ss_bass[uid];
+                if (!?r) { r={minX=x,maxX=x,flips=0,dir=e.dirSign,frames=0}; __ss_bass[uid]=r; }
+                if (x<r.minX) { r.minX=x; } if (x>r.maxX) { r.maxX=x; }
+                if (e.dirSign!=r.dir) { r.flips+=1; r.dir=e.dirSign; }
+                r.frames+=1;
+            })", nullptr, true, "bass.gm");
+        if (std::getenv("SS_BASS_TRACE") && elapsed % 60 == 0) {
+            machine.ExecuteString(R"(foreach(uid,r in __ss_bass) { GameSystem.trace("BASS uid=",uid," min=",r.minX," max=",r.maxX," flips=",r.flips," frames=",r.frames); })", nullptr, true, "bass.gm");
+            dumpLog(machine);
+        }
+        if (elapsed == 1799) {
+            machine.ExecuteString(R"(local ok=0; foreach(uid in {1244,671}) { local r=__ss_bass[uid];
+                if (?r && r.maxX-r.minX>4 && r.flips>=2) { ok+=1; }
+                else if (?r) { GameSystem.trace("BASS FAIL uid=",uid," min=",r.minX," max=",r.maxX," flips=",r.flips); } }
+                global __ss_bassOK=ok;)", nullptr, true, "bass.gm");
+            dumpLog(machine);
+            bassPatrols = (int)fieldFloat(machine.GetGlobals(), &machine, "__ss_bassOK", 0);
+        }
+        return;
+    }
+    if (fixture == "pixeljam-cannons") {
+        // pixeljam3 screen (4,-1): a column of five BlockCannons firing into ground.
+        static bool placed = false;
+        static float startX = 0, startY = 0;
+        static std::map<gmTableObject*, bool> lastUsed;
+        if (!placed) {
+            startX = fieldFloat(playerBody, &machine, "x", 0);
+            startY = fieldFloat(playerBody, &machine, "y", 0);
+            const gmVariable pos[] = {gmVariable(158.25f), gmVariable(-15.0f)};
+            const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+            placed = true;
+            return;
+        }
+        ++cannonFrames;
+        // Leave the cannons' screen and come back: Main disables their screen
+        // and destroys its bullets, so none may persist or be fired meanwhile.
+        constexpr int leaveFrame = 800, returnFrame = 1000;
+        if (cannonFrames == leaveFrame || cannonFrames == returnFrame) {
+            const bool leaving = cannonFrames == leaveFrame;
+            const gmVariable pos[] = {gmVariable(leaving ? startX : 158.25f), gmVariable(leaving ? startY : -15.0f)};
+            const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+        }
+        int cannons = 0, created = 0, live = 0, liveHome = 0;
+        auto* all = entityAllTable(&machine);
+        std::vector<gmTableObject*> seen;
+        for (int i = 0; all && i < all->Count(); ++i) {
+            const gmVariable entry = all->Get(i);
+            if (entry.m_type != GM_TABLE) continue;
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+            const gmVariable type = entity->Get(&machine, "_hostProc");
+            if (type.m_type != GM_STRING ||
+                std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                            "Platformer_EntityPacks_BlockCannon")) continue;
+            auto* cache = tableField(machine, entity, "bulletCache");
+            auto* list = cache ? tableField(machine, cache, "elist") : nullptr;
+            if (!list || std::find(seen.begin(), seen.end(), cache) != seen.end()) continue;
+            seen.push_back(cache);
+            ++cannons;
+            for (int b = 0; b < 4096; ++b) {
+                const gmVariable bullet = list->Get(b);
+                if (bullet.m_type != GM_TABLE) break;
+                auto* bt = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, bullet.m_value.m_ref));
+                if (!bt) continue;
+                ++created;
+                const bool used = fieldFloat(bt, &machine, "bulletCache_used", 0) != 0;
+                live += used;
+                liveHome += used && fieldFloat(bt, &machine, "sx", 0) == 4 && fieldFloat(bt, &machine, "sy", 0) == -1;
+                static std::map<gmTableObject*, bool> exploding;
+                gmVariable state(GM_NULL, 0);
+                const gmVariable machineState = bt->Get(&machine, "state");
+                if (used && machineState.m_type == GM_TABLE)
+                    callMethod(machine, machineState, "getState", nullptr, 0, &state);
+                const bool explodingNow = used && state.m_type == GM_INT &&
+                    state.m_value.m_int == (int)fieldFloat(bt, &machine, "EXPLODE_STATEID", -1);
+                if (explodingNow && !exploding[bt]) ++cannonExplosions;
+                exploding[bt] = explodingNow;
+                auto old = lastUsed.find(bt);
+                if (old != lastUsed.end() && old->second && !used) ++cannonReclaims;
+                lastUsed[bt] = used;
+            }
+        }
+        if (cannonFrames > leaveFrame + 10 && cannonFrames <= returnFrame) {
+            cannonLiveAway = std::max(cannonLiveAway, liveHome);
+            // Respawning would return the player to the cannons' screen.
+            const gmVariable mainVar = levelMain(&machine);
+            if (mainVar.m_type == GM_TABLE) {
+                auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+                if (screenField(main, &machine, "currentScreenX") == 4 &&
+                    screenField(main, &machine, "currentScreenY") == -1) cannonLiveAway = 99;
+            }
+        }
+        if (cannonFrames > returnFrame + 10) cannonLiveAfterReturn = std::max(cannonLiveAfterReturn, liveHome);
+        cannonCount = std::max(cannonCount, cannons);
+        cannonBulletsCreated = std::max(cannonBulletsCreated, created);
+        cannonMaxLive = std::max(cannonMaxLive, live);
+        if (std::getenv("SS_CANNON_TRACE") && cannonFrames % 60 == 0)
+            std::fprintf(stderr, "frame=%d cannons=%d created=%d live=%d home=%d reclaims=%d explosions=%d\n",
+                         cannonFrames, cannons, created, live, liveHome, cannonReclaims, cannonExplosions);
         return;
     }
     if (fixture == "beck-expander") {
@@ -2138,12 +2303,13 @@ int main(int argc, char** argv) {
         fixture != "fireflies" && fixture != "spiral-art" && fixture != "spiral-fountain" && fixture != "spiral-bulb" && fixture != "spiral-bulb-contact" && fixture != "spiral-browser" &&
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
-        fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames") return 1;
+        fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames" &&
+        fixture != "pixeljam-cannons" && fixture != "beck-chasebass") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames") ? "beckCities" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2151,7 +2317,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "320" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "beck-chasebass" ? "2050" : "1000",
                                      "--save-dir", directory};
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
@@ -2254,8 +2420,22 @@ int main(int argc, char** argv) {
             !spiralFountainSurvived;
     }
     if (fixture == "beck-flames") {
-        std::fprintf(stderr, "beckCities flames: captured=%d\n", flamesCaptured);
-        return result || g_scriptExceptions || !flamesCaptured;
+        std::fprintf(stderr, "beckCities flames: captured=%d smokestack active=%d drift=%.4f\n", flamesCaptured,
+                     smokestackChecks, smokestackDrift);
+        return result || g_scriptExceptions || !flamesCaptured || !smokestackChecks ||
+            smokestackDrift < 0 || smokestackDrift > 0.001f;
+    }
+    if (fixture == "beck-chasebass") {
+        std::fprintf(stderr, "beckCities chase bass: patrolling=%d of 2\n", bassPatrols);
+        return result || g_scriptExceptions || bassPatrols != 2;
+    }
+    if (fixture == "pixeljam-cannons") {
+        std::fprintf(stderr, "pixeljam3 cannons: cannons=%d created=%d maxLive=%d reclaims=%d explosions=%d "
+                     "liveAway=%d liveAfterReturn=%d frames=%d\n", cannonCount, cannonBulletsCreated, cannonMaxLive,
+                     cannonReclaims, cannonExplosions, cannonLiveAway, cannonLiveAfterReturn, cannonFrames);
+        // Sensor bullets explode on ground and are reclaimed rather than accumulating in flight.
+        return result || g_scriptExceptions || cannonCount < 5 || cannonReclaims < cannonCount || cannonExplosions < 1 ||
+            cannonMaxLive > cannonCount * 3 || cannonLiveAway != 0 || cannonLiveAfterReturn < 1;
     }
     if (fixture == "rolling") {
         std::fprintf(stderr, "campaignTutorial rolling seam: placed=%d before=%.6f after=%.6f frames=%d\n",
