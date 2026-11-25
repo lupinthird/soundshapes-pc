@@ -176,6 +176,9 @@ the source matrix.
 working empty iterators. Share exact geometry with `Physics.raycastOne`,
 `PhysicsData.raycast` and body raycasts; scoped queries must not hit another
 entity. Preserve sensor/start-inside flags, category filters and body exclusions.
+World raycasts cull through `geometryCandidates` using the ray's bounds, keeping
+registry order. Player.gm raycasts every walk direction while input is held, so a
+full-registry scan dropped the framerate whenever the stick was held.
 The menu checks real player adhesion to an original Craig plant and configures
 the original lift computer beneath a ceiling, checking the computed stream length.
 Collision info must implement `isShapeColliding` and `isBodyCollidingWithShape`

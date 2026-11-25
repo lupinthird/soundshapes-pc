@@ -20872,8 +20872,19 @@ int raycastQuery(gmThread* a_thread, RaycastScope scope, RaycastResult resultKin
         if (!shapeIDs && hit.lambda <= 1) hits.push_back(hit);
     };
     gmTableObject* all = entityAllTable(machine);
-    const int entities = world ? (all ? all->Count() : 0) : 1;
-    for (int index = 0; index < entities; ++index) {
+    // Broadphase: only entities whose cached geometry bounds meet the ray's box
+    // can be hit; candidates stay in registry order so equal-lambda ties are kept.
+    std::vector<int> candidates;
+    if (!world) candidates.push_back(0);
+    else if (all) {
+        const HostBounds query{std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1)};
+        if (!std::isfinite(query[0]) || !std::isfinite(query[1]) || !std::isfinite(query[2]) ||
+            !std::isfinite(query[3]) || !geometryCandidates(machine, query, candidates)) {
+            candidates.resize(all->Count());
+            std::iota(candidates.begin(), candidates.end(), 0);
+        }
+    }
+    for (const int index : candidates) {
         if (!world) {
             gmTableObject* self = thisTable(a_thread);
             if (scope == RaycastScope::Body) trace(nullptr, nullptr, self);
