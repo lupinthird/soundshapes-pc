@@ -34,6 +34,9 @@ PFNGLGETPROGRAMINFOLOGPROC pGetProgramLog;
 PFNGLUSEPROGRAMPROC pUseProgram;
 PFNGLGETUNIFORMLOCATIONPROC pGetUniform;
 PFNGLUNIFORM4FPROC pUniform4f;
+PFNGLUNIFORM3FPROC pUniform3f;
+PFNGLUNIFORM2FPROC pUniform2f;
+PFNGLUNIFORM1FPROC pUniform1f;
 PFNGLUNIFORM1IPROC pUniform1i;
 PFNGLUNIFORMMATRIX4FVPROC pUniformMatrix4fv;
 PFNGLDELETESHADERPROC pDeleteShader;
@@ -52,6 +55,8 @@ bool loadGL() {
            load(pAttach, "glAttachShader") && load(pLink, "glLinkProgram") && load(pGetProgramiv, "glGetProgramiv") &&
            load(pGetProgramLog, "glGetProgramInfoLog") && load(pUseProgram, "glUseProgram") &&
            load(pGetUniform, "glGetUniformLocation") && load(pUniform4f, "glUniform4f") &&
+           load(pUniform3f, "glUniform3f") && load(pUniform2f, "glUniform2f") &&
+           load(pUniform1f, "glUniform1f") &&
            load(pUniform1i, "glUniform1i") && load(pUniformMatrix4fv, "glUniformMatrix4fv") &&
            load(pDeleteShader, "glDeleteShader");
 }
@@ -100,6 +105,126 @@ void main() {
     vColor = aColor;
     vUV = aUV;
 }
+)";
+
+// PlayerGet_v (EBOOT 0x419e88), transcribed from its RSX microcode. aPosition is the
+// attribute pair (aPos, aZ) and aDetail is aUV. The program writes object z = 0, so the
+// list depth arrives as uZ. vColor is the constant aColor (the list colour) per vertex.
+// LG2/EX2 powers give 0 at 0, and the 0.3 power of sin(pi*y) restores its sign.
+const char* kPlayerGetVert = R"(#version 330 core
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec4 aColor;
+layout(location=2) in vec2 aUV;
+layout(location=3) in float aZ;
+uniform mat4 aViewWorldProjection;
+uniform vec3 uPulse; // pulsePerc, pulseDir, list depth
+out vec4 vColor;
+out vec2 vUV;
+float ex2lg2(float x, float e) { return x > 0.0 ? exp2(e * log2(x)) : 0.0; }
+void main() {
+    float pp = uPulse.x;
+    float a = 0.061 + 0.20333333 * aUV.y;
+    float c = 0.61 * aUV.x + 0.61;
+    float b = uPulse.y > 0.0 ? c * ex2lg2(pp, 7.3) : a + c;
+    float r = aPos.y * a * pp + b;
+    float s = sin(3.14159274 * aPos.y);
+    float sp = ex2lg2(abs(s), 0.3);
+    if (s < 0.0) sp = -sp;
+    float side = aZ * pp * sp;
+    float theta = 6.28318548 * pp;
+    vec2 p = r * vec2(cos(aPos.x + theta), sin(aPos.x + theta)) +
+             0.915 * side * vec2(sin(aPos.x), -cos(aPos.x));
+    gl_Position = aViewWorldProjection * vec4(p, uPulse.z, 1.0);
+    vColor = aColor;
+    vUV = aUV;
+}
+)";
+
+const char* kPaletteOverlayVert = R"(#version 330 core
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec4 aColor;
+layout(location=2) in vec2 aUV;
+layout(location=3) in float aZ;
+uniform mat4 aViewWorldProjection;
+uniform vec2 uFrontScale;
+uniform float uZ;
+out vec2 vBackUV;
+out vec2 vFrontUV;
+void main() {
+    gl_Position = aViewWorldProjection * vec4(aPos, uZ, 1.0);
+    vBackUV = aUV;
+    vFrontUV = aUV * uFrontScale;
+}
+)";
+
+const char* kPaletteOverlayFrag = R"(#version 330 core
+in vec2 vBackUV;
+in vec2 vFrontUV;
+uniform sampler2D uBack;
+uniform sampler2D uFront;
+uniform sampler2D uBackPalette;
+uniform sampler2D uFrontPalette;
+uniform float uBackWidth;
+out vec4 frag;
+int indexAt(sampler2D image, vec2 uv, int x) {
+    ivec2 size = textureSize(image, 0);
+    ivec2 pos = clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - ivec2(1));
+    int byteValue = int(floor(texelFetch(image, pos, 0).a * 255.0 + 0.5));
+    return (x & 1) != 0 ? (byteValue >> 4) : (byteValue & 15);
+}
+void main() {
+    int x = int(vBackUV.x * uBackWidth);
+    vec4 back = texelFetch(uBackPalette, ivec2(indexAt(uBack, vBackUV, x), 0), 0);
+    vec4 front = texelFetch(uFrontPalette, ivec2(indexAt(uFront, vFrontUV, x), 0), 0);
+    if (back.a == 0.0 && front.a == 0.0) discard;
+    frag = vec4(back.rgb + front.a * (front.rgb - back.rgb), back.a);
+}
+)";
+
+const char* kPalette4bTransFrag = R"(#version 330 core
+in vec4 vColor;
+in vec2 vUV;
+uniform sampler2D uIndex;
+uniform sampler2D uPalette;
+uniform float uIndexWidth;
+uniform vec4 uSelection;
+uniform vec4 uSelectionState;
+out vec4 frag;
+void main() {
+    int byteValue = int(floor(texture(uIndex, vUV).a * 255.0 + 0.5));
+    int x = int(vUV.x * uIndexWidth);
+    int index = (x & 1) != 0 ? (byteValue >> 4) : (byteValue & 15);
+    if (index == 0) discard;
+    vec4 colour = texelFetch(uPalette, ivec2(index, 0), 0);
+    if (uSelectionState.y != 0.0) {
+        float alpha = colour.a * uSelectionState.x;
+        vec3 rgb = mix(colour.rgb, uSelection.rgb, uSelection.a);
+        if (uSelectionState.z != 0.0) rgb = mix(uSelection.rgb, rgb, uSelectionState.x);
+        frag = vec4(rgb, alpha);
+    } else {
+        frag = colour;
+    }
+}
+)";
+
+// ClearScreen_v (EBOOT 0x41cc48): o0 = (aPosition.xyz, 1) in clip space, colour = the
+// aColor uniform (c467, the list colour). ClearScreen_f and ClearScreenBlend_f share one
+// fragment program (0x42cb78) that outputs that colour unmodified.
+const char* kClearScreenVert = R"(#version 330 core
+layout(location=0) in vec2 aPos;
+layout(location=3) in float aZ;
+uniform vec4 aColor;
+out vec4 vColor;
+void main() {
+    gl_Position = vec4(aPos, aZ, 1.0);
+    vColor = aColor;
+}
+)";
+
+const char* kClearScreenFrag = R"(#version 330 core
+in vec4 vColor;
+out vec4 frag;
+void main() { frag = vColor; }
 )";
 
 const char* kFrag = R"(#version 330 core
@@ -163,8 +288,64 @@ bool Draw::init(void* sdlWindow) {
     int ok = 0;
     pGetProgramiv(program_, GL_LINK_STATUS, &ok);
     if (!ok) return false;
+    unsigned pvs = compile(GL_VERTEX_SHADER, kPlayerGetVert);
+    playerGet_ = pCreateProgram();
+    pAttach(playerGet_, pvs);
+    pAttach(playerGet_, fs);
+    pLink(playerGet_);
+    pGetProgramiv(playerGet_, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    unsigned ovs = compile(GL_VERTEX_SHADER, kPaletteOverlayVert);
+    unsigned ofs = compile(GL_FRAGMENT_SHADER, kPaletteOverlayFrag);
+    paletteOverlay_ = pCreateProgram();
+    pAttach(paletteOverlay_, ovs);
+    pAttach(paletteOverlay_, ofs);
+    pLink(paletteOverlay_);
+    pGetProgramiv(paletteOverlay_, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    unsigned p4fs = compile(GL_FRAGMENT_SHADER, kPalette4bTransFrag);
+    palette4bTrans_ = pCreateProgram();
+    pAttach(palette4bTrans_, vs);
+    pAttach(palette4bTrans_, p4fs);
+    pLink(palette4bTrans_);
+    pGetProgramiv(palette4bTrans_, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    unsigned cvs = compile(GL_VERTEX_SHADER, kClearScreenVert);
+    unsigned cfs = compile(GL_FRAGMENT_SHADER, kClearScreenFrag);
+    clearScreen_ = pCreateProgram();
+    pAttach(clearScreen_, cvs);
+    pAttach(clearScreen_, cfs);
+    pLink(clearScreen_);
+    pGetProgramiv(clearScreen_, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    locClearColour_ = pGetUniform(clearScreen_, "aColor");
     pDeleteShader(vs);
+    pDeleteShader(pvs);
     pDeleteShader(fs);
+    pDeleteShader(ovs);
+    pDeleteShader(ofs);
+    pDeleteShader(p4fs);
+    pDeleteShader(cvs);
+    pDeleteShader(cfs);
+    locPlayerGetVWP_ = pGetUniform(playerGet_, "aViewWorldProjection");
+    locPlayerGetPulse_ = pGetUniform(playerGet_, "uPulse");
+    locPaletteOverlayVWP_ = pGetUniform(paletteOverlay_, "aViewWorldProjection");
+    locPaletteOverlaySize_ = pGetUniform(paletteOverlay_, "uFrontScale");
+    locPaletteOverlayWidth_ = pGetUniform(paletteOverlay_, "uBackWidth");
+    locPaletteOverlayZ_ = pGetUniform(paletteOverlay_, "uZ");
+    locPaletteOverlayBack_ = pGetUniform(paletteOverlay_, "uBack");
+    locPaletteOverlayFront_ = pGetUniform(paletteOverlay_, "uFront");
+    locPaletteOverlayBackPalette_ = pGetUniform(paletteOverlay_, "uBackPalette");
+    locPaletteOverlayFrontPalette_ = pGetUniform(paletteOverlay_, "uFrontPalette");
+    locPalette4bTransVWP_ = pGetUniform(palette4bTrans_, "aViewWorldProjection");
+    locPalette4bTransIndex_ = pGetUniform(palette4bTrans_, "uIndex");
+    locPalette4bTransPalette_ = pGetUniform(palette4bTrans_, "uPalette");
+    locPalette4bTransWidth_ = pGetUniform(palette4bTrans_, "uIndexWidth");
+    locPalette4bTransSelection_ = pGetUniform(palette4bTrans_, "uSelection");
+    locPalette4bTransSelectionState_ = pGetUniform(palette4bTrans_, "uSelectionState");
+    pUseProgram(playerGet_);
+    pUniform1i(pGetUniform(playerGet_, "uTextured"), 0);
+    pUniform4f(pGetUniform(playerGet_, "uSelectionState"), 1, 0, 0, 0);
     locViewWorldProjection_ = pGetUniform(program_, "aViewWorldProjection");
     locSampler_ = pGetUniform(program_, "uTex");
     locTextured_ = pGetUniform(program_, "uTextured");
@@ -229,6 +410,20 @@ int Draw::upload(const uint8_t* rgba, int w, int h) {
     return (int)textures_.size() - 1;
 }
 
+int Draw::uploadRaw(const uint8_t* rgba, int w, int h) {
+    if (!ready_ || !rgba || w <= 0 || h <= 0) return 0;
+    unsigned tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    textures_.push_back(tex);
+    return (int)textures_.size() - 1;
+}
+
 void Draw::replace(int id, const uint8_t* rgba, int w, int h) {
     if (!ready_ || !rgba || w <= 0 || h <= 0) return;
     if (id <= 0 || id >= (int)textures_.size() || !textures_[id]) return;
@@ -263,9 +458,10 @@ bool Draw::capture(std::vector<uint8_t>& pixels, int& width, int& height) {
     return !pixels.empty();
 }
 
-void Draw::addClear(float r, float g, float b, float a) {
+void Draw::addClear(float r, float g, float b, float a, int flags) {
     DrawCmd c;
     c.type = DrawCmd::Clear;
+    c.clearFlags = flags;
     c.r = r;
     c.g = g;
     c.b = b;
@@ -281,14 +477,14 @@ void Draw::addDepthClear() {
 
 void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
                         float distLo, float distHi, const DrawSelection& selection, const DrawWorld& world,
-                        const DrawDepth& depth) {
+                        const DrawDepth& depth, const DrawProgram& program) {
     if (verts.empty()) return;
     auto sameBatch = [](const DrawCmd& c, float l, float r, float b, float t, float d0, float d1) {
         return c.left == l && c.right == r && c.bottom == b && c.top == t && c.distLo == d0 && c.distHi == d1;
     };
     if (!cmds_.empty() && cmds_.back().type == DrawCmd::Triangles && cmds_.back().texture == texture &&
         cmds_.back().selection == selection && cmds_.back().world == world && cmds_.back().depth == depth &&
-        sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
+        cmds_.back().program == program && sameBatch(cmds_.back(), left, right, bottom, top, distLo, distHi)) {
         cmds_.back().verts.insert(cmds_.back().verts.end(), verts.begin(), verts.end());
         return;
     }
@@ -304,6 +500,7 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     c.selection = selection;
     c.world = world;
     c.depth = depth;
+    c.program = program;
     c.verts = verts;
     cmds_.push_back(std::move(c));
 }
@@ -327,13 +524,19 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     // Map this frame's z extent onto the depth range; larger z is nearer (LEQUAL passes).
     float zMin = 0, zMax = 0;
     bool anyZ = false;
-    for (const auto& cmd : cmds_)
-        for (const auto& v : cmd.verts) {
-            if (!std::isfinite(v.z)) continue;
-            zMin = anyZ ? std::min(zMin, v.z) : v.z;
-            zMax = anyZ ? std::max(zMax, v.z) : v.z;
-            anyZ = true;
-        }
+    auto extend = [&](float z) {
+        if (!std::isfinite(z)) return;
+        zMin = anyZ ? std::min(zMin, z) : z;
+        zMax = anyZ ? std::max(zMax, z) : z;
+        anyZ = true;
+    };
+    for (const auto& cmd : cmds_) {
+        if (cmd.type != DrawCmd::Triangles || cmd.verts.empty()) continue;
+        if (cmd.program.id == DrawProgram::PlayerGet || cmd.program.id == DrawProgram::Palette4bOverlay ||
+            cmd.program.id == DrawProgram::Palette4bTrans)
+            extend(cmd.program.z);
+        else for (const auto& v : cmd.verts) extend(v.z);
+    }
     const float margin = std::max(1.0f, (zMax - zMin) * 0.01f);
     zMin -= margin;
     zMax += margin;
@@ -352,7 +555,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         }
         // GL only writes depth while the test is enabled; ALWAYS keeps untested writes.
         glEnable(GL_DEPTH_TEST);
-        glDepthFunc(depth.test ? GL_LEQUAL : GL_ALWAYS);
+        glDepthFunc(depth.test ? (depth.strict ? GL_LESS : GL_LEQUAL) : GL_ALWAYS);
         glDepthMask(depth.write ? GL_TRUE : GL_FALSE);
     };
     for (auto& cmd : cmds_) {
@@ -362,32 +565,108 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             continue;
         }
         if (cmd.type == DrawCmd::Clear) {
-            pUniform4f(locSelectionState_, 1, 0, 0, 0);
-            if (cmd.a >= 0.999f) {
-                glClearColor(cmd.r, cmd.g, cmd.b, 1.f);
-                glDepthMask(GL_TRUE);
-                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            } else {
-                applyDepth({});
-                setViewWorldProjection(locViewWorldProjection_, -1.f, 1.f, -1.f, 1.f, {});
-                pUniform1i(locTextured_, 0);
-                DrawVert v[6];
-                const float xy[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
-                for (int i = 0; i < 6; ++i) {
-                    v[i].x = xy[i * 2];
-                    v[i].y = xy[i * 2 + 1];
-                    v[i].r = cmd.r;
-                    v[i].g = cmd.g;
-                    v[i].b = cmd.b;
-                    v[i].a = cmd.a;
-                }
-                pBindBuf(GL_ARRAY_BUFFER, vbo_);
-                pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(v), v, GL_STREAM_DRAW);
-                glDrawArrays(GL_TRIANGLES, 0, 6);
+            // ELF 0x450b4 with ClearScreenShader (renderer+0x8118) or, for the blend bit,
+            // ClearScreenBlendShader (+0x811c): the triangle (-1,-1), (3,-1), (-1,3) at z 1.
+            // The depth test is on with func ALWAYS; colour, depth and stencil writes follow
+            // the flags (0x30a1fc, 0x30a144, 0x30a02c). The blend program's fragment record
+            // enables SRC_ALPHA, ONE_MINUS_SRC_ALPHA for colour and alpha (ELF 0x54958); the
+            // opaque one disables blending. The host has no stencil buffer, so bit 4 has no effect.
+            const int flags = cmd.clearFlags;
+            pUseProgram(clearScreen_);
+            pUniform4f(locClearColour_, cmd.r, cmd.g, cmd.b, cmd.a);
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_ALWAYS);
+            glDepthMask((flags & DepthSurface) ? GL_TRUE : GL_FALSE);
+            const GLboolean colour = (flags & ColourSurface) ? GL_TRUE : GL_FALSE;
+            glColorMask(colour, colour, colour, colour);
+            if (flags & BlendSurface) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            else glDisable(GL_BLEND);
+            DrawVert v[3];
+            const float xy[6] = {-1, -1, 3, -1, -1, 3};
+            for (int i = 0; i < 3; ++i) {
+                v[i].x = xy[i * 2];
+                v[i].y = xy[i * 2 + 1];
+                v[i].z = 1;
             }
+            pBindBuf(GL_ARRAY_BUFFER, vbo_);
+            pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)sizeof(v), v, GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            pUseProgram(program_);
+            continue;
+        }
+        if (cmd.program.id == DrawProgram::Palette4bOverlay) {
+            pUseProgram(paletteOverlay_);
+            setViewWorldProjection(locPaletteOverlayVWP_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world,
+                                   depthRange);
+            pUniform1i(locPaletteOverlayBack_, 0);
+            pUniform1i(locPaletteOverlayFront_, 1);
+            pUniform1i(locPaletteOverlayBackPalette_, 2);
+            pUniform1i(locPaletteOverlayFrontPalette_, 3);
+            pUniform1f(locPaletteOverlayWidth_, cmd.program.backWidth);
+            pUniform2f(locPaletteOverlaySize_, cmd.program.frontScaleX, cmd.program.frontScaleY);
+            pUniform1f(locPaletteOverlayZ_, cmd.program.z);
+            const int ids[] = {cmd.texture, cmd.program.frontIndex, cmd.program.backPalette,
+                               cmd.program.frontPalette};
+            for (int unit = 0; unit < 4; ++unit) {
+                glActiveTexture(GL_TEXTURE0 + unit);
+                const int id = ids[unit];
+                glBindTexture(GL_TEXTURE_2D, id > 0 && id < (int)textures_.size() ? textures_[id] : 0);
+            }
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            applyDepth(cmd.depth);
+            pBindBuf(GL_ARRAY_BUFFER, vbo_);
+            pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(),
+                        GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glActiveTexture(GL_TEXTURE0);
+            pUseProgram(program_);
+            continue;
+        }
+        if (cmd.program.id == DrawProgram::Palette4bTrans) {
+            pUseProgram(palette4bTrans_);
+            setViewWorldProjection(locPalette4bTransVWP_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world,
+                                   depthRange);
+            pUniform1i(locPalette4bTransIndex_, 0);
+            pUniform1i(locPalette4bTransPalette_, 1);
+            pUniform1f(locPalette4bTransWidth_, cmd.program.indexWidth);
+            pUniform4f(locPalette4bTransSelection_, cmd.selection.r, cmd.selection.g, cmd.selection.b,
+                       cmd.selection.pulse);
+            pUniform4f(locPalette4bTransSelectionState_, cmd.selection.alpha,
+                       cmd.selection.enabled ? 1 : 0, cmd.selection.palette4 ? 1 : 0, 0);
+            const int ids[] = {cmd.texture, cmd.program.palette};
+            for (int unit = 0; unit < 2; ++unit) {
+                glActiveTexture(GL_TEXTURE0 + unit);
+                const int id = ids[unit];
+                glBindTexture(GL_TEXTURE_2D, id > 0 && id < (int)textures_.size() ? textures_[id] : 0);
+            }
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            applyDepth(cmd.depth);
+            pBindBuf(GL_ARRAY_BUFFER, vbo_);
+            pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(),
+                        GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glActiveTexture(GL_TEXTURE0);
+            pUseProgram(program_);
             continue;
         }
         if (cmd.verts.empty()) continue;
+        if (cmd.program.id == DrawProgram::PlayerGet) {
+            pUseProgram(playerGet_);
+            setViewWorldProjection(locPlayerGetVWP_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world, depthRange);
+            pUniform3f(locPlayerGetPulse_, cmd.program.pulsePerc, cmd.program.pulseDir, cmd.program.z);
+            applyDepth(cmd.depth);
+            pBindBuf(GL_ARRAY_BUFFER, vbo_);
+            pBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(cmd.verts.size() * sizeof(DrawVert)), cmd.verts.data(),
+                        GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
+            pUseProgram(program_);
+            continue;
+        }
         setViewWorldProjection(locViewWorldProjection_, cmd.left, cmd.right, cmd.bottom, cmd.top, cmd.world,
                                depthRange);
         applyDepth(cmd.depth);

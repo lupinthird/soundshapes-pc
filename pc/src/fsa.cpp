@@ -271,6 +271,7 @@ FsaFile parseFsa(const uint8_t* data, size_t size) {
                 indexed = true;
             }
             if (indexed) {
+                frame.paletteBits = 4;
                 columnToRow(frame.index, frame.width, frame.height);
                 quarterTurnCW(frame.index, frame.width, frame.height);
                 mirrorX(frame.index, frame.width, frame.height);

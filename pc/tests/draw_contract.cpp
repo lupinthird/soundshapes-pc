@@ -80,6 +80,205 @@ bool editorSelectionContract() {
     return !entitySelection(machine, entity).enabled;
 }
 
+bool groundMembershipContract(gmMachine& machine) {
+    auto lists = std::move(g_drawLists);
+    g_drawLists = {};
+    Draw recorder;
+    Draw* previousDraw = g_draw;
+    g_draw = &recorder;
+    const gmVariable previousAll = machine.GetGlobals()->Get(&machine, "__ss_all");
+    const float previousX = g_camX, previousY = g_camY;
+    g_camX = g_camY = 0;
+    bool ok = machine.ExecuteString(R"GM(
+        global groundContractShell = {};
+        global groundContractBehavior = {
+            Entity = groundContractShell,
+            _hostProc = "Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData = { posX = 0, posY = 0, w = 4, h = 2 },
+            isGround = function() { return 1; }
+        };
+        groundContractShell._hostBehavior = groundContractBehavior;
+        global groundContractProp = {
+            _hostProc = "Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData = { posX = 0, posY = 0, w = 4, h = 2 },
+            isGround = function() { return 0; }
+        };
+    )GM") == 0;
+    auto table = [&](const char* name) {
+        const gmVariable value = machine.GetGlobals()->Get(&machine, name);
+        return value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref) : nullptr;
+    };
+    auto* shell = table("groundContractShell");
+    auto* behavior = table("groundContractBehavior");
+    auto* prop = table("groundContractProp");
+    auto* nativeOnly = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "groundContractNative", gmVariable(nativeOnly));
+    bindMethod(&machine, nativeOnly, "isGround", gm_entityIsGround);
+    if (shell) bindMethod(&machine, shell, "isGround", gm_entityIsGround);
+    bool member = false;
+    ok = ok && shell && behavior && prop &&
+        callEntityGroundMethod(machine, shell, member) == gmThread::KILLED && member &&
+        callEntityGroundMethod(machine, behavior, member) == gmThread::KILLED && member &&
+        callEntityGroundMethod(machine, prop, member) == gmThread::KILLED && !member &&
+        callEntityGroundMethod(machine, nativeOnly, member) == gmThread::KILLED && !member;
+    gmVariable wrapped(GM_NULL, 0);
+    ok = ok && !failed(callMethod(machine, gmVariable(shell), "isGround", nullptr, 0, &wrapped)) &&
+        wrapped.m_type == GM_INT && wrapped.m_value.m_int == 1;
+    auto* all = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "__ss_all", gmVariable(all));
+    if (behavior) all->Set(&machine, 0, gmVariable(behavior));
+    drawLevelGrounds(machine);
+    ok = ok && !dlist(0).tris.empty();
+    dlist(0).tris.clear();
+    if (prop) all->Set(&machine, 0, gmVariable(prop));
+    drawLevelGrounds(machine);
+    ok = ok && dlist(0).tris.empty();
+    g_groundPolyCache.clear();
+    machine.GetGlobals()->Set(&machine, "__ss_all", previousAll);
+    g_camX = previousX;
+    g_camY = previousY;
+    g_draw = previousDraw;
+    g_drawLists = std::move(lists);
+    if (!ok) std::fprintf(stderr, "Ground membership and rendering contract failed\n");
+    return ok;
+}
+
+bool groundLayerContract(gmMachine& machine) {
+    auto lists = std::move(g_drawLists);
+    auto groundCache = std::move(g_groundPolyCache);
+    const auto colours = g_colours;
+    const auto colourNames = g_colourNames;
+    const auto colourIds = g_colourIds;
+    const int colourScheme = g_colourScheme;
+    const gmVariable previousAll = machine.GetGlobals()->Get(&machine, "__ss_all");
+    const gmVariable previousGroundZ = machine.GetGlobals()->Get(&machine, "GROUND_Z");
+    const gmVariable previousFireZ = machine.GetGlobals()->Get(&machine, "FIREGROUND_Z");
+    const gmVariable previousConversion = machine.GetGlobals()->Get(&machine, "BACK_CONVERSION");
+    const float cameraX = g_camX, cameraY = g_camY, cameraZ = g_camZ, viewScale = g_viewScale;
+    const bool aspect = g_aspectView;
+    Draw recorder;
+    Draw* previousDraw = g_draw;
+    g_draw = &recorder;
+    g_drawLists = {};
+    g_groundPolyCache.clear();
+    g_camX = g_camY = g_camZ = 0;
+    g_viewScale = 1;
+    g_aspectView = false;
+    g_colourScheme = 0;
+    rememberColour("danger_fill", {1, 0, 0, 1});
+    rememberColour("danger_out", {1, 1, 0, 1});
+    rememberColour("ground_fill", {0, 0, 1, 1});
+    rememberColour("ground_noClimb_fill", {1, 0, 1, 1});
+    machine.GetGlobals()->Set(&machine, "GROUND_Z", gmVariable(-10.0f));
+    machine.GetGlobals()->Set(&machine, "FIREGROUND_Z", gmVariable(-13.0f));
+    machine.GetGlobals()->Set(&machine, "BACK_CONVERSION", gmVariable(0.01f));
+    bool ok = machine.ExecuteString(R"GM(
+        global groundLayerFire1={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=-2,posY=0,w=8,h=6,style=2},isGround=function(){return 1;}};
+        global groundLayerFire2={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=2,posY=0,w=8,h=6,style=2},isGround=function(){return 1;}};
+        global groundLayerNormal={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=-9,posY=0,w=4,h=6,style=0},isGround=function(){return 1;}};
+        global groundLayerNoClimb={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=9,posY=0,w=4,h=6,style=1},isGround=function(){return 1;}};
+        global groundLayerBackdrop={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=-9,posY=0,w=6,h=6,style=1},isGround=function(){return 1;}};
+        global groundLayerDanger={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=-9,posY=0,w=6,h=6,style=3},isGround=function(){return 1;}};
+        global groundLayerDangerFire={_hostProc="Platformer_EntityPacks_GroundResizeNoRotate",
+            configureData={posX=2,posY=0,w=8,h=6,style=3},isGround=function(){return 1;}};
+    )GM") == 0;
+    auto* all = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "__ss_all", gmVariable(all));
+    const char* names[] = {"groundLayerFire1", "groundLayerFire2", "groundLayerNormal", "groundLayerNoClimb",
+                           "groundLayerBackdrop", "groundLayerDanger", "groundLayerDangerFire"};
+    for (int i = 0; i < 7; ++i) all->Set(&machine, i, machine.GetGlobals()->Get(&machine, names[i]));
+    drawLevelGrounds(machine);
+
+    bool sawFire = false, sawNormal = false, sawNoClimb = false, sawOutline = false;
+    for (size_t i = 0; i < dlist(0).tris.size(); ++i) {
+        const auto& tri = dlist(0).tris[i];
+        const auto& colour = tri.v[0];
+        if (colour.r == 1 && colour.g == 0 && colour.b == 0) {
+            sawFire = true;
+            ok = ok && tri.z < -10.03f;
+        } else if (colour.r == 1 && colour.g == 1 && colour.b == 0) {
+            sawOutline = true;
+            ok = ok && tri.z < -10.03f;
+        } else if (colour.r == 0 && colour.g == 0 && colour.b == 1) {
+            sawNormal = true;
+            ok = ok && tri.z > -10.03f;
+        } else if (colour.r == 1 && colour.g == 0 && colour.b == 1) {
+            sawNoClimb = true;
+            ok = ok && tri.z > -10.03f;
+        }
+    }
+    ok = ok && sawFire && sawNormal && sawNoClimb && sawOutline;
+
+    if (std::getenv("SS_CONTRACT_GL")) {
+        SDL_Init(SDL_INIT_VIDEO);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_Window* window = SDL_CreateWindow("Ground layer contract", 1280, 720, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        Draw draw;
+        const bool ready = window && draw.init(window);
+        ok = ok && ready;
+        if (ready) {
+            g_draw = &draw;
+            auto* sprite = machine.AllocTableObject();
+            sprite->Set(&machine, "_hostListIdx", gmVariable(1));
+            DlState& state = listOf(sprite);
+            state.colors.back() = {0, 1, 0, 1};
+            state.mats.back().tz = -10.03f;
+            markColourSet(state);
+            for (float x : {-9.0f, -4.0f, 9.0f}) {
+                emitTri(sprite, x - 0.5f, -0.5f, x + 0.5f, -0.5f, x + 0.5f, 0.5f);
+                emitTri(sprite, x - 0.5f, -0.5f, x + 0.5f, 0.5f, x - 0.5f, 0.5f);
+            }
+            float left, right, bottom, top;
+            viewRect(left, right, bottom, top);
+            draw.addClear(0, 0, 0, 1);
+            flushDeferredDrawLists();
+            std::vector<uint8_t> pixels;
+            draw.flush(1280, 720, left, right, bottom, top, &pixels, false);
+            auto pixel = [&](float x) {
+                const int col = (int)((x - left) * 1280 / (right - left));
+                const size_t index = ((size_t)360 * 1280 + col) * 4;
+                return pixels.size() == 1280 * 720 * 4
+                    ? std::array<int, 3>{pixels[index], pixels[index + 1], pixels[index + 2]}
+                    : std::array<int, 3>{-1, -1, -1};
+            };
+            const auto green = std::array<int, 3>{0, 255, 0};
+            const auto blue = std::array<int, 3>{0, 0, 255};
+            const auto purple = std::array<int, 3>{255, 0, 255};
+            const auto red = std::array<int, 3>{255, 0, 0};
+            const auto yellow = std::array<int, 3>{255, 255, 0};
+            ok = ok && pixel(-4) == green && pixel(-9) == blue && pixel(9) == purple &&
+                pixel(-1.97f) == red && pixel(-5.97f) == yellow;
+            draw.shutdown();
+        }
+        if (window) SDL_DestroyWindow(window);
+        SDL_Quit();
+    }
+    machine.GetGlobals()->Set(&machine, "__ss_all", previousAll);
+    machine.GetGlobals()->Set(&machine, "GROUND_Z", previousGroundZ);
+    machine.GetGlobals()->Set(&machine, "FIREGROUND_Z", previousFireZ);
+    machine.GetGlobals()->Set(&machine, "BACK_CONVERSION", previousConversion);
+    g_colours = colours;
+    g_colourNames = colourNames;
+    g_colourIds = colourIds;
+    g_colourScheme = colourScheme;
+    g_camX = cameraX; g_camY = cameraY; g_camZ = cameraZ; g_viewScale = viewScale;
+    g_aspectView = aspect;
+    g_draw = previousDraw;
+    g_drawLists = std::move(lists);
+    g_groundPolyCache = std::move(groundCache);
+    if (!ok) std::fprintf(stderr, "ground and foreground layering contract failed\n");
+    return ok;
+}
+
 bool localizedTimeDrawContract() {
     gmMachine machine;
     Draw draw;
@@ -664,7 +863,9 @@ bool entityShaderContract(gmMachine& machine) {
     bool ok = machine.ExecuteString(R"GM(
         global shaderIndicesOK = shaderEntity.getVertexShaderParamIndex(1, "aLaserLen") == 4 &&
             shaderEntity.getVertexShaderParamIndex(0, "aRebirthPulsePerc") == 3 &&
-            shaderEntity.getVertexShaderParamIndex(1, "aMissing") == -1;
+            shaderEntity.getVertexShaderParamIndex(1, "aMissing") == -1 &&
+            shaderEntity.getVertexShaderParamIndex("aRebirthPulsePerc") == 3 &&
+            !?shaderEntity.getVertexShaderParamIndex(0, "aMaxAmp", 1);
         global shaderList = Video.createDrawList();
         global beam = Video.beginShape(4);
         beam.bindEntityShader(shaderEntity, 1);
@@ -685,7 +886,7 @@ bool entityShaderContract(gmMachine& machine) {
         body.endShape();
         shaderList.setVertexShaderParam(shaderEntity, 0, shaderEntity.getVertexShaderParamIndex(0, "aMaxAmp"), 1);
         shaderList.setVertexShaderParam(shaderEntity, 0, shaderEntity.getVertexShaderParamIndex(0, "aTopMinA"), 0.5);
-        shaderList.setVertexShaderParam(shaderEntity, 0, shaderEntity.getVertexShaderParamIndex(0, "aHitPulsePerc"), 1);
+        shaderList.setVertexShaderParam(shaderEntity, shaderEntity.getVertexShaderParamIndex("aHitPulsePerc"), 1);
         shaderList.drawShape(body);
     )GM") == 0;
     const gmVariable indices = machine.GetGlobals()->Get(&machine, "shaderIndicesOK");
@@ -715,8 +916,600 @@ bool entityShaderContract(gmMachine& machine) {
     return ok;
 }
 
+// CPU reference of PlayerGet_v's RSX microcode (EBOOT 0x419e88), used to check the GPU port.
+std::array<float, 2> playerGetReference(float pulsePerc, float pulseDir, float x, float y, float z, float u, float v) {
+    auto ex2lg2 = [](float value, float exponent) { return value > 0 ? std::exp2(exponent * std::log2(value)) : 0.0f; };
+    const float a = 0.061f + 0.20333333f * v;
+    const float c = 0.61f * u + 0.61f;
+    const float b = pulseDir > 0 ? c * ex2lg2(pulsePerc, 7.3f) : a + c;
+    const float r = y * a * pulsePerc + b;
+    const float s = std::sin(3.14159274f * y);
+    const float sp = (s < 0 ? -1.0f : 1.0f) * ex2lg2(std::fabs(s), 0.3f);
+    const float side = z * pulsePerc * sp;
+    const float theta = 6.28318548f * pulsePerc;
+    return {r * std::cos(x + theta) + 0.915f * side * std::sin(x), r * std::sin(x + theta) - 0.915f * side * std::cos(x)};
+}
+
+// Player's shader 0 is PlayerGet: one-argument parameter lookup, three-argument parameter
+// set, and object-space recording for the GPU with the list matrix kept separately.
+bool playerGetContract(gmMachine& machine) {
+    Draw recorder;
+    Draw* previousDraw = g_draw;
+    g_draw = &recorder;
+    auto* player = machine.AllocTableObject();
+    player->Set(&machine, "_hostEntType", gmVariable(machine.AllocStringObject("Platformer_Player")));
+    installMethod(&machine, player, "getVertexShaderParamIndex", gm_entityGetVertexShaderParamIndex);
+    machine.GetGlobals()->Set(&machine, "playerEntity", gmVariable(player));
+    bool ok = machine.ExecuteString(R"GM(
+        global playerIndicesOK = playerEntity.getVertexShaderParamIndex("pulsePerc") == 0 &&
+            playerEntity.getVertexShaderParamIndex("pulseDir") == 1 &&
+            playerEntity.getVertexShaderParamIndex(0, "pulseDir") == 1 &&
+            playerEntity.getVertexShaderParamIndex(1, "pulseDir") == -1;
+        global playerList = Video.createDrawList();
+        global ring = Video.beginShape(5);
+        ring.bindEntityShader(playerEntity);
+        ring.plotVertex(0, 0.5, 1, 1, 0);
+        ring.plotVertex(2.0943951, 0.5, 1, 1, 0);
+        ring.plotVertex(4.1887902, 0.5, 1, 1, 0);
+        ring.endShape();
+        playerList.setVertexShaderParam(playerEntity, playerEntity.getVertexShaderParamIndex("pulsePerc"), 0.5);
+        playerList.setVertexShaderParam(playerEntity, playerEntity.getVertexShaderParamIndex("pulseDir"), 1);
+    )GM") == 0;
+    const gmVariable indices = machine.GetGlobals()->Get(&machine, "playerIndicesOK");
+    ok = ok && indices.m_type == GM_INT && indices.m_value.m_int;
+    const gmVariable list = machine.GetGlobals()->Get(&machine, "playerList");
+    ok = ok && list.m_type == GM_TABLE;
+    if (ok) {
+        auto* table = (gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref);
+        listOf(table).mats.back().tx = 3;
+        listOf(table).mats.back().tz = 7;
+        ok = machine.ExecuteString("playerList.drawShape(ring);") == 0;
+        const auto tris = drawListTriangles(drawListIndex(table));
+        ok = ok && tris.size() == 1 && tris[0].program.id == DrawProgram::PlayerGet &&
+             tris[0].program.pulsePerc == 0.5f && tris[0].program.pulseDir == 1 && tris[0].local.tx == 3 &&
+             tris[0].z == 7 && std::fabs(tris[0].v[1].x - 2.0943951f) < 1e-5f && tris[0].v[1].y == 0.5f &&
+             tris[0].v[1].z == 1 && tris[0].v[1].u == 1 && tris[0].v[1].v == 0;
+    }
+
+    if (ok && std::getenv("SS_CONTRACT_GL")) {
+        SDL_Init(SDL_INIT_VIDEO);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_Window* window = SDL_CreateWindow("PlayerGet contract", 32, 32, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        Draw draw;
+        ok = window && draw.init(window);
+        struct Case { float pulsePerc, pulseDir, y, z, u, v, tx; };
+        // Base ring rotated by 2*pi*pulsePerc; the pulseDir>0 branch with the signed
+        // sin^0.3 side term; and the same under a translated list matrix.
+        const Case cases[] = {{0.5f, 0, 0, 0, 1, 0, 0}, {0.5f, 1, 0.5f, 1, 1, 0, 0}, {0.3f, 0, 1.5f, 1, 0.5f, 1, 0.5f}};
+        for (const auto& k : cases) {
+            if (!ok) break;
+            const float angles[3] = {0, 2.0943951f, 4.1887902f};
+            std::vector<DrawVert> verts(3);
+            float ex[3], ey[3];
+            for (int i = 0; i < 3; ++i) {
+                verts[i].x = angles[i];
+                verts[i].y = k.y;
+                verts[i].z = k.z;
+                verts[i].u = k.u;
+                verts[i].v = k.v;
+                verts[i].r = 1;
+                verts[i].g = verts[i].b = 0;
+                const auto p = playerGetReference(k.pulsePerc, k.pulseDir, angles[i], k.y, k.z, k.u, k.v);
+                ex[i] = p[0] + k.tx;
+                ey[i] = p[1];
+            }
+            std::vector<uint8_t> pixels;
+            draw.addClear(0, 0, 0, 1);
+            draw.addTriangles(0, verts, -2, 2, -2, 2, 0, 0, {}, DrawWorld{1, 0, 0, 1, k.tx, 0}, {},
+                              DrawProgram{DrawProgram::PlayerGet, k.pulsePerc, k.pulseDir});
+            draw.flush(32, 32, -2, 2, -2, 2, &pixels, false);
+            ok = pixels.size() == 32 * 32 * 4;
+            int filled = 0;
+            for (int row = 0; ok && row < 32; ++row)
+                for (int column = 0; column < 32; ++column) {
+                    const float px = -2 + (column + 0.5f) * 0.125f, py = -2 + (row + 0.5f) * 0.125f;
+                    // Signed distances to each edge; skip pixels within half a pixel of one.
+                    float inside = 1e9f;
+                    const float area = (ex[1] - ex[0]) * (ey[2] - ey[0]) - (ey[1] - ey[0]) * (ex[2] - ex[0]);
+                    for (int e = 0; e < 3; ++e) {
+                        const int n = (e + 1) % 3;
+                        const float dx = ex[n] - ex[e], dy = ey[n] - ey[e];
+                        const float cross = dx * (py - ey[e]) - dy * (px - ex[e]);
+                        inside = std::min(inside, (area < 0 ? -cross : cross) / std::hypot(dx, dy));
+                    }
+                    if (std::fabs(inside) < 0.0625f) continue;
+                    const bool red = pixels[((size_t)row * 32 + column) * 4] > 128;
+                    if (red != (inside > 0)) ok = false;
+                    filled += red;
+                }
+            ok = ok && filled > 4;
+        }
+        draw.shutdown();
+        if (window) SDL_DestroyWindow(window);
+    }
+    if (!ok) {
+        dumpLog(machine);
+        std::fprintf(stderr, "PlayerGet vertex shader contract failed\n");
+    }
+    g_draw = previousDraw;
+    return ok;
+}
+
+// VMDRAWLIST.clear (command 4, ELF 0x800e0/0x450b4) through ClearScreen_v.
+bool clearScreenContract(gmMachine& machine) {
+    auto lists = std::move(g_drawLists);
+    g_drawLists = {DlState{}};
+    Draw recorder;
+    Draw* previousDraw = g_draw;
+    g_draw = &recorder;
+    bool ok = machine.ExecuteString(R"GM(
+        global clearList = Video.createDrawList();
+        clearList.setColour(0, 0, 0, 0.5);
+        clearList.clear();
+        clearList.clear(7);
+        Video.clear(0, 0, 0);
+    )GM") == 0;
+    {
+        gmMachine constants;
+        registerParityConstants(constants);
+        for (const auto& [name, value] : {std::pair{"VIDEO_COLOURSURFACE", 1}, {"VIDEO_DEPTHSURFACE", 2},
+                                          {"VIDEO_STENCILSURFACE", 4}, {"VIDEO_ALLSURFACES", 7},
+                                          {"VIDEO_COLOURSURFACEBLEND", 9}}) {
+            const gmVariable got = constants.GetGlobals()->Get(&constants, name);
+            ok = ok && got.m_type == GM_INT && got.m_value.m_int == value;
+        }
+    }
+    const gmVariable listVar = machine.GetGlobals()->Get(&machine, "clearList");
+    gmTableObject* list = listVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, listVar.m_value.m_ref) : nullptr;
+    ok = ok && list;
+    const gmVariable twoFlags[] = {gmVariable(1), gmVariable(2)};
+    ok = ok && failed(callMethod(machine, listVar, "clear", twoFlags, 2, nullptr));
+    if (ok) {
+        // Clears are list commands in recorded order, not immediate frame clears.
+        emitTri(list, -1, -1, 1, -1, 1, 1);
+        const auto tris = drawListTriangles(drawListIndex(list));
+        ok = tris.size() == 3 && tris[0].clearFlags == 9 && tris[0].v[0].a == 0.5f && tris[0].v[0].r == 0 &&
+             tris[1].clearFlags == 7 && tris[2].clearFlags == 0 && dlist(0).tris.empty();
+    }
+    g_drawLists = {};
+
+    if (ok && std::getenv("SS_CONTRACT_GL")) {
+        const bool aspect = g_aspectView;
+        const float scale = g_viewScale;
+        g_aspectView = true;
+        g_viewScale = 1;
+        SDL_Init(SDL_INIT_VIDEO);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+        SDL_Window* window = SDL_CreateWindow("ClearScreen contract", 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        Draw draw;
+        ok = window && draw.init(window);
+        g_draw = &draw;
+        // One list: a fill at depth z1, a clear, then a fill at depth z2. Returns centre RGBA.
+        struct Fill { float r, g, b, a, z; };
+        auto render = [&](const Fill& first, int flags, const std::array<float, 4>& colour, const Fill* second) {
+            auto* table = machine.AllocTableObject();
+            table->Set(&machine, "_hostListIdx", gmVariable(1));
+            bindDrawSurface(&machine, table);
+            machine.GetGlobals()->Set(&machine, "clearFixture", gmVariable(table));
+            auto fill = [&](const Fill& f) {
+                listOf(table).colors.back() = {f.r, f.g, f.b, f.a};
+                listOf(table).mats.back().tz = f.z;
+                emitTri(table, -2, -2, 2, -2, 2, 2);
+                emitTri(table, -2, -2, 2, 2, -2, 2);
+            };
+            fill(first);
+            char script[128];
+            std::snprintf(script, sizeof(script), "clearFixture.setColour(%g, %g, %g, %g); clearFixture.clear(%d);",
+                          colour[0], colour[1], colour[2], colour[3], flags);
+            ok = ok && machine.ExecuteString(script) == 0;
+            if (second) fill(*second);
+            std::vector<uint8_t> pixels;
+            draw.addClear(0, 0, 0, 1);
+            flushDeferredDrawLists();
+            draw.flush(16, 16, -1, 1, -1, 1, &pixels, false);
+            g_drawLists = {};
+            const size_t i = ((size_t)8 * 16 + 8) * 4;
+            return pixels.size() == 16 * 16 * 4 ?
+                std::array<int, 4>{pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]} :
+                std::array<int, 4>{-1, -1, -1, -1};
+        };
+        auto near = [](std::array<int, 4> got, int r, int g, int b, int a = -1) {
+            return std::abs(got[0] - r) <= 3 && std::abs(got[1] - g) <= 3 && std::abs(got[2] - b) <= 3 &&
+                   (a < 0 || std::abs(got[3] - a) <= 3);
+        };
+        const Fill red{1, 0, 0, 1, 2}, farGreen{0, 1, 0, 1, 1};
+        // Default flags (9): ClearScreenBlend_f, SRC_ALPHA blending over earlier list geometry.
+        ok = ok && near(render(red, 9, {0, 0, 1, 0.5f}, nullptr), 128, 0, 128);
+        // ClearScreen_f is opaque: colour and alpha are written unblended.
+        ok = ok && near(render(red, 1, {0, 1, 0, 0.5f}, nullptr), 0, 255, 0, 128);
+        // No colour bit: the colour mask is off.
+        ok = ok && near(render(red, 0, {0, 0, 1, 1}, nullptr), 255, 0, 0);
+        // Depth bit: z 1 resets depth to far, so a later, farther fill draws over the nearer one.
+        ok = ok && near(render(red, 2, {0, 0, 1, 1}, &farGreen), 0, 255, 0);
+        // Without it the earlier depth survives the clear and still hides the farther fill.
+        ok = ok && near(render(red, 9, {0, 0, 1, 0}, &farGreen), 255, 0, 0);
+        g_aspectView = aspect;
+        g_viewScale = scale;
+        draw.shutdown();
+        if (window) SDL_DestroyWindow(window);
+    }
+    g_draw = previousDraw;
+    g_drawLists = std::move(lists);
+    if (!ok) {
+        dumpLog(machine);
+        std::fprintf(stderr, "ClearScreen contract failed\n");
+    }
+    return ok;
+}
+
+bool saucePaletteBankContract() {
+    const int previousScheme = g_colourScheme;
+    constexpr const char* path = "sauce-palette-bank-contract";
+    constexpr const char* structuralFill = "s141_contract_struct_fill";
+    constexpr const char* structuralOutline = "s141_contract_struct_out";
+    constexpr const char* dangerFill = "s141_contract_danger_fill";
+    constexpr const char* dangerOutline = "s141_contract_danger_out";
+    g_colourScheme = 141;
+    g_colours[structuralFill] = {0.2f, 0.3f, 0.4f, 1};
+    g_colours[structuralOutline] = {0.1f, 0.2f, 0.3f, 1};
+    g_colours[dangerFill] = {0.8f, 0.4f, 0.2f, 1};
+    g_colours[dangerOutline] = {0.7f, 0.3f, 0.1f, 1};
+    gmMachine machine;
+    const bool created = machine.ExecuteString(R"GM(
+        global contractStructuralLayer={paletteBank=0,colour1="contract_struct_out",colour2="contract_struct_fill"};
+        global contractDangerLayer={paletteBank=1,colour1="contract_danger_out",colour2="contract_danger_fill"};
+    )GM") == 0;
+    bool ok = false;
+    const gmVariable structuralValue = machine.GetGlobals()->Get(&machine, "contractStructuralLayer");
+    const gmVariable dangerValue = machine.GetGlobals()->Get(&machine, "contractDangerLayer");
+    if (created && structuralValue.m_type == GM_TABLE && dangerValue.m_type == GM_TABLE) {
+        HostAnim structural, danger;
+        structural.path = danger.path = path;
+        applySauceLayerPalette(machine, (gmTableObject*)GM_MOBJECT(&machine, structuralValue.m_value.m_ref), structural);
+        applySauceLayerPalette(machine, (gmTableObject*)GM_MOBJECT(&machine, dangerValue.m_value.m_ref), danger);
+        syncAnimationPalette(structural);
+        syncAnimationPalette(danger);
+        const auto banks = g_animationBanks.find(path);
+        ok = structural.paletteBank == 0 && danger.paletteBank == 1 &&
+            banks != g_animationBanks.end() && banks->second.size() == 2 &&
+            banks->second.at(0)[4] == 51 && banks->second.at(0)[5] == 76 && banks->second.at(0)[6] == 102 &&
+            banks->second.at(1)[4] == 204 && banks->second.at(1)[5] == 102 && banks->second.at(1)[6] == 51 &&
+            structural.pal[1][0] == 51 && structural.pal[1][1] == 76 && structural.pal[1][2] == 102 &&
+            danger.pal[1][0] == 204 && danger.pal[1][1] == 102 && danger.pal[1][2] == 51;
+    }
+    g_animationBanks.erase(path);
+    g_colours.erase(structuralFill);
+    g_colours.erase(structuralOutline);
+    g_colours.erase(dangerFill);
+    g_colours.erase(dangerOutline);
+    g_colourScheme = previousScheme;
+    if (!ok) std::fprintf(stderr, "SauceBase palette-bank contract failed\n");
+    return ok;
+}
+
+bool palette4bBciContract() {
+    std::vector<uint8_t> bytes(0x40 + 0x80 + 18, 0);
+    auto put16 = [&](size_t offset, uint16_t value) {
+        bytes[offset] = (uint8_t)value;
+        bytes[offset + 1] = (uint8_t)(value >> 8);
+    };
+    auto put32 = [&](size_t offset, uint32_t value) {
+        for (int i = 0; i < 4; ++i) bytes[offset + (size_t)i] = (uint8_t)(value >> (i * 8));
+    };
+    bytes[0] = 0xa7; bytes[1] = 0xf5; bytes[2] = 0xbf;
+    put32(8, 1);
+    put32(0x40, 0);
+    put32(0x44, 18);
+    std::memcpy(bytes.data() + 0x4c, "contract", 8);
+    const size_t bci = 0xc0;
+    std::memcpy(bytes.data() + bci, "BCI ", 4);
+    put16(bci + 4, 2);
+    put16(bci + 6, 2);
+    put32(bci + 8, 4);
+    put32(bci + 12, 1);
+    bytes[bci + 16] = 0x21;
+    bytes[bci + 17] = 4;
+    const FsaFile file = parseFsa(bytes.data(), bytes.size());
+    return file.frameCount == 1 && file.frames.size() == 1 &&
+        file.frames[0].paletteBits == 4 && file.frames[0].index.size() == 4;
+}
+
+bool palette4bTransRecordingContract(gmMachine& machine, Draw& draw) {
+    const size_t animationCount = g_hostAnims.size();
+    const size_t listCount = g_drawLists.size();
+    Draw* previousDraw = g_draw;
+    g_draw = &draw;
+    HostAnim animation;
+    indexedDefaultPalette(animation.pal);
+    animation.path = "palette4b-trans-contract";
+    animation.frames = {0};
+    animation.index.push_back({0x21, 0x04});
+    animation.paletteBits = {4};
+    animation.frameW = {2};
+    animation.frameH = {1};
+    animation.srcW = 4;
+    animation.srcH = 1;
+    const int animationId = (int)g_hostAnims.size();
+    g_hostAnims.push_back(std::move(animation));
+    auto* animTable = machine.AllocTableObject();
+    animTable->Set(&machine, "_hostAnim", gmVariable(animationId));
+    bindHostAnimMethods(&machine, animTable);
+    const int listId = (int)g_drawLists.size();
+    auto* list = machine.AllocTableObject();
+    list->Set(&machine, "_hostListIdx", gmVariable(listId));
+    bindDrawSurface(&machine, list);
+    gmVariable animArg(animTable);
+    bool ok = !failed(callMethod(machine, gmVariable(list), "drawAnimation", &animArg, 1, nullptr));
+    const auto recorded = drawListTriangles(listId);
+    ok = ok && recorded.size() == 2 &&
+        std::all_of(recorded.begin(), recorded.end(), [](const RecTri& tri) {
+            return tri.program.id == DrawProgram::Palette4bTrans && tri.tex > 0 &&
+                tri.program.palette > 0 && tri.program.indexWidth == 4;
+        });
+    g_hostAnims.resize(animationCount);
+    g_drawLists.resize(listCount);
+    g_draw = previousDraw;
+    if (!ok) std::fprintf(stderr, "Palette4bTrans recording contract failed\n");
+    return ok;
+}
+
+bool palette4bTransPixelContract(Draw& draw) {
+    std::vector<uint8_t> indices(2 * 4, 0);
+    indices[3] = 0x21;
+    indices[7] = 0x04;
+    std::vector<uint8_t> palette(16 * 4, 0);
+    auto colour = [&](int index, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        palette[(size_t)index * 4] = r;
+        palette[(size_t)index * 4 + 1] = g;
+        palette[(size_t)index * 4 + 2] = b;
+        palette[(size_t)index * 4 + 3] = a;
+    };
+    colour(1, 255, 0, 0, 255);
+    colour(2, 0, 255, 0, 128);
+    colour(4, 255, 255, 0, 255);
+    const int indexId = draw.uploadRaw(indices.data(), 2, 1);
+    const int paletteId = draw.uploadRaw(palette.data(), 16, 1);
+    std::vector<DrawVert> quad(6);
+    const float xyuv[][4] = {{-1, -1, 0, 0.5f}, {1, -1, 1, 0.5f}, {1, 1, 1, 0.5f},
+                             {-1, -1, 0, 0.5f}, {1, 1, 1, 0.5f}, {-1, 1, 0, 0.5f}};
+    for (int i = 0; i < 6; ++i) {
+        quad[(size_t)i].x = xyuv[i][0];
+        quad[(size_t)i].y = xyuv[i][1];
+        quad[(size_t)i].u = xyuv[i][2];
+        quad[(size_t)i].v = xyuv[i][3];
+    }
+    DrawProgram program;
+    program.id = DrawProgram::Palette4bTrans;
+    program.palette = paletteId;
+    program.indexWidth = 4;
+    draw.clearCommands();
+    draw.addClear(0, 0, 1, 1);
+    draw.addTriangles(indexId, quad, -1, 1, -1, 1, 0, 0, {}, {}, {}, program);
+    std::vector<uint8_t> pixels;
+    int width = 0, height = 0;
+    const bool captured = draw.capture(pixels, width, height);
+    draw.destroyTexture(indexId);
+    draw.destroyTexture(paletteId);
+    draw.clearCommands();
+    if (!captured || width < 4 || height < 1) return false;
+    const int xs[] = {width / 8, width * 3 / 8, width * 5 / 8, width * 7 / 8};
+    const int expected[][3] = {{255, 0, 0}, {0, 128, 127}, {255, 255, 0}, {0, 0, 255}};
+    for (int i = 0; i < 4; ++i) {
+        const size_t pixel = ((size_t)(height / 2) * (size_t)width + (size_t)xs[i]) * 4;
+        for (int channel = 0; channel < 3; ++channel)
+            if (std::abs((int)pixels[pixel + (size_t)channel] - expected[i][channel]) > 4) {
+                std::fprintf(stderr, "Palette4bTrans pixel %d channel %d: got %d expected %d\n",
+                             i, channel, pixels[pixel + (size_t)channel], expected[i][channel]);
+                return false;
+            }
+    }
+    return true;
+}
+
+bool paletteOverlayRecordingContract(gmMachine& machine, Draw& draw) {
+    const size_t animationCount = g_hostAnims.size();
+    const size_t listCount = g_drawLists.size();
+    Draw* previousDraw = g_draw;
+    g_draw = &draw;
+    HostAnim back, front;
+    indexedDefaultPalette(back.pal);
+    indexedDefaultPalette(front.pal);
+    back.path = "overlay-contract-back";
+    front.path = "overlay-contract-front";
+    back.frames = {0, 0};
+    front.frames = {0, 0};
+    back.index.push_back({0x21});
+    front.index.push_back({0x43});
+    back.index.push_back({0x11, 0x11});
+    front.index.push_back({0x22, 0x22});
+    back.paletteBits = {4};
+    front.paletteBits = {4};
+    back.paletteBits.push_back(4);
+    front.paletteBits.push_back(4);
+    back.frameW = front.frameW = {1, 2};
+    back.frameH = front.frameH = {1, 1};
+    back.srcW = front.srcW = 2;
+    back.srcH = front.srcH = 1;
+    const int backId = (int)g_hostAnims.size();
+    g_hostAnims.push_back(std::move(back));
+    const int frontId = (int)g_hostAnims.size();
+    g_hostAnims.push_back(std::move(front));
+    auto* backTable = machine.AllocTableObject();
+    auto* frontTable = machine.AllocTableObject();
+    backTable->Set(&machine, "_hostAnim", gmVariable(backId));
+    frontTable->Set(&machine, "_hostAnim", gmVariable(frontId));
+    bindHostAnimMethods(&machine, backTable);
+    bindHostAnimMethods(&machine, frontTable);
+    gmVariable overlay(frontTable), result;
+    bool ok = !failed(callMethod(machine, gmVariable(backTable), "attachOverlayAnim", &overlay, 1, &result)) &&
+              result.m_type == GM_NULL && g_hostAnims[(size_t)backId].overlayAnimation == frontId;
+
+    const int listId = (int)g_drawLists.size();
+    auto* list = machine.AllocTableObject();
+    list->Set(&machine, "_hostListIdx", gmVariable(listId));
+    bindDrawSurface(&machine, list);
+    listOf(list).retained = true;
+    gmVariable backArg(backTable);
+    ok = ok && !failed(callMethod(machine, gmVariable(list), "drawAnimation", &backArg, 1, nullptr));
+    const auto recorded = drawListTriangles(listId);
+    ok = ok && recorded.size() == 2 &&
+         std::all_of(recorded.begin(), recorded.end(), [&](const RecTri& tri) {
+             return tri.program.id == DrawProgram::Palette4bOverlay && tri.tex > 0 &&
+                    tri.program.frontIndex > 0 && tri.program.backPalette > 0 &&
+                    tri.program.frontPalette > 0 && tri.program.backWidth == 2;
+         });
+    g_hostAnims[(size_t)backId].cur = 1;
+    g_hostAnims[(size_t)frontId].cur = 1;
+    const auto refreshed = drawListTriangles(listId);
+    ok = ok && refreshed.size() == 2 &&
+         std::all_of(refreshed.begin(), refreshed.end(), [&](const RecTri& tri) {
+             return tri.program.id == DrawProgram::Palette4bOverlay &&
+                 tri.tex > 0 && tri.tex != recorded[0].tex &&
+                 tri.program.frontIndex > 0 && tri.program.frontIndex != recorded[0].program.frontIndex &&
+                 tri.program.backWidth == 4 && tri.program.frontPalette > 0 &&
+                 tri.program.backPalette > 0;
+         });
+    auto& backAnim = g_hostAnims[(size_t)backId];
+    auto& frontAnim = g_hostAnims[(size_t)frontId];
+    std::memset(backAnim.pal, 0, sizeof(backAnim.pal));
+    std::memset(frontAnim.pal, 0, sizeof(frontAnim.pal));
+    backAnim.pal[1][0] = 255;
+    backAnim.pal[1][3] = 255;
+    frontAnim.pal[2][2] = 255;
+    frontAnim.pal[2][3] = 128;
+    storeAnimationPalette(backAnim);
+    storeAnimationPalette(frontAnim);
+    const auto recoloured = drawListTriangles(listId);
+    ok = ok && recoloured.size() == 2 &&
+         recoloured[0].program.backPalette != refreshed[0].program.backPalette &&
+         recoloured[0].program.frontPalette != refreshed[0].program.frontPalette;
+    if (ok) {
+        std::vector<DrawVert> quad(6);
+        const float xyuv[][4] = {{0, 0, 0, 1}, {1, 0, 1, 1}, {1, 1, 1, 0},
+                                 {0, 0, 0, 1}, {1, 1, 1, 0}, {0, 1, 0, 0}};
+        for (size_t i = 0; i < quad.size(); ++i) {
+            quad[i].x = xyuv[i][0];
+            quad[i].y = xyuv[i][1];
+            quad[i].u = xyuv[i][2];
+            quad[i].v = xyuv[i][3];
+        }
+        DrawProgram program = recoloured[0].program;
+        program.z = 0;
+        draw.clearCommands();
+        draw.addClear(0, 0, 0, 1);
+        draw.addTriangles(recoloured[0].tex, quad, 0, 1, 0, 1, 0, 0, {}, {}, {}, program);
+        std::vector<uint8_t> pixels;
+        int width = 0, height = 0;
+        ok = draw.capture(pixels, width, height) && pixels.size() == 32 * 32 * 4;
+        if (ok) {
+            const size_t pixel = ((size_t)(height / 2) * (size_t)width + (size_t)(width / 2)) * 4;
+            ok = std::abs((int)pixels[pixel] - 127) < 8 &&
+                std::abs((int)pixels[pixel + 2] - 128) < 8 &&
+                pixels[pixel + 3] > 240;
+        }
+        draw.clearCommands();
+    }
+    g_hostAnims.resize(animationCount);
+    g_drawLists.resize(listCount);
+    g_draw = previousDraw;
+    if (!ok) std::fprintf(stderr, "Palette4bOverlay recording contract failed\n");
+    return ok;
+}
+
+bool paletteOverlayContract(gmMachine& machine) {
+    if (!std::getenv("SS_CONTRACT_GL")) return true;
+    SDL_Init(SDL_INIT_VIDEO);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_Window* window = SDL_CreateWindow("Palette4bOverlay contract", 32, 32,
+                                          SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    Draw draw;
+    bool ok = window && draw.init(window);
+    if (ok) {
+        ok = palette4bTransRecordingContract(machine, draw);
+    }
+    if (ok) {
+        ok = palette4bTransPixelContract(draw);
+    }
+    if (ok) {
+        ok = paletteOverlayRecordingContract(machine, draw);
+    }
+    if (ok) {
+        std::vector<uint8_t> back(4, 0), front(2, 0), palette(16 * 4, 0);
+        back[1] = 0x21;
+        front[1] = 0x54;
+        auto colour = [&](int index, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            palette[(size_t)index * 4] = r;
+            palette[(size_t)index * 4 + 1] = g;
+            palette[(size_t)index * 4 + 2] = b;
+            palette[(size_t)index * 4 + 3] = a;
+        };
+        colour(1, 255, 0, 0, 255);
+        colour(2, 0, 0, 255, 128);
+        colour(4, 255, 255, 0, 128);
+        colour(5, 0, 255, 0, 128);
+        colour(7, 255, 255, 255, 255);
+        auto indexTexture = [](const std::vector<uint8_t>& indices) {
+            std::vector<uint8_t> rgba(indices.size() * 4, 0);
+            for (size_t i = 0; i < indices.size(); ++i) rgba[i * 4 + 3] = indices[i];
+            return rgba;
+        };
+        const auto backRgba = indexTexture(back), frontRgba = indexTexture(front);
+        const int backId = draw.uploadRaw(backRgba.data(), 4, 1);
+        const int frontId = draw.uploadRaw(frontRgba.data(), 2, 1);
+        const int backPalette = draw.uploadRaw(palette.data(), 16, 1);
+        const int frontPalette = draw.uploadRaw(palette.data(), 16, 1);
+        std::vector<DrawVert> quad(6);
+        const float xyuv[][4] = {{0, 0, 0, 1}, {1, 0, 1, 1}, {1, 1, 1, 0},
+                                 {0, 0, 0, 1}, {1, 1, 1, 0}, {0, 1, 0, 0}};
+        for (size_t i = 0; i < quad.size(); ++i) {
+            quad[i].x = xyuv[i][0]; quad[i].y = xyuv[i][1];
+            quad[i].u = xyuv[i][2]; quad[i].v = xyuv[i][3];
+        }
+        DrawProgram program;
+        program.id = DrawProgram::Palette4bOverlay;
+        program.frontIndex = frontId;
+        program.backPalette = backPalette;
+        program.frontPalette = frontPalette;
+        program.backWidth = 8;
+        program.frontScaleX = 2;
+        program.frontScaleY = 1;
+        std::vector<uint8_t> pixels;
+        draw.addClear(0, 0, 0, 1);
+        draw.addTriangles(backId, quad, 0, 1, 0, 1, 0, 0, {}, {}, {}, program);
+        draw.flush(32, 32, 0, 1, 0, 1, &pixels, false);
+        auto pixel = [&](int x, int y, int c) { return pixels[((size_t)y * 32 + x) * 4 + c]; };
+        ok = pixels.size() == 32 * 32 * 4 &&
+             pixel(8, 16, 0) > 240 && pixel(8, 16, 1) > 110 && pixel(8, 16, 1) < 145 &&
+             pixel(8, 16, 2) < 10 &&
+             pixel(12, 16, 0) < 10 &&
+             pixel(12, 16, 1) > 45 && pixel(12, 16, 1) < 80 &&
+             pixel(12, 16, 2) > 45 && pixel(12, 16, 2) < 80 &&
+             pixel(12, 16, 3) > 175 && pixel(12, 16, 3) < 205 &&
+             pixel(2, 16, 0) == 0 && pixel(2, 16, 1) == 0 && pixel(2, 16, 2) == 0;
+        if (!ok && pixels.size() == 32 * 32 * 4)
+            std::fprintf(stderr, "overlay samples: (%d,%d,%d,%d) (%d,%d,%d,%d) (%d,%d,%d,%d)\n",
+                         pixel(8,16,0), pixel(8,16,1), pixel(8,16,2), pixel(8,16,3),
+                         pixel(12,16,0), pixel(12,16,1), pixel(12,16,2), pixel(12,16,3),
+                         pixel(2,16,0), pixel(2,16,1), pixel(2,16,2), pixel(2,16,3));
+    }
+    if (draw.ready()) draw.shutdown();
+    if (window) SDL_DestroyWindow(window);
+    if (!ok) std::fprintf(stderr, "Palette4bOverlay shader contract failed\n");
+    return ok;
+}
+
 int main() {
     if (!editorShapeContract() || !editorSelectionContract()) return 1;
+    if (!saucePaletteBankContract()) return 1;
+    if (!palette4bBciContract()) return 1;
     if (!localizedTimeDrawContract()) return 1;
     if (!startupTextAlignmentContract()) return 1;
     gmMachine machine;
@@ -735,8 +1528,13 @@ int main() {
     if (failed(callMethod(machine, gmVariable(list), "setDebugID", &debugId, 1, &debugResult)) ||
         debugResult.m_type != GM_NULL) return 1;
     ensureVideoLibrary(machine);
+    if (!groundMembershipContract(machine)) return 1;
+    if (!groundLayerContract(machine)) return 1;
     if (!depthOrderContract(machine)) return 1;
     if (!colourInheritanceContract(machine) || !entityShaderContract(machine)) return 1;
+    if (!playerGetContract(machine)) return 1;
+    if (!clearScreenContract(machine)) return 1;
+    if (!paletteOverlayContract(machine)) return 1;
     if (machine.ExecuteString(R"GM(
         global standaloneShape = Video.beginShape(4);
         global vertexCountsOK = standaloneShape.getNumVertices() == 0;

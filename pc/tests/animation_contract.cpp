@@ -319,10 +319,12 @@ int main() {
             auto& item = g_hostAnims[firstBankId + i];
             item.indexed = true;
             item.frames = {0};
-            item.index = {{0x11}};
+            item.index.push_back({0x11});
+            item.paletteBits = {4};
             item.frameW = {1};
             item.frameH = {1};
         }
+        if (!call(secondBank, "setPaletteBank", &bankZero, 1)) return fail(__LINE__);
         auto* immediate = machine.AllocTableObject();
         immediate->Set(&machine, "_hostListIdx", gmVariable(2));
         bindDrawSurface(&machine, immediate);
@@ -337,15 +339,54 @@ int main() {
             !call(gmVariable(retained), "drawAnimation", &firstBank, 1)) return fail(__LINE__);
         const auto initial = drawListTriangles(2);
         if (initial.size() != 4 || initial[0].tex <= 0 ||
-            initial[2].tex <= 0 || initial[0].tex == initial[2].tex) return fail(__LINE__);
+            initial[2].tex <= 0 || initial[0].tex == initial[2].tex ||
+            initial[0].program.palette <= 0 ||
+            initial[0].program.palette != initial[2].program.palette) return fail(__LINE__);
         const gmVariable sharedBlueArgs[] = {secondBank, blueArgs[1], blueArgs[2]};
-        if (!call(secondBank, "setPaletteBank", &bankZero, 1) ||
-            failed(callFunction(machine, machine.AllocFunctionObject(gm_setAnimationPaletteColour),
+        if (failed(callFunction(machine, machine.AllocFunctionObject(gm_setAnimationPaletteColour),
                                 gmVariable(GM_NULL, 0), sharedBlueArgs, 3, nullptr))) return fail(__LINE__);
         const auto updated = drawListTriangles(3);
         const auto saved = drawListTriangles(2);
-        if (updated.size() != 2 || updated[0].tex != initial[2].tex ||
-            saved[0].tex != initial[0].tex || saved[2].tex != initial[2].tex)
+        if (updated.size() != 2 || updated[0].tex != initial[0].tex ||
+            updated[0].program.palette == initial[0].program.palette ||
+            saved[0].tex != initial[0].tex || saved[2].tex != initial[2].tex ||
+            saved[0].program.palette != updated[0].program.palette ||
+            saved[2].program.palette != updated[0].program.palette)
+            return fail(__LINE__);
+        auto renderBoth = [&](const RecTri& left, const RecTri& right, int red, int blue) {
+            const RecTri* triangles[] = {&left, &right};
+            draw.clearCommands();
+            draw.addClear(0, 0, 0, 1);
+            for (int q = 0; q < 2; ++q) {
+                const float x0 = q == 0 ? -1.0f : 0.0f;
+                const float x1 = q == 0 ? 0.0f : 1.0f;
+                const float xyuv[][4] = {{x0, -1, 0, 0.5f}, {x1, -1, 1, 0.5f},
+                                         {x1, 1, 1, 0.5f}, {x0, -1, 0, 0.5f},
+                                         {x1, 1, 1, 0.5f}, {x0, 1, 0, 0.5f}};
+                std::vector<DrawVert> quad(6);
+                for (int i = 0; i < 6; ++i) {
+                    quad[(size_t)i].x = xyuv[i][0];
+                    quad[(size_t)i].y = xyuv[i][1];
+                    quad[(size_t)i].u = xyuv[i][2];
+                    quad[(size_t)i].v = xyuv[i][3];
+                }
+                DrawProgram program = triangles[q]->program;
+                program.z = 0;
+                draw.addTriangles(triangles[q]->tex, quad, -1, 1, -1, 1, 0, 0, {}, {}, {}, program);
+            }
+            std::vector<uint8_t> pixels;
+            int width = 0, height = 0;
+            if (!draw.capture(pixels, width, height)) return false;
+            auto matches = [&](int x) {
+                const size_t pixel = ((size_t)(height / 2) * (size_t)width + (size_t)x) * 4;
+                return std::abs((int)pixels[pixel] - red) < 8 &&
+                    std::abs((int)pixels[pixel + 2] - blue) < 8 &&
+                    pixels[pixel + 3] > 240;
+            };
+            return matches(width / 4) && matches(width * 3 / 4);
+        };
+        if (!renderBoth(initial[0], initial[2], 255, 0) ||
+            !renderBoth(updated[0], saved[2], 0, 255))
             return fail(__LINE__);
         draw.shutdown();
         SDL_DestroyWindow(window);

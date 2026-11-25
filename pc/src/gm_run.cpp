@@ -1015,12 +1015,15 @@ struct HostAnim {
     std::map<int, double> sequencePlayTimes;
     std::array<uint8_t, 64> uploadedPalette{};
     bool paletteReady = false;
+    std::vector<int> overlayFrameTextures;
+    int overlayAnimation = -1;
 };
 
 std::vector<HostAnim> g_hostAnims;
 std::unordered_map<std::string, int> g_animCache;
 std::unordered_map<std::string, std::map<int, std::array<uint8_t, 64>>> g_animationBanks;
 std::map<std::pair<std::string, std::array<uint8_t, 64>>, std::vector<int>> g_animationPaletteFrames;
+std::map<std::array<uint8_t, 64>, int> g_overlayPaletteTextures;
 size_t g_animationPaletteUploads = 0;
 
 HostAnim* hostAnimFromTable(gmTableObject* table, gmMachine* machine) {
@@ -1059,6 +1062,7 @@ void recolorHostAnim(HostAnim& anim) {
     auto frames = anim.frames;
     for (size_t i = 0; i < anim.frames.size() && i < anim.index.size(); ++i) {
         if (anim.index[i].empty()) continue;
+        if (i < anim.paletteBits.size() && anim.paletteBits[i] == 4) continue;
         const int w = i < anim.frameW.size() ? anim.frameW[i] : anim.srcW;
         const int h = i < anim.frameH.size() ? anim.frameH[i] : anim.srcH;
         std::vector<uint8_t> rgba;
@@ -1070,6 +1074,32 @@ void recolorHostAnim(HostAnim& anim) {
     g_animationPaletteFrames.emplace(key, anim.frames);
     anim.uploadedPalette = palette;
     anim.paletteReady = true;
+}
+
+int overlayIndexTexture(HostAnim& anim, size_t frame) {
+    if (!g_draw || frame >= anim.index.size() || frame >= anim.frameW.size() ||
+        frame >= anim.frameH.size() || anim.index[frame].empty()) return 0;
+    if (anim.overlayFrameTextures.size() < anim.index.size())
+        anim.overlayFrameTextures.resize(anim.index.size());
+    int& handle = anim.overlayFrameTextures[frame];
+    if (handle > 0) return handle;
+    const int width = anim.frameW[frame], height = anim.frameH[frame];
+    if (width <= 0 || height <= 0 || anim.index[frame].size() < (size_t)width * height) return 0;
+    std::vector<uint8_t> rgba((size_t)width * height * 4, 0);
+    for (size_t i = 0; i < (size_t)width * height; ++i) rgba[i * 4 + 3] = anim.index[frame][i];
+    handle = g_draw->uploadRaw(rgba.data(), width, height);
+    return handle;
+}
+
+int overlayPaletteTexture(HostAnim& anim) {
+    if (!g_draw) return 0;
+    std::array<uint8_t, 64> palette;
+    std::memcpy(palette.data(), anim.pal, palette.size());
+    const auto found = g_overlayPaletteTextures.find(palette);
+    if (found != g_overlayPaletteTextures.end()) return found->second;
+    const int handle = g_draw->uploadRaw(palette.data(), 16, 1);
+    if (handle > 0) g_overlayPaletteTextures.emplace(palette, handle);
+    return handle;
 }
 
 std::array<uint8_t, 64>& animationPaletteBank(HostAnim& anim) {
@@ -6792,6 +6822,7 @@ struct RecTri {
     // writes on by default, ELF 0x44a30); setAttrDepthTest/Write(0) turn them off.
     bool depthTest = true;
     bool depthWrite = true;
+    bool depthStrict = false;
     // Submission order of the Video-list command (or list call) that produced this triangle.
     uint64_t seq = 0;
     // Colour is execution state (draw command 11, ELF 0x7e6c8 -> 0x3da60). A list that has
@@ -6800,6 +6831,13 @@ struct RecTri {
     DrawSelection selection;
     // Draw-list call/live-matrix transform applied to v[] by the Default2d_v vertex program.
     Aff world;
+    // GPU entity programs keep v[] in object space (x, y, z = aPosition; u, v = aDetail);
+    // `local` is then the list matrix applied to the program's output, inside `world`.
+    DrawProgram program;
+    Aff local;
+    // Nonzero: draw-list command 4 (VMDRAWLIST.clear, ELF 0x800e0), VIDEO_*SURFACE bits.
+    // It executes in list order with the colour in v[0]; positions are unused.
+    int clearFlags = 0;
 };
 
 struct DrawListCall {
@@ -6854,6 +6892,7 @@ uint64_t g_drawSeq = 0;
 
 std::vector<DlState> g_drawLists;
 int g_recordAnimation = -1;
+DrawProgram g_recordProgram;
 
 gmTableObject* videoList(gmMachine* machine);
 
@@ -6913,6 +6952,11 @@ int GM_CDECL gm_videoIsPointInView(gmThread*) {
     return GM_OK;
 }
 
+// Video.clear (ELF 0x759d8) is not the draw-list clear: its 0-, 3- and 4-argument forms
+// return without drawing. The 1-2 argument forms act only on a type-37 user object
+// (0x524dc), which no retail script passes.
+int GM_CDECL gm_videoClear(gmThread*) { return GM_OK; }
+
 int GM_CDECL gm_getScreenViewScale(gmThread* a_thread) {
     a_thread->PushFloat(g_viewScale);
     return GM_OK;
@@ -6934,16 +6978,26 @@ void markColourSet(DlState& list) {
 void viewRect(float& left, float& right, float& bottom, float& top);
 
 void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1, float y1, float u1, float v1, float x2,
-               float y2, float u2, float v2, gmTableObject* list) {
+               float y2, float u2, float v2, gmTableObject* list, const DrawProgram& program = {},
+               const float* objectZ = nullptr) {
     if (!g_draw || !list) return;
     DlState& L = listOf(list);
     if (L.mats.empty() || L.colors.empty()) return;
     if (!L.colourMask.empty() && L.colourMask.back()) return;
     const Aff& m = L.mats.back();
     const auto& c = L.colors.back();
+    const DrawProgram& activeProgram =
+        g_recordProgram.id == DrawProgram::Palette4bOverlay ||
+        g_recordProgram.id == DrawProgram::Palette4bTrans ? g_recordProgram : program;
+    const bool objectSpace = activeProgram.id != DrawProgram::Default2d;
     auto pt = [&](float x, float y, float u, float v) {
         DrawVert vert;
-        m.mul(x, y, vert.x, vert.y);
+        if (objectSpace) {
+            vert.x = x;
+            vert.y = y;
+        } else {
+            m.mul(x, y, vert.x, vert.y);
+        }
         vert.r = c[0];
         vert.g = c[1];
         vert.b = c[2];
@@ -6958,6 +7012,11 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     rec.v[0] = pt(x0, y0, u0, v0);
     rec.v[1] = pt(x1, y1, u1, v1);
     rec.v[2] = pt(x2, y2, u2, v2);
+    if (objectSpace) {
+        rec.program = activeProgram;
+        rec.local = m;
+        for (int i = 0; i < 3; ++i) rec.v[i].z = objectZ ? objectZ[i] : 0;
+    }
     viewRect(rec.left, rec.right, rec.bottom, rec.top);
     rec.z = L.mats.back().tz;
     rec.processLayer = g_processDrawLayer;
@@ -6971,6 +7030,12 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     if (!target.dirty) target.seq = rec.seq;
     target.tris.push_back(rec);
     target.dirty = true;
+}
+
+// Applies a call or live-matrix transform to a triangle's resolved list-space geometry.
+void transformTriangle(RecTri& tri, const Aff& transform) {
+    if (tri.program.id != DrawProgram::Default2d) tri.local = transform.applied(tri.local);
+    else for (auto& vertex : tri.v) transform.mul(vertex.x, vertex.y, vertex.x, vertex.y);
 }
 
 void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector<int>& stack, bool deferWorld = false) {
@@ -7005,7 +7070,7 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         for (const auto& [span, delta] : live) {
             if (index < span->beginTri || index >= span->endTri) continue;
             if (deferWorld) tri.world = delta.applied(tri.world);
-            else for (auto& vertex : tri.v) delta.mul(vertex.x, vertex.y, vertex.x, vertex.y);
+            else transformTriangle(tri, delta);
             tri.z += delta.tz;
         }
     };
@@ -7016,11 +7081,76 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         if (tri.animation >= 0 && tri.animation < (int)g_hostAnims.size()) {
             auto& anim = g_hostAnims[(size_t)tri.animation];
             if (anim.hidden) return;
-            if (list.retained && !anim.frames.empty()) {
-                syncAnimationPalette(anim);
+            if (!anim.frames.empty()) {
                 int frame = anim.cur % (int)anim.frames.size();
                 if (frame < 0) frame += (int)anim.frames.size();
-                tri.tex = anim.frames[(size_t)frame];
+                if (tri.program.id == DrawProgram::Palette4bOverlay) {
+                    HostAnim* front = anim.overlayAnimation >= 0 &&
+                                      anim.overlayAnimation < (int)g_hostAnims.size()
+                        ? &g_hostAnims[(size_t)anim.overlayAnimation] : nullptr;
+                    size_t frontFrame = 0;
+                    if (front && !front->frames.empty()) {
+                        frontFrame = (size_t)((front->cur % (int)front->frames.size() +
+                                               (int)front->frames.size()) % (int)front->frames.size());
+                    }
+                    const bool indexedPair = front && !front->frames.empty() &&
+                        (size_t)frame < anim.paletteBits.size() && (size_t)frame < anim.index.size() &&
+                        !anim.index[(size_t)frame].empty() && anim.paletteBits[(size_t)frame] == 4 &&
+                        frontFrame < front->paletteBits.size() && frontFrame < front->index.size() &&
+                        !front->index[frontFrame].empty() && front->paletteBits[frontFrame] == 4;
+                    const int backWidth = (size_t)frame < anim.frameW.size() ? anim.frameW[(size_t)frame] : 0;
+                    const int backHeight = (size_t)frame < anim.frameH.size() ? anim.frameH[(size_t)frame] : 0;
+                    const int frontWidth = front && frontFrame < front->frameW.size()
+                        ? front->frameW[frontFrame] : 0;
+                    const int frontHeight = front && frontFrame < front->frameH.size()
+                        ? front->frameH[frontFrame] : 0;
+                    const int backIndices = indexedPair ? overlayIndexTexture(anim, (size_t)frame) : 0;
+                    const int frontIndices = indexedPair ? overlayIndexTexture(*front, frontFrame) : 0;
+                    if (backIndices > 0 && frontIndices > 0 && backWidth > 0 && backHeight > 0 &&
+                        frontWidth > 0 && frontHeight > 0) {
+                        syncAnimationPalette(anim);
+                        syncAnimationPalette(*front);
+                        tri.tex = backIndices;
+                        tri.program.frontIndex = frontIndices;
+                        tri.program.backPalette = overlayPaletteTexture(anim);
+                        tri.program.frontPalette = overlayPaletteTexture(*front);
+                        tri.program.backWidth = (float)(backWidth * 2);
+                        tri.program.frontScaleX = (float)backWidth / (float)frontWidth;
+                        tri.program.frontScaleY = (float)backHeight / (float)frontHeight;
+                    } else if ((size_t)frame < anim.paletteBits.size() &&
+                               anim.paletteBits[(size_t)frame] == 4 &&
+                               (size_t)frame < anim.index.size() && !anim.index[(size_t)frame].empty()) {
+                        syncAnimationPalette(anim);
+                        const int palette = overlayPaletteTexture(anim);
+                        const int indices = overlayIndexTexture(anim, (size_t)frame);
+                        const int width = (size_t)frame < anim.frameW.size() ? anim.frameW[(size_t)frame] : 0;
+                        if (palette > 0 && indices > 0 && width > 0) {
+                            tri.program = {};
+                            tri.program.id = DrawProgram::Palette4bTrans;
+                            tri.program.palette = palette;
+                            tri.program.indexWidth = (float)(width * 2);
+                            tri.tex = indices;
+                        } else {
+                            tri.program = {};
+                            tri.tex = anim.frames[(size_t)frame];
+                        }
+                    } else {
+                        syncAnimationPalette(anim);
+                        tri.program = {};
+                        tri.tex = anim.frames[(size_t)frame];
+                    }
+                } else if (tri.program.id == DrawProgram::Palette4bTrans) {
+                    syncAnimationPalette(anim);
+                    tri.program.palette = overlayPaletteTexture(anim);
+                    if (list.retained) {
+                        tri.tex = overlayIndexTexture(anim, (size_t)frame);
+                        const int width = (size_t)frame < anim.frameW.size() ? anim.frameW[(size_t)frame] : 0;
+                        tri.program.indexWidth = (float)(width * 2);
+                    }
+                } else if (list.retained) {
+                    syncAnimationPalette(anim);
+                    tri.tex = anim.frames[(size_t)frame];
+                }
             }
         }
         output.push_back(std::move(tri));
@@ -7039,7 +7169,7 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         appendDrawListTriangles(call.source, child, stack, deferWorld);
         for (auto tri : child) {
             if (deferWorld) tri.world = call.transform.applied(tri.world);
-            else for (auto& vertex : tri.v) call.transform.mul(vertex.x, vertex.y, vertex.x, vertex.y);
+            else transformTriangle(tri, call.transform);
             tri.z += call.transform.tz;
             tri.seq = call.seq;
             if (tri.inheritColour) {
@@ -7077,11 +7207,28 @@ std::vector<RecTri> drawListTriangles(int index) {
 }
 
 void submitRecTri(const RecTri& t) {
+    if (t.clearFlags) {
+        g_draw->addClear(t.v[0].r, t.v[0].g, t.v[0].b, t.v[0].a, t.clearFlags);
+        return;
+    }
     DrawVert v[3] = {t.v[0], t.v[1], t.v[2]};
+    if (t.program.id != DrawProgram::Default2d) {
+        const Aff world = t.world.applied(t.local);
+        DrawProgram program = t.program;
+        program.z = t.z;
+        if (program.id == DrawProgram::Palette4bTrans)
+            for (auto& vertex : v) vertex.z = t.z;
+        const int texture = program.id == DrawProgram::Palette4bOverlay ||
+                            program.id == DrawProgram::Palette4bTrans ? t.tex : 0;
+        g_draw->addTriangles(texture, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, 0, 0, t.selection,
+                             DrawWorld{world.a, world.b, world.c, world.d, world.tx, world.ty},
+                             DrawDepth{t.depthTest, t.depthWrite, t.depthStrict}, program);
+        return;
+    }
     for (auto& vertex : v) vertex.z = t.z;
     g_draw->addTriangles(t.tex, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi,
                          t.selection, DrawWorld{t.world.a, t.world.b, t.world.c, t.world.d, t.world.tx, t.world.ty},
-                         DrawDepth{t.depthTest, t.depthWrite});
+                         DrawDepth{t.depthTest, t.depthWrite, t.depthStrict});
 }
 
 // Retail frame order (ELF 0x4c360): lists execute in submission order. Only the entity
@@ -7528,11 +7675,32 @@ int GM_CDECL gm_schemeSetInterpolated(gmThread* a_thread) {
     return GM_OK;
 }
 
+// VMDRAWLIST.clear([flags]) (ELF 0x800e0) records command 4 with flags, default
+// VIDEO_COLOURSURFACEBLEND (9); more than one argument raises an exception. The flags
+// argument is read as a raw 32-bit value regardless of its type.
 int GM_CDECL gm_dlClear(gmThread* a_thread) {
+    if (a_thread->GetNumParams() > 1) return GM_EXCEPTION;
     gmTableObject* self = thisTable(a_thread);
     if (!self || !g_draw) return GM_OK;
-    const auto& c = listOf(self).colors.back();
-    g_draw->addClear(c[0], c[1], c[2], c[3]);
+    const int flags = a_thread->GetNumParams() == 1 ? a_thread->Param(0).m_value.m_int : 9;
+    DlState& list = listOf(self);
+    if (list.colors.empty()) return GM_OK;
+    const auto& c = list.colors.back();
+    RecTri rec;
+    rec.clearFlags = flags;
+    for (auto& vertex : rec.v) {
+        vertex.r = c[0];
+        vertex.g = c[1];
+        vertex.b = c[2];
+        vertex.a = c[3];
+    }
+    viewRect(rec.left, rec.right, rec.bottom, rec.top);
+    rec.processLayer = g_processDrawLayer;
+    rec.inheritColour = list.colourSet.empty() || !list.colourSet.back();
+    rec.seq = ++g_drawSeq;
+    if (!list.dirty) list.seq = rec.seq;
+    list.tris.push_back(rec);
+    list.dirty = true;
     return GM_OK;
 }
 
@@ -7549,8 +7717,11 @@ int GM_CDECL gm_dlDrawStatic(gmThread* a_thread) {
         if (!src.staticCapture || (src.tris.empty() && src.calls.empty())) continue;
         const auto triangles = drawListTriangles((int)i);
         if (li == 0) {
-            for (const auto& t : triangles)
-                g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, left, right, bottom, top, t.distLo, t.distHi);
+            for (const auto& t : triangles) {
+                if (t.clearFlags) g_draw->addClear(t.v[0].r, t.v[0].g, t.v[0].b, t.v[0].a, t.clearFlags);
+                else g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, left, right, bottom, top, t.distLo,
+                                          t.distHi);
+            }
             ++g_triCount;
         } else {
             const uint64_t seq = ++g_drawSeq;
@@ -7827,7 +7998,11 @@ int GM_CDECL gm_dlSetDistance(gmThread* a_thread) {
 // (0x417898/0x418b68) programs; DSBOUNCETHING has a body (0x416718) and a
 // rubber band (0x416b68). The host evaluates their RSX microcode on the CPU.
 // aPosition is plotVertex's x,y,z and aData its fourth and fifth arguments.
-enum EntityShaderProgram { kShaderNone = 0, kShaderLaserBody, kShaderLaserBeam, kShaderBounceBody, kShaderBounceBand };
+// The native Player class loads PlayerGet (0x419e88) as its shader 0 at 0x19fc44.
+// Unlike the CPU-evaluated programs above, it runs on the GPU (draw.cpp); retail's
+// only drawing list is created inside Player.pulse's `if(0)` block.
+enum EntityShaderProgram { kShaderNone = 0, kShaderLaserBody, kShaderLaserBeam, kShaderBounceBody, kShaderBounceBand,
+    kShaderPlayerGet };
 
 const std::vector<const char*>& entityShaderParamNames(int program) {
     static const std::vector<const char*> none;
@@ -7835,11 +8010,13 @@ const std::vector<const char*>& entityShaderParamNames(int program) {
     static const std::vector<const char*> beam{"aStartAng", "aMinHTH", "aMaxAmp", "aPercLen", "aLaserLen"};
     static const std::vector<const char*> bounce{"aCurve"};
     static const std::vector<const char*> band{"aAmpAngStart", "aAmpAngLen", "aMaxAmp", "aRadiusX", "aRadiusY"};
+    static const std::vector<const char*> playerGet{"pulsePerc", "pulseDir"};
     switch (program) {
     case kShaderLaserBody: return body;
     case kShaderLaserBeam: return beam;
     case kShaderBounceBody: return bounce;
     case kShaderBounceBand: return band;
+    case kShaderPlayerGet: return playerGet;
     default: return none;
     }
 }
@@ -7859,6 +8036,7 @@ int entityShaderProgram(gmMachine* machine, gmTableObject* entity, int index) {
         return index == 0 ? kShaderLaserBody : index == 1 ? kShaderLaserBeam : kShaderNone;
     if (name == "Platformer_EntityPacks_DSBounceThing")
         return index == 0 ? kShaderBounceBody : index == 1 ? kShaderBounceBand : kShaderNone;
+    if (name == "Platformer_Player") return index == 0 ? kShaderPlayerGet : kShaderNone;
     return kShaderNone;
 }
 
@@ -7929,16 +8107,20 @@ int GM_CDECL gm_shapeBindEntityShader(gmThread* a_thread) {
     return GM_OK;
 }
 
-// ENTITY.getVertexShaderParamIndex(index, name) (ELF 0x9a728). The returned
-// handle is opaque to scripts, which only pass it back to setVertexShaderParam.
+// ENTITY.getVertexShaderParamIndex([index,] name) (ELF 0x9a728). One argument
+// uses shader 0; other arities return null. The returned handle is opaque to
+// scripts, which only pass it back to setVertexShaderParam.
 int GM_CDECL gm_entityGetVertexShaderParamIndex(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    if (!self || a_thread->ParamType(1) != GM_STRING) {
+    const int count = a_thread->GetNumParams();
+    const int nameParam = count == 1 ? 0 : 1;
+    if (!self || (count != 1 && count != 2) || a_thread->ParamType(nameParam) != GM_STRING) {
         a_thread->PushNull();
         return GM_OK;
     }
-    const int program = entityShaderProgram(a_thread->GetMachine(), self, (int)a_thread->ParamFloatOrInt(0, 0));
-    const std::string name = a_thread->ParamString(1, "");
+    const int program = entityShaderProgram(a_thread->GetMachine(), self,
+        count == 1 ? 0 : (int)a_thread->ParamFloatOrInt(0, 0));
+    const std::string name = a_thread->ParamString(nameParam, "");
     const auto& names = entityShaderParamNames(program);
     for (size_t i = 0; i < names.size(); ++i) {
         if (name == names[i]) {
@@ -7950,19 +8132,61 @@ int GM_CDECL gm_entityGetVertexShaderParamIndex(gmThread* a_thread) {
     return GM_OK;
 }
 
-// VMDRAWLIST.setVertexShaderParam(entity, index, param, value) (ELF 0x809d8)
-// records a uniform for subsequent drawShape commands in the list.
+// VMDRAWLIST.setVertexShaderParam(entity, [index,] param, value) (ELF 0x809d8)
+// records a uniform for subsequent drawShape commands in the list. Three
+// arguments use shader 0.
 int GM_CDECL gm_dlSetVertexShaderParam(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    if (!self || a_thread->GetNumParams() < 4) return GM_OK;
-    const int program = entityShaderProgram(a_thread->GetMachine(), a_thread->ParamTable(0), (int)a_thread->ParamFloatOrInt(1, 0));
-    const int param = (int)a_thread->ParamFloatOrInt(2, -1);
+    const int count = a_thread->GetNumParams();
+    if (!self || (count != 3 && count != 4)) return GM_OK;
+    const int shift = count == 4 ? 1 : 0;
+    const int program = entityShaderProgram(a_thread->GetMachine(), a_thread->ParamTable(0),
+        shift ? (int)a_thread->ParamFloatOrInt(1, 0) : 0);
+    const int param = (int)a_thread->ParamFloatOrInt(1 + shift, -1);
     if (program == kShaderNone || param < 0 || param >= (int)entityShaderParamNames(program).size()) return GM_OK;
     auto& params = listOf(self).shaderParams;
     auto found = params.find(program);
     if (found == params.end()) found = params.emplace(program, std::array<float, 8>{}).first;
-    found->second[param] = a_thread->ParamFloatOrInt(3, 0.0f);
+    found->second[param] = a_thread->ParamFloatOrInt(2 + shift, 0.0f);
     return GM_OK;
+}
+
+// PlayerGet shapes reach the GPU in object space: plotVertex's x, y, z are aPosition and
+// its fourth and fifth arguments aDetail. The list matrix and colour (aColor) still apply.
+void emitPlayerGetShape(gmMachine* machine, gmTableObject* list, gmTableObject* shape, int type,
+                        const DrawProgram& program) {
+    const gmVariable vertices = shape->Get(machine, "points");
+    if (vertices.m_type != GM_TABLE) return;
+    auto* points = (gmTableObject*)GM_MOBJECT(machine, vertices.m_value.m_ref);
+    auto triangle = [&](int a, int b, int c) {
+        float x[3], y[3], z[3], u[3], v[3];
+        const int indices[] = {a, b, c};
+        for (int j = 0; j < 3; ++j) {
+            const gmVariable entry = points->Get(indices[j]);
+            if (entry.m_type != GM_TABLE) return;
+            auto* point = (gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref);
+            x[j] = fieldFloat(point, machine, "x", 0);
+            y[j] = fieldFloat(point, machine, "y", 0);
+            z[j] = fieldFloat(point, machine, "z", 0);
+            u[j] = fieldFloat(point, machine, "u", 0);
+            v[j] = fieldFloat(point, machine, "v", 0);
+        }
+        submitTri(drawListIndex(list), 0, x[0], y[0], u[0], v[0], x[1], y[1], u[1], v[1], x[2], y[2], u[2], v[2],
+                  list, program, z);
+    };
+    const int count = points->Count();
+    if (type == kShapeQuads) {
+        for (int i = 0; i + 3 < count; i += 4) {
+            triangle(i, i + 1, i + 2);
+            triangle(i, i + 2, i + 3);
+        }
+    } else if (type == kShapeTriangles) {
+        for (int i = 0; i + 2 < count; i += 3) triangle(i, i + 1, i + 2);
+    } else if (type == kShapeTriangleStrip) {
+        for (int i = 0; i + 2 < count; ++i) triangle(i, i + 1, i + 2);
+    } else if (type == kShapeTriangleFan) {
+        for (int i = 1; i + 1 < count; ++i) triangle(0, i, i + 1);
+    }
 }
 
 void emitTexturedShape(gmMachine* machine, gmTableObject* list, gmTableObject* shape, int handle, bool flipV = false) {
@@ -7971,6 +8195,13 @@ void emitTexturedShape(gmMachine* machine, gmTableObject* list, gmTableObject* s
     int type;
     readPoints(machine, shape, xy, type, zs);
     const gmVariable shader = shape->Get(machine, "_hostShaderProg");
+    if (shader.m_type == GM_INT && shader.m_value.m_int == kShaderPlayerGet) {
+        auto& params = listOf(list).shaderParams;
+        const auto found = params.find(kShaderPlayerGet);
+        const std::array<float, 8> uniforms = found == params.end() ? std::array<float, 8>{} : found->second;
+        emitPlayerGetShape(machine, list, shape, type, DrawProgram{DrawProgram::PlayerGet, uniforms[0], uniforms[1]});
+        return;
+    }
     if (shader.m_type == GM_INT && shader.m_value.m_int != kShaderNone) {
         const int program = shader.m_value.m_int;
         auto& params = listOf(list).shaderParams;
@@ -8204,18 +8435,68 @@ int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
     int handle = 0;
     int animationId = -1;
     gmTableObject* shape = nullptr;
+    DrawProgram animationProgram;
     if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
         auto* animTable = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(0).m_value.m_ref);
         const gmVariable custom = animTable->Get(machine, "_hostShape");
         if (custom.m_type == GM_TABLE) shape = (gmTableObject*)GM_MOBJECT(machine, custom.m_value.m_ref);
         if (HostAnim* anim = hostAnimFromTable(animTable, machine)) {
-            syncAnimationPalette(*anim);
             animationId = (int)(anim - g_hostAnims.data());
             const int nframes = (int)anim->frames.size();
             if (nframes > 0) {
                 int cur = anim->cur % nframes;
                 if (cur < 0) cur += nframes;
-                handle = anim->frames[(size_t)cur];
+                if (anim->overlayAnimation >= 0 && anim->overlayAnimation < (int)g_hostAnims.size()) {
+                    HostAnim& front = g_hostAnims[(size_t)anim->overlayAnimation];
+                    const size_t backFrame = (size_t)cur;
+                    const size_t frontFrame = front.frames.empty() ? 0 :
+                        (size_t)((front.cur % (int)front.frames.size() + (int)front.frames.size()) %
+                                 (int)front.frames.size());
+                    const bool indexedPair = backFrame < anim->paletteBits.size() &&
+                        frontFrame < front.paletteBits.size() && anim->paletteBits[backFrame] == 4 &&
+                        front.paletteBits[frontFrame] == 4;
+                    const int backWidth = backFrame < anim->frameW.size() ? anim->frameW[backFrame] : 0;
+                    const int backHeight = backFrame < anim->frameH.size() ? anim->frameH[backFrame] : 0;
+                    const int frontWidth = frontFrame < front.frameW.size() ? front.frameW[frontFrame] : 0;
+                    const int frontHeight = frontFrame < front.frameH.size() ? front.frameH[frontFrame] : 0;
+                    const int backIndices = indexedPair ? overlayIndexTexture(*anim, backFrame) : 0;
+                    const int frontIndices = indexedPair ? overlayIndexTexture(front, frontFrame) : 0;
+                    if (indexedPair) {
+                        syncAnimationPalette(*anim);
+                        syncAnimationPalette(front);
+                    }
+                    const int backPalette = indexedPair ? overlayPaletteTexture(*anim) : 0;
+                    const int frontPalette = indexedPair ? overlayPaletteTexture(front) : 0;
+                    if (backIndices > 0 && frontIndices > 0 && backPalette > 0 && frontPalette > 0 &&
+                        backWidth > 0 && backHeight > 0 && frontWidth > 0 && frontHeight > 0) {
+                        animationProgram.id = DrawProgram::Palette4bOverlay;
+                        animationProgram.frontIndex = frontIndices;
+                        animationProgram.backPalette = backPalette;
+                        animationProgram.frontPalette = frontPalette;
+                        animationProgram.backWidth = (float)(backWidth * 2);
+                        animationProgram.frontScaleX = (float)backWidth / (float)frontWidth;
+                        animationProgram.frontScaleY = (float)backHeight / (float)frontHeight;
+                        handle = backIndices;
+                    }
+                }
+                if (animationProgram.id == DrawProgram::Default2d &&
+                    (size_t)cur < anim->paletteBits.size() && anim->paletteBits[(size_t)cur] == 4 &&
+                    (size_t)cur < anim->index.size() && !anim->index[(size_t)cur].empty()) {
+                    syncAnimationPalette(*anim);
+                    const int frameWidth = (size_t)cur < anim->frameW.size() ? anim->frameW[(size_t)cur] : 0;
+                    const int indices = overlayIndexTexture(*anim, (size_t)cur);
+                    const int palette = overlayPaletteTexture(*anim);
+                    if (indices > 0 && palette > 0 && frameWidth > 0) {
+                        animationProgram.id = DrawProgram::Palette4bTrans;
+                        animationProgram.palette = palette;
+                        animationProgram.indexWidth = (float)(frameWidth * 2);
+                        handle = indices;
+                    }
+                }
+                if (animationProgram.id == DrawProgram::Default2d) {
+                    syncAnimationPalette(*anim);
+                    handle = anim->frames[(size_t)cur];
+                }
             }
         } else {
             gmVariable path = animTable->Get(machine, "path");
@@ -8226,7 +8507,9 @@ int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
         }
     }
     const int previousAnimation = g_recordAnimation;
+    const DrawProgram previousProgram = g_recordProgram;
     g_recordAnimation = animationId;
+    g_recordProgram = animationProgram;
     if (shape) {
         emitTexturedShape(machine, list, shape, handle, true);
     } else if (handle > 0) {
@@ -8234,6 +8517,7 @@ int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
         emitTexTri(list, handle, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0);
     } else emitQuad(list, 0.0f, 0.0f, 1.0f, 1.0f);
     g_recordAnimation = previousAnimation;
+    g_recordProgram = previousProgram;
     return GM_OK;
 }
 
@@ -10458,6 +10742,7 @@ int GM_CDECL gm_bodyObjectID(gmThread* a_thread) {
 int GM_CDECL gm_bodyMinPos(gmThread* thread);
 int GM_CDECL gm_bodyMaxPos(gmThread* thread);
 int GM_CDECL gm_bodyAABB(gmThread* thread);
+int GM_CDECL gm_bodyGetEntity(gmThread* thread);
 
 gmVariable makeBody(gmMachine* machine) {
     gmTableObject* body = machine->AllocTableObject();
@@ -10510,6 +10795,7 @@ gmVariable makeBody(gmMachine* machine) {
     bindMethod(machine, body, "setShapeCategoriesToCollideWith", gm_bodySetShapeMask);
     bindMethod(machine, body, "getShapeCategoriesToCollideWith", gm_bodyGetShapeMask);
     bindMethod(machine, body, "getObjectID", gm_bodyObjectID);
+    bindMethod(machine, body, "getEntity", gm_bodyGetEntity);
     bindMethod(machine, body, "getShapeObjectID", gm_bodyShapeID);
     bindMethod(machine, body, "isContainsShape", gm_bodyContainsShape);
     bindMethod(machine, body, "getDir", gm_bodyGetDir);
@@ -11742,13 +12028,30 @@ int GM_CDECL gm_entitySetIsStaticDraw(gmThread* thread) { return entityDrawFlag(
 // Sauce layers are rebuilt by drawSauceEntity rather than cached by scheme ID.
 int GM_CDECL gm_redrawSauceBase(gmThread*) { return GM_OK; }
 
+int GM_CDECL gm_entityIsGround(gmThread* a_thread);
+
+gmThread::State callEntityGroundMethod(gmMachine& machine, gmTableObject* shell, bool& ground) {
+    ground = false;
+    gmTableObject* behavior = behaviorForEntityShell(&machine, shell);
+    if (!behavior) return gmThread::KILLED;
+    const gmVariable method = behavior->Get(&machine, "isGround");
+    if (method.m_type != GM_FUNCTION) return gmThread::KILLED;
+    auto* function = (gmFunctionObject*)GM_MOBJECT(&machine, method.m_value.m_ref);
+    if (function->m_cFunction == gm_entityIsGround) return gmThread::KILLED;
+    gmVariable result(GM_NULL, 0);
+    const gmThread::State state = callFunction(machine, function, gmVariable(behavior), nullptr, 0, &result);
+    if (state != gmThread::KILLED) return state;
+    ground = (result.m_type == GM_INT && result.m_value.m_int != 0) ||
+        (result.m_type == GM_FLOAT && result.m_value.m_float != 0.0f);
+    return gmThread::KILLED;
+}
+
 int GM_CDECL gm_entityIsGround(gmThread* a_thread) {
     gmTableObject* shell = thisTable(a_thread);
     gmMachine* machine = a_thread->GetMachine();
-    gmTableObject* self = behaviorForEntityShell(machine, shell);
-    if (!self) self = shell;
-    const std::string name = entityInstanceTypeName(self, machine);
-    const bool ground = name.find("Ground") != std::string::npos || name.find("Wall") != std::string::npos;
+    bool ground = false;
+    const gmThread::State state = callEntityGroundMethod(*machine, shell, ground);
+    if (state != gmThread::KILLED) return GM_EXCEPTION;
     a_thread->PushInt(ground ? 1 : 0);
     return GM_OK;
 }
@@ -12203,9 +12506,17 @@ int GM_CDECL gm_bodyGetEntity(gmThread* a_thread) {
         a_thread->PushNull();
         return GM_OK;
     }
-    gmVariable ent = self->Get(a_thread->GetMachine(), "_hostEntity");
-    if (ent.m_type == GM_TABLE) a_thread->Push(ent);
-    else a_thread->PushNull();
+    gmMachine* machine = a_thread->GetMachine();
+    gmVariable ent = self->Get(machine, "_hostEntity");
+    if (ent.m_type != GM_TABLE) {
+        const gmVariable physics = self->Get(machine, "_hostPhysics");
+        if (physics.m_type == GM_TABLE)
+            ent = ((gmTableObject*)GM_MOBJECT(machine, physics.m_value.m_ref))->Get(machine, "_hostOwner");
+    }
+    if (ent.m_type == GM_TABLE)
+        a_thread->PushTable(behaviorForEntityShell(machine, (gmTableObject*)GM_MOBJECT(machine, ent.m_value.m_ref)));
+    else
+        a_thread->PushNull();
     return GM_OK;
 }
 
@@ -14432,6 +14743,7 @@ int GM_CDECL gm_shapeDef(gmThread* a_thread) {
     bindMethod(machine, table, "getRestitution", gm_shapeGetRestitution);
     bindMethod(machine, table, "setCollisionCategory", gm_shapeSetCollisionCategory);
     bindMethod(machine, table, "setCategoriesToCollideWith", gm_bodySetCollisionMask);
+    bindMethod(machine, table, "getCategoriesToCollideWith", gm_bodyGetCollisionMask);
     a_thread->PushTable(table);
     return GM_OK;
 }
@@ -16523,6 +16835,20 @@ int GM_CDECL gm_animNop(gmThread* a_thread) {
     return GM_OK;
 }
 
+int GM_CDECL gm_animAttachOverlay(gmThread* thread) {
+    auto* machine = thread->GetMachine();
+    HostAnim* base = hostAnimFromTable(thisTable(thread), machine);
+    if (!base || thread->GetNumParams() < 1 || thread->ParamType(0) != GM_TABLE) {
+        thread->PushNull();
+        return GM_OK;
+    }
+    auto* overlay = (gmTableObject*)GM_MOBJECT(machine, thread->Param(0).m_value.m_ref);
+    const gmVariable id = overlay->Get(machine, "_hostAnim");
+    base->overlayAnimation = id.m_type == GM_INT ? id.m_value.m_int : -1;
+    thread->PushNull();
+    return GM_OK;
+}
+
 int GM_CDECL gm_animSetPlayTime(gmThread* a_thread) {
     if (HostAnim* anim = hostAnimFromTable(thisTable(a_thread), a_thread->GetMachine())) {
         anim->playMs = a_thread->ParamFloatOrInt(0, 0.0f);
@@ -16865,6 +17191,7 @@ int GM_CDECL gm_animSetPaletteBank(gmThread* thread) {
 
 void bindHostAnimMethods(gmMachine* machine, gmTableObject* anim) {
     bindMethod(machine, anim, "getTextureExt", gm_animTextureExt);
+    bindMethod(machine, anim, "attachOverlayAnim", gm_animAttachOverlay);
     bindMethod(machine, anim, "setShape", gm_animSetShape);
     bindMethod(machine, anim, "setAnimSequence", gm_animSetSequence);
     bindMethod(machine, anim, "playAnimToFrame", gm_animPlayToFrame);
@@ -16917,6 +17244,7 @@ int loadHostAnimation(gmThread* a_thread, bool entityOwned, bool moduleOwned) {
         loaded.frameH = src.frameH;
         loaded.index = src.index;
         loaded.paletteBits = src.paletteBits;
+        loaded.overlayFrameTextures = src.overlayFrameTextures;
         loaded.srcW = src.srcW;
         loaded.srcH = src.srcH;
         loaded.indexed = src.indexed;
@@ -16930,7 +17258,8 @@ int loadHostAnimation(gmThread* a_thread, bool entityOwned, bool moduleOwned) {
             for (auto& frame : file.frames) {
                 loaded.rgbaCache.push_back(std::move(frame.rgba));
                 int handle = 0;
-                if (g_draw && g_draw->ready() && !loaded.rgbaCache.back().empty())
+                const bool palette4 = frame.paletteBits == 4 && !frame.index.empty();
+                if (g_draw && g_draw->ready() && !loaded.rgbaCache.back().empty() && !palette4)
                     handle = g_draw->upload(loaded.rgbaCache.back().data(), frame.width, frame.height);
                 loaded.frames.push_back(handle);
                 loaded.index.push_back(std::move(frame.index));
@@ -17242,6 +17571,7 @@ void ensureVideoLibrary(gmMachine& machine) {
     bindVideoFn("flushStaticSurface", gm_flushStaticSurface);
     bindVideoFn("isPointInView", gm_videoIsPointInView);
     bindDrawSurface(&machine, video);
+    bindMethod(&machine, video, "clear", gm_videoClear);
     bindMethod(&machine, video, "unloadTextureByHandle", gm_videoUnloadTextureByHandle);
     bindMethod(&machine, video, "unloadTexture", gm_videoUnloadTexture);
     bindMethod(&machine, video, "getTextureMemFree", gm_videoGetTextureMemFree);
@@ -18088,6 +18418,7 @@ void ensureGlobalShapeDef(gmMachine& machine) {
     bindMethod(&machine, table, "setMass", gm_shapeSetMass);
     bindMethod(&machine, table, "setCollisionCategory", gm_shapeSetCollisionCategory);
     bindMethod(&machine, table, "setCategoriesToCollideWith", gm_bodySetCollisionMask);
+    bindMethod(&machine, table, "getCategoriesToCollideWith", gm_bodyGetCollisionMask);
     machine.GetGlobals()->Set(&machine, "g_ShapeDef1", gmVariable(table));
 }
 
@@ -20627,7 +20958,9 @@ public:
         machine.GetGlobals()->Set(&machine, "__ss_preSolvedContacts", gmVariable(GM_NULL, 0));
     }
 
-    bool hasPreSolveCallbacks() const { return callbackPhysicsHeld; }
+    bool callbackMayHaveChanged(gmTableObject* entity) const {
+        return entity && callbackEntities.contains(entity);
+    }
 
     void retainCurrentPhysics() {
         callbackPhysicsHeld = false;
@@ -20662,6 +20995,8 @@ public:
             holdCallbackPhysics();
             holdEntityPhysics(pair.first);
             holdEntityPhysics(pair.second);
+            callbackEntities.insert(pair.first);
+            callbackEntities.insert(pair.second);
             const gmVariable physics = pair.first->Get(&machine, "PhysicsData");
             if (physics.m_type != GM_TABLE) continue;
             auto* snapshot = machine.AllocTableObject();
@@ -20770,6 +21105,7 @@ private:
     gmTableObject* roots;
     bool callbackPhysicsHeld = false;
     bool collectionSuspended = false, collectionWasEnabled = true;
+    std::unordered_set<gmTableObject*> callbackEntities;
     std::vector<Event> events;
 };
 
@@ -20789,7 +21125,7 @@ HostGround refreshSolverGround(gmMachine& machine, const HostGround& ground) {
 PolySep solveBodyGround(gmMachine& machine, gmTableObject* entity, gmTableObject* body,
                        const HostGround& ground, HostContactEvents& events, gmTableObject** hitBody = nullptr) {
     auto surface = [&] {
-        return events.hasPreSolveCallbacks() ? refreshSolverGround(machine, ground) : ground;
+        return events.callbackMayHaveChanged(ground.entity) ? refreshSolverGround(machine, ground) : ground;
     };
     auto invalid = [&] {
         return fieldFloat(body, &machine, "_hostRetired", 0) != 0 ||
@@ -20844,10 +21180,13 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
         if (ground.entity != player) solveBodyGround(machine, player, body, ground, events);
     if (fieldFloat(body, &machine, "_hostRetired", 0) != 0 ||
         fieldFloat(player, &machine, "_hostEnabled", 1) == 0) return;
-    std::vector<HostGround> refreshed;
-    if (events.hasPreSolveCallbacks())
-        for (const auto& ground : cachedGrounds) refreshed.push_back(refreshSolverGround(machine, ground));
-    const auto& grounds = events.hasPreSolveCallbacks() ? refreshed : cachedGrounds;
+    std::unordered_map<gmTableObject*, HostGround> refreshed;
+    auto currentGround = [&](const HostGround& ground) -> const HostGround& {
+        if (!events.callbackMayHaveChanged(ground.entity)) return ground;
+        auto [it, inserted] = refreshed.try_emplace(ground.entity);
+        if (inserted) it->second = refreshSolverGround(machine, ground);
+        return it->second;
+    };
     g_playerContacts.clear();
     gmVariable physics = player->Get(&machine, "PhysicsData");
     g_playerPhysics = physics.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref) : nullptr;
@@ -20884,7 +21223,8 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
     for (int iter = 0; iter < 4; ++iter) {
         float bestPen = 0.0f;
         PolySep best;
-        for (const auto& ground : grounds) {
+        for (const auto& cachedGround : cachedGrounds) {
+            const auto& ground = currentGround(cachedGround);
             if (ground.entity == player) continue;
             const PolySep sep = separateGroundGeometry(ground, x, y, radius, &machine, body, 0, true);
             if (sep.pen <= bestPen) continue;
@@ -20899,7 +21239,8 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
         y += best.ny * step;
     }
     bool bounced = false;
-    for (const auto& ground : grounds) {
+    for (const auto& cachedGround : cachedGrounds) {
+        const auto& ground = currentGround(cachedGround);
         if (ground.entity == player) continue;
         const PolySep contact = separateGroundGeometry(ground, x, y, radius, &machine, body, 0, true);
         if (!contact.hit || contact.pen < -0.00001f) continue;
@@ -20927,7 +21268,8 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
         float bestAlignment = -1;
         PolySep glue;
         bool haveGlue = false;
-        for (const auto& ground : grounds) {
+        for (const auto& cachedGround : cachedGrounds) {
+            const auto& ground = currentGround(cachedGround);
             if (ground.entity == player) continue;
             const PolySep sep = separateGroundGeometry(ground, x, y, radius, &machine, body, stickySnap, true);
             if (sep.pen < -stickySnap || !groundHangable(machine, ground) || styleOf(ground.entity) != 0) continue;
@@ -20957,7 +21299,8 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
     PolySep walkContact, wallContact;
     float walkNx = 0.0f, walkNy = 1.0f, walkPen = -1.0e9f;
     float wallNx = 0.0f, wallNy = 1.0f, wallPen = -1.0e9f;
-    for (const auto& ground : grounds) {
+    for (const auto& cachedGround : cachedGrounds) {
+        const auto& ground = currentGround(cachedGround);
         auto* table = ground.entity;
         if (table == player) continue;
         const PolySep sep = separateGroundGeometry(ground, x, y, radius, &machine, body, 0, true);
@@ -21002,7 +21345,8 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
         float best = -1.0f;
         for (const PlayerContact& contact : g_playerContacts) {
             if (!contact.ground) continue;
-            if (std::none_of(grounds.begin(), grounds.end(), [&](const HostGround& ground) {
+            if (std::none_of(cachedGrounds.begin(), cachedGrounds.end(), [&](const HostGround& cachedGround) {
+                const auto& ground = currentGround(cachedGround);
                 return ground.entity == contact.ground && groundHangable(machine, ground);
             })) continue;
             gmVariable cd = contact.ground->Get(&machine, "configureData");
@@ -21116,7 +21460,13 @@ void activatePlayScreen(gmMachine& machine, const gmVariable& mainVar, int sx, i
             if (name.m_type != GM_STRING) continue;
             const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
             if (!text || std::strstr(text, "Process") || std::strstr(text, "Platformer_Player")) continue;
-            if (std::strstr(text, "Ground") || std::strstr(text, "Wall")) continue;
+            bool registeredGround = false;
+            const gmThread::State groundState = callEntityGroundMethod(machine, table, registeredGround);
+            if (groundState != gmThread::KILLED) {
+                if (failed(groundState)) dumpLog(machine);
+                continue;
+            }
+            if (registeredGround) continue;
             if (entityIsVehicle(table, &machine) && fieldFloat(table, &machine, "shouldRegister", 1) == 0) continue;
             ensureEntityConfigured(machine, table);
             const bool occupied = entityOccupiesScreen(&machine, table, sx, sy);
@@ -21124,7 +21474,15 @@ void activatePlayScreen(gmMachine& machine, const gmVariable& mainVar, int sx, i
             // enterCurrentScreen may already have activated or culled this entity.
             if (occupied == wasEnabled) continue;
             if (occupied) {
-                callMethod(machine, value, "reset", nullptr, 0, nullptr);
+                gmVariable reconfigure(1);
+                if (table->Get(&machine, "isConfiguresOnScreenChange").m_type == GM_FUNCTION &&
+                    failed(callMethod(machine, value, "isConfiguresOnScreenChange", nullptr, 0, &reconfigure))) {
+                    dumpLog(machine);
+                    continue;
+                }
+                if ((reconfigure.m_type == GM_INT && reconfigure.m_value.m_int != 0) ||
+                    (reconfigure.m_type == GM_FLOAT && reconfigure.m_value.m_float != 0))
+                    callMethod(machine, value, "reset", nullptr, 0, nullptr);
                 callMethod(machine, value, "setIsEnabled", &enabled, 1, nullptr);
                 callMethod(machine, value, "onEnable", nullptr, 0, nullptr);
             } else {
@@ -21201,10 +21559,13 @@ void settleMover(gmMachine& machine, const std::vector<HostGround>& cachedGround
             if (ground.entity != entity) solveBodyGround(machine, entity, body, ground, *events);
     if (fieldFloat(body, &machine, "_hostRetired", 0) != 0 ||
         fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) return;
-    std::vector<HostGround> refreshed;
-    if (events && events->hasPreSolveCallbacks())
-        for (const auto& ground : cachedGrounds) refreshed.push_back(refreshSolverGround(machine, ground));
-    const auto& grounds = events && events->hasPreSolveCallbacks() ? refreshed : cachedGrounds;
+        std::unordered_map<gmTableObject*, HostGround> refreshed;
+        auto currentGround = [&](const HostGround& ground) -> const HostGround& {
+            if (!events || !events->callbackMayHaveChanged(ground.entity)) return ground;
+            auto [it, inserted] = refreshed.try_emplace(ground.entity);
+            if (inserted) it->second = refreshSolverGround(machine, ground);
+            return it->second;
+        };
     float x = 0.0f, y = 0.0f, radius = 0.35f;
     bodyCircle(&machine, body, x, y, radius);
     const float ox = x - fieldFloat(body, &machine, "x", 0.0f);
@@ -21215,7 +21576,8 @@ void settleMover(gmMachine& machine, const std::vector<HostGround>& cachedGround
     for (int iter = 0; iter < 3; ++iter) {
         float bestPen = 0.0f;
         PolySep best;
-        for (const auto& ground : grounds) {
+        for (const auto& cachedGround : cachedGrounds) {
+            const auto& ground = currentGround(cachedGround);
             const PolySep sep = separateGroundGeometry(ground, x, y, radius, &machine, body, 0, true);
             if (!sep.hit || sep.pen <= bestPen) continue;
             bestPen = sep.pen;
@@ -21225,7 +21587,8 @@ void settleMover(gmMachine& machine, const std::vector<HostGround>& cachedGround
         x += best.nx * bestPen;
         y += best.ny * bestPen;
     }
-    for (const auto& ground : grounds) {
+    for (const auto& cachedGround : cachedGrounds) {
+        const auto& ground = currentGround(cachedGround);
         const PolySep sep = separateGroundGeometry(ground, x, y, radius, &machine, body, 0, true);
         if (!sep.hit || sep.pen < -0.02f) continue;
         const float restitution = sep.pen >= -0.00001f ? contactRestitution(machine, sep) : 0;
@@ -21262,14 +21625,19 @@ float mixedContactFriction(gmMachine& machine, gmTableObject* body, gmTableObjec
 }
 
 void resolveBodyContact(gmMachine& machine, gmTableObject* body, const PolySep& contact,
-                         float inverseInertia, float surfaceVX, float surfaceVY, gmTableObject* surface) {
+                         float inverseInertia, float surfaceVX, float surfaceVY, gmTableObject* surface,
+                         float inverseSurfaceMass = 0, float inverseSurfaceInertia = 0) {
     const float inverseMass = 1 / fieldFloat(body, &machine, "mass", 1);
+    const float relativeInverseMass = inverseMass + inverseSurfaceMass;
     const float friction = mixedContactFriction(machine, body, surface);
-    float x = 0, y = 0;
+    float x = 0, y = 0, sx = 0, sy = 0;
     bodyWorldMassCenter(&machine, body, x, y);
+    bodyWorldMassCenter(&machine, surface, sx, sy);
     float vx = fieldFloat(body, &machine, "vx", 0) - surfaceVX;
     float vy = fieldFloat(body, &machine, "vy", 0) - surfaceVY;
     float omega = inverseInertia > 0 ? fieldFloat(body, &machine, "rotateVel", 0) : 0;
+    float surfaceOmega = inverseSurfaceInertia > 0 ? fieldFloat(surface, &machine, "rotateVel", 0) : 0;
+    float surfaceDeltaVX = 0, surfaceDeltaVY = 0;
     const int points = contact.tangentRadius > 0.0001f ? 2 : 1;
     float normalImpulse[2]{}, tangentImpulse[2]{};
     float velocityBias[2]{};
@@ -21279,7 +21647,10 @@ void resolveBodyContact(gmMachine& machine, gmTableObject* body, const PolySep& 
         const float rx = contact.qx - contact.ny * tangent - x;
         const float ry = contact.qy + contact.nx * tangent - y;
         const float normalMoment = rx * contact.ny - ry * contact.nx;
-        const float speed = vx * contact.nx + vy * contact.ny + omega * normalMoment;
+        const float surfaceNormalMoment = (contact.qx - contact.ny * tangent - sx) * contact.ny -
+            (contact.qy + contact.nx * tangent - sy) * contact.nx;
+        const float speed = vx * contact.nx + vy * contact.ny + omega * normalMoment -
+            surfaceOmega * surfaceNormalMoment;
         if (speed < -0.0005f) velocityBias[i] = -restitution * speed;
     }
     for (int iteration = 0; iteration < 16; ++iteration) {
@@ -21289,28 +21660,78 @@ void resolveBodyContact(gmMachine& machine, gmTableObject* body, const PolySep& 
             const float ry = contact.qy + contact.nx * tangent - y;
             const float normalMoment = rx * contact.ny - ry * contact.nx;
             const float tangentMoment = rx * contact.nx + ry * contact.ny;
-            const float normalSpeed = vx * contact.nx + vy * contact.ny + omega * normalMoment;
+            const float srx = contact.qx - contact.ny * tangent - sx;
+            const float sry = contact.qy + contact.nx * tangent - sy;
+            const float surfaceNormalMoment = srx * contact.ny - sry * contact.nx;
+            const float surfaceTangentMoment = srx * contact.nx + sry * contact.ny;
+            const float normalSpeed = vx * contact.nx + vy * contact.ny + omega * normalMoment -
+                surfaceOmega * surfaceNormalMoment;
             const float nextNormal = std::max(0.0f, normalImpulse[i] -
-                (normalSpeed - velocityBias[i]) / (inverseMass + normalMoment * normalMoment * inverseInertia));
+                (normalSpeed - velocityBias[i]) / (relativeInverseMass +
+                    normalMoment * normalMoment * inverseInertia +
+                    surfaceNormalMoment * surfaceNormalMoment * inverseSurfaceInertia));
             const float normalDelta = nextNormal - normalImpulse[i];
             normalImpulse[i] = nextNormal;
-            vx += contact.nx * normalDelta * inverseMass;
-            vy += contact.ny * normalDelta * inverseMass;
+            vx += contact.nx * normalDelta * relativeInverseMass;
+            vy += contact.ny * normalDelta * relativeInverseMass;
             omega += normalMoment * normalDelta * inverseInertia;
-            const float tangentSpeed = -vx * contact.ny + vy * contact.nx + omega * tangentMoment;
+            surfaceDeltaVX -= contact.nx * normalDelta * inverseSurfaceMass;
+            surfaceDeltaVY -= contact.ny * normalDelta * inverseSurfaceMass;
+            surfaceOmega -= surfaceNormalMoment * normalDelta * inverseSurfaceInertia;
+            const float tangentSpeed = -vx * contact.ny + vy * contact.nx + omega * tangentMoment -
+                surfaceOmega * surfaceTangentMoment;
             const float nextTangent = std::clamp(tangentImpulse[i] -
-                tangentSpeed / (inverseMass + tangentMoment * tangentMoment * inverseInertia),
+                tangentSpeed / (relativeInverseMass + tangentMoment * tangentMoment * inverseInertia +
+                    surfaceTangentMoment * surfaceTangentMoment * inverseSurfaceInertia),
                 -friction * nextNormal, friction * nextNormal);
             const float tangentDelta = nextTangent - tangentImpulse[i];
             tangentImpulse[i] = nextTangent;
-            vx -= contact.ny * tangentDelta * inverseMass;
-            vy += contact.nx * tangentDelta * inverseMass;
+            vx -= contact.ny * tangentDelta * relativeInverseMass;
+            vy += contact.nx * tangentDelta * relativeInverseMass;
             omega += tangentMoment * tangentDelta * inverseInertia;
+            surfaceDeltaVX += contact.ny * tangentDelta * inverseSurfaceMass;
+            surfaceDeltaVY -= contact.nx * tangentDelta * inverseSurfaceMass;
+            surfaceOmega -= surfaceTangentMoment * tangentDelta * inverseSurfaceInertia;
         }
     }
-    body->Set(&machine, "vx", gmVariable(vx + surfaceVX));
-    body->Set(&machine, "vy", gmVariable(vy + surfaceVY));
+    body->Set(&machine, "vx", gmVariable(vx + surfaceVX + surfaceDeltaVX));
+    body->Set(&machine, "vy", gmVariable(vy + surfaceVY + surfaceDeltaVY));
     body->Set(&machine, "rotateVel", gmVariable(omega));
+    if (inverseSurfaceMass > 0) {
+        surface->Set(&machine, "vx", gmVariable(surfaceVX + surfaceDeltaVX));
+        surface->Set(&machine, "vy", gmVariable(surfaceVY + surfaceDeltaVY));
+    }
+    if (inverseSurfaceInertia > 0) surface->Set(&machine, "rotateVel", gmVariable(surfaceOmega));
+    if ((inverseSurfaceMass > 0 || inverseSurfaceInertia > 0) &&
+        (normalImpulse[0] != 0 || normalImpulse[1] != 0 || tangentImpulse[0] != 0 || tangentImpulse[1] != 0) &&
+        fieldFloat(surface, &machine, "_hostSleeping", 0) != 0)
+        wakeBody(&machine, surface);
+}
+
+void resolveFiniteContactPosition(gmMachine& machine, gmTableObject* a, gmTableObject* b,
+                                  const PolySep& contact, float invMassA, float invInertiaA,
+                                  float invMassB, float invInertiaB) {
+    const float weightA = invMassA > 0 ? 1.0f : 0.0f;
+    const float weightB = invMassB > 0 ? 1.0f : 0.0f;
+    const float inertiaA = fieldFloat(a, &machine, "mass", 0) * invInertiaA;
+    const float inertiaB = fieldFloat(b, &machine, "mass", 0) * invInertiaB;
+    float ax = 0, ay = 0, bx = 0, by = 0;
+    bodyWorldMassCenter(&machine, a, ax, ay);
+    bodyWorldMassCenter(&machine, b, bx, by);
+    const float momentA = (contact.qx - ax) * contact.ny - (contact.qy - ay) * contact.nx;
+    const float momentB = (contact.qx - bx) * contact.ny - (contact.qy - by) * contact.nx;
+    const float effective = weightA + weightB + inertiaA * momentA * momentA + inertiaB * momentB * momentB;
+    if (effective <= 0) return;
+    // ELF 0x15c350 equalizes position weights; velocity impulses still use the actual masses.
+    const float impulse = std::clamp((contact.pen - 0.005f) * 0.2f, 0.0f, 20.0f) / effective;
+    auto correct = [&](gmTableObject* body, float weight, float inertia, float moment, float sign) {
+        body->Set(&machine, "x", gmVariable(fieldFloat(body, &machine, "x", 0) + sign * contact.nx * impulse * weight));
+        body->Set(&machine, "y", gmVariable(fieldFloat(body, &machine, "y", 0) + sign * contact.ny * impulse * weight));
+        rotateBodyAboutMassCenter(&machine, body,
+            fieldFloat(body, &machine, "ang", 0) + sign * moment * impulse * inertia);
+    };
+    correct(a, weightA, inertiaA, momentA, 1);
+    correct(b, weightB, inertiaB, momentB, -1);
 }
 
 std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTableObject* all, float dtMs,
@@ -21597,7 +22018,7 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
                     const auto& ground = grounds[i];
                     if (ground.entity == body.entity || (!observed && !groundPreSolve[i])) continue;
                     const auto& fixedBounds = groundBounds[i];
-                    if (!events.hasPreSolveCallbacks() &&
+                    if (!events.callbackMayHaveChanged(ground.entity) &&
                         (bounds[2] < fixedBounds[0] - 0.02f || bounds[0] > fixedBounds[2] + 0.02f ||
                          bounds[3] < fixedBounds[1] - 0.02f || bounds[1] > fixedBounds[3] + 0.02f)) continue;
                     gmTableObject* fixed = nullptr;
@@ -21609,10 +22030,27 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
                 }
                 // World-pinned bodies still report contacts but cannot be pushed off their pin.
                 if (!best.hit || best.pen < 0 || body.inverseMass == 0) continue;
-                add(body.table, "x", best.nx * best.pen);
-                add(body.table, "y", best.ny * best.pen);
+                float inverseSurfaceMass = 0, inverseSurfaceInertia = 0;
+                if (surface) {
+                    const auto index = indices.find(surface);
+                    if (index != indices.end()) {
+                        inverseSurfaceMass = bodies[index->second].inverseMass;
+                        inverseSurfaceInertia = bodies[index->second].inverseInertia;
+                    } else if (const float mass = fieldFloat(surface, &machine, "mass", 0); mass > 0) {
+                        inverseSurfaceMass = 1 / mass;
+                        inverseSurfaceInertia = bodyInverseInertia(&machine, surface);
+                    }
+                }
+                if (inverseSurfaceMass > 0 || inverseSurfaceInertia > 0)
+                    resolveFiniteContactPosition(machine, body.table, surface, best,
+                        body.inverseMass, body.inverseInertia, inverseSurfaceMass, inverseSurfaceInertia);
+                else {
+                    add(body.table, "x", best.nx * best.pen);
+                    add(body.table, "y", best.ny * best.pen);
+                }
                 resolveBodyContact(machine, body.table, best, body.inverseInertia,
-                    fieldFloat(surface, &machine, "vx", 0), fieldFloat(surface, &machine, "vy", 0), surface);
+                    fieldFloat(surface, &machine, "vx", 0), fieldFloat(surface, &machine, "vy", 0), surface,
+                    inverseSurfaceMass, inverseSurfaceInertia);
             }
         }
     }
@@ -21792,11 +22230,17 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
         if (events && ((a.dynamic && fieldFloat(a.table, &machine, "_hostSleeping", 0) == 0) ||
                        (b.dynamic && fieldFloat(b.table, &machine, "_hostSleeping", 0) == 0))) {
             events->preSolve(a.entity, b.entity, contact);
-            if (events->hasPreSolveCallbacks()) {
-                a.shapes.clear();
-                b.shapes.clear();
-                bodyShapes(&machine, a.table, a.shapes);
-                bodyShapes(&machine, b.table, b.shapes);
+            const bool changedA = events->callbackMayHaveChanged(a.entity);
+            const bool changedB = events->callbackMayHaveChanged(b.entity);
+            if (changedA || changedB) {
+                if (changedA) {
+                    a.shapes.clear();
+                    bodyShapes(&machine, a.table, a.shapes);
+                }
+                if (changedB) {
+                    b.shapes.clear();
+                    bodyShapes(&machine, b.table, b.shapes);
+                }
                 surface.shapes = b.shapes;
                 contact = separateBodyGround(&machine, a.table, a.shapes, surface, nullptr, true);
                 if (!contact.hit) continue;
@@ -22047,18 +22491,24 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         struct Obstacle { gmVariable entity; HostGround ground; HostBounds bounds; };
         std::vector<Obstacle> obstacles;
         if (steps > 0) {
-            // Without pre-solve callbacks an obstacle only acts while its bounds
-            // overlap the moving shapes, so cull to the swept bounds in registry order.
             std::vector<int> candidates;
             bool culled = false;
-            if (!events.hasPreSolveCallbacks()) {
-                std::vector<HostShape> start;
-                bodyShapes(&machine, body, start);
-                HostBounds query = geometryBounds({}, start);
-                const float margin = travel + 1.0f;
-                query[0] -= margin; query[1] -= margin; query[2] += margin; query[3] += margin;
-                culled = !start.empty() && std::isfinite(query[0]) && std::isfinite(query[2]) &&
-                    geometryCandidates(&machine, query, candidates);
+            std::vector<HostShape> start;
+            bodyShapes(&machine, body, start);
+            HostBounds query = geometryBounds({}, start);
+            const float margin = travel + 1.0f;
+            query[0] -= margin; query[1] -= margin; query[2] += margin; query[3] += margin;
+            culled = !start.empty() && std::isfinite(query[0]) && std::isfinite(query[2]) &&
+                geometryCandidates(&machine, query, candidates);
+            if (culled) {
+                for (int otherIndex = 0; otherIndex < count; ++otherIndex) {
+                    const gmVariable other = all->Get(otherIndex);
+                    if (other.m_type == GM_TABLE &&
+                        events.callbackMayHaveChanged((gmTableObject*)GM_MOBJECT(&machine, other.m_value.m_ref)))
+                        candidates.push_back(otherIndex);
+                }
+                std::sort(candidates.begin(), candidates.end());
+                candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
             }
             if (!culled) {
                 candidates.resize(count);
@@ -22093,14 +22543,20 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
             bodyShapes(&machine, body, moving);
             HostBounds movingBounds = geometryBounds({}, moving);
             for (const auto& obstacle : obstacles) {
-                if (!events.hasPreSolveCallbacks() && !boundsOverlap(movingBounds, obstacle.bounds)) continue;
-                gmTableObject* hitBody = obstacle.ground.polygonBody;
-                const HostGround current = events.hasPreSolveCallbacks() ?
-                    refreshSolverGround(machine, obstacle.ground) : obstacle.ground;
-                if (events.hasPreSolveCallbacks()) {
+                auto* obstacleEntity = obstacle.entity.m_type == GM_TABLE ?
+                    (gmTableObject*)GM_MOBJECT(&machine, obstacle.entity.m_value.m_ref) : nullptr;
+                const bool obstacleChanged = events.callbackMayHaveChanged(obstacleEntity);
+                const bool platformChanged = events.callbackMayHaveChanged(platform);
+                if (!platformChanged && !obstacleChanged &&
+                    !boundsOverlap(movingBounds, obstacle.bounds)) continue;
+                if (platformChanged) {
                     moving.clear();
                     bodyShapes(&machine, body, moving);
+                    movingBounds = geometryBounds({}, moving);
                 }
+                gmTableObject* hitBody = obstacle.ground.polygonBody;
+                const HostGround current = obstacleChanged ?
+                    refreshSolverGround(machine, obstacle.ground) : obstacle.ground;
                 PolySep sep = separateBodyGround(&machine, body, moving, current, &hitBody, true);
                 if (!sep.hit) continue;
                 if (obstacle.entity.m_type == GM_TABLE) {
@@ -22865,6 +23321,18 @@ void stepGameplayBehaviors(gmMachine& machine, const gmVariable& active, const c
     }
 }
 
+void applySauceLayerPalette(gmMachine& machine, gmTableObject* layer, HostAnim& anim) {
+    const gmVariable paletteBank = layer->Get(&machine, "paletteBank");
+    if (paletteBank.m_type == GM_INT && paletteBank.m_value.m_int >= 0)
+        anim.paletteBank = paletteBank.m_value.m_int;
+    char fillName[256], outlineName[256];
+    Colour fill{1,1,1,1}, outline{0.1f,0.1f,0.12f,1};
+    schemeColour(layer->Get(&machine, "colour2").AsString(&machine, fillName, sizeof(fillName)), fill);
+    schemeColour(layer->Get(&machine, "colour1").AsString(&machine, outlineName, sizeof(outlineName)), outline);
+    schemePalette(anim.pal, fill.r, fill.g, fill.b, outline.r, outline.g, outline.b);
+    storeAnimationPalette(anim);
+}
+
 // SauceBase drawing lives in the retail engine, not its script.
 void drawSauceEntity(gmMachine& machine, gmTableObject* entity) {
     const gmVariable list = entity->Get(&machine, "drawList");
@@ -22908,12 +23376,17 @@ void drawSauceEntity(gmMachine& machine, gmTableObject* entity) {
         if (animation.m_type != GM_TABLE) continue;
         auto* anim = hostAnimFromTable((gmTableObject*)GM_MOBJECT(&machine, animation.m_value.m_ref), &machine);
         if (!anim) continue;
-        char fillName[256], outlineName[256];
-        Colour fill{1,1,1,1}, outline{0.1f,0.1f,0.12f,1};
-        schemeColour(layer->Get(&machine, "colour2").AsString(&machine, fillName, sizeof(fillName)), fill);
-        schemeColour(layer->Get(&machine, "colour1").AsString(&machine, outlineName, sizeof(outlineName)), outline);
-        schemePalette(anim->pal, fill.r, fill.g, fill.b, outline.r, outline.g, outline.b);
-        storeAnimationPalette(*anim);
+        applySauceLayerPalette(machine, layer, *anim);
+    }
+    for (int i = 0;; ++i) {
+        const gmVariable row = rows->Get(i);
+        if (row.m_type != GM_TABLE) break;
+        auto* layer = (gmTableObject*)GM_MOBJECT(&machine, row.m_value.m_ref);
+        if (fieldFloat(layer, &machine, "attachedAsOverlay", 0) != 0) continue;
+        const gmVariable animation = layer->Get(&machine, "anim");
+        if (animation.m_type != GM_TABLE) continue;
+        auto* anim = hostAnimFromTable((gmTableObject*)GM_MOBJECT(&machine, animation.m_value.m_ref), &machine);
+        if (!anim) continue;
         Aff local;
         const float width = fieldFloat(layer, &machine, "animWidth", 0);
         const float height = fieldFloat(layer, &machine, "animHeight", 0);
@@ -22973,24 +23446,23 @@ void finishGrowingCircleDraw(gmMachine& machine, gmTableObject* entity) {
     if (!entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_HappyAfricaGrowingCircle")) return;
     const gmVariable list = entity->Get(&machine, "drawList");
     if (list.m_type != GM_TABLE) return;
-    auto texture = [&](const char* key) {
+    auto animationId = [&](const char* key) {
         const gmVariable value = entity->Get(&machine, key);
         auto* animation = value.m_type == GM_TABLE ?
             hostAnimFromTable((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref), &machine) : nullptr;
-        return animation && animation->cur >= 0 && animation->cur < (int)animation->frames.size() ?
-            animation->frames[animation->cur] : 0;
+        return animation ? (int)(animation - g_hostAnims.data()) : -1;
     };
-    const int fire = texture("fireAnim"), bomb = texture("bombAnim");
-    if (fire <= 0 || bomb <= 0) return;
+    const int fire = animationId("fireAnim"), bomb = animationId("bombAnim");
+    if (fire < 0 || bomb < 0) return;
     auto& triangles = listOf((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref)).tris;
     float front = -1.0e9f;
     for (const auto& triangle : triangles)
-        if (triangle.tex != fire && triangle.tex != bomb) front = std::max(front, triangle.z);
+        if (triangle.animation != fire && triangle.animation != bomb) front = std::max(front, triangle.z);
     const float increment = std::fabs(fieldFloat(machine.GetGlobals(), &machine, "ZINCER", 0.001f));
     // The retail overlays follow the rings; their small authored offsets overlap the arrow-depth band.
     for (auto& triangle : triangles) {
-        if (triangle.tex != fire && triangle.tex != bomb) continue;
-        triangle.z = std::max(triangle.z, front + increment * (triangle.tex == bomb ? 2 : 1));
+        if (triangle.animation != fire && triangle.animation != bomb) continue;
+        triangle.z = std::max(triangle.z, front + increment * (triangle.animation == bomb ? 2 : 1));
         for (auto& vertex : triangle.v) vertex.r = vertex.g = vertex.b = 1;
     }
 }
@@ -23019,9 +23491,6 @@ void stepScriptedEntityDraw(gmMachine& machine, const gmVariable& active) {
         if (!text) continue;
         const bool tutorialMsg = procIsTutorialMessage(text);
         const bool tutorialGfx = std::strstr(text, "TutorialGraphics") != nullptr;
-        const bool groundSheet = std::strstr(text, "Ground") ||
-            (std::strstr(text, "Wall") && !std::strstr(text, "Wallpaper"));
-        if (groundSheet) continue;
         if (tutorialGfx && tutorial && g_tutorialMessageCount > 0) continue;
         if (table->Get(&machine, "mainpb").m_type == GM_TABLE) {
             gmVariable mainVar = levelMain(&machine);
@@ -23107,7 +23576,7 @@ bool tableNumber(gmTableObject* table, gmMachine* machine, const char* key, floa
 }
 
 void emitWorldTri(float x0, float y0, float x1, float y1, float x2, float y2, const Colour& colour, float z,
-                  const DrawSelection& selection = {}) {
+                  const DrawSelection& selection = {}, bool strictDepth = false) {
     if (!g_draw) return;
     const bool saved = g_aspectView;
     g_aspectView = false;
@@ -23136,6 +23605,7 @@ void emitWorldTri(float x0, float y0, float x1, float y1, float x2, float y2, co
     rec.top = top;
     rec.z = z;
     rec.selection = selection;
+    rec.depthStrict = strictDepth;
     dlist(0).tris.push_back(rec);
     dlist(0).dirty = true;
 }
@@ -23212,16 +23682,23 @@ std::vector<std::pair<float, float>> terrainContour(const std::vector<std::pair<
 }
 
 void drawTerrainContour(const std::vector<std::pair<float, float>>& contour, const Colour& colour, float z,
-                        const DrawSelection& selection = {}) {
+                        const DrawSelection& selection = {}, bool strictDepth = false) {
     for (size_t i = 1; i + 1 < contour.size(); ++i)
         emitWorldTri(contour[0].first, contour[0].second, contour[i].first, contour[i].second, contour[i + 1].first,
-                     contour[i + 1].second, colour, z, selection);
+                     contour[i + 1].second, colour, z, selection, strictDepth);
 }
 
 void drawLevelGrounds(gmMachine& machine) {
     if (!g_draw) return;
     const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
     if (rooted.m_type != GM_TABLE) return;
+    struct GroundLayer {
+        std::vector<std::pair<float, float>> contour;
+        Colour colour;
+        float z;
+        DrawSelection selection;
+    };
+    std::vector<GroundLayer> normalGrounds, noClimbGrounds, fireFills, fireOutlines;
     auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
     const int count = all->Count();
     float left, right, bottom, top;
@@ -23230,21 +23707,61 @@ void drawLevelGrounds(gmMachine& machine) {
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        const gmVariable name = table->Get(&machine, "_hostProc");
-        if (name.m_type == GM_STRING) {
-            const char* type = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
-            if (std::strstr(type, "BrianMover") || !std::strcmp(type, "Platformer_EntityPacks_BlockCannon") ||
-                !std::strcmp(type, "Platformer_EntityPacks_MarshmallowTree")) continue;
-        }
         std::vector<std::pair<float, float>> corners;
         std::vector<HostShape> curveShapes;
+        std::vector<std::vector<std::pair<float, float>>> physicalPolygons;
+        bool groundMembershipChecked = false;
         if (entityInstanceTypeName(table, &machine) == "Platformer_EntityPacks_CurvedGround") {
             HostGround curve;
             if (!groundGeometry(machine, table, curve)) continue;
             curveShapes = std::move(curve.shapes);
             for (const auto& shape : curveShapes)
                 corners.insert(corners.end(), shape.polygon.begin(), shape.polygon.end());
-        } else if (!groundOutlinePoly(machine, table, corners)) continue;
+        } else if (!groundOutlinePoly(machine, table, corners)) {
+            HostGround physical;
+            if (!groundGeometry(machine, table, physical)) continue;
+            auto addPolygon = [&](std::vector<std::pair<float, float>> polygon) {
+                if (polygon.size() < 3) return;
+                corners.insert(corners.end(), polygon.begin(), polygon.end());
+                physicalPolygons.push_back(std::move(polygon));
+            };
+            addPolygon(std::move(physical.polygon));
+            for (const auto& shape : physical.shapes) {
+                if (shape.polygon.size() >= 3) {
+                    addPolygon(shape.polygon);
+                } else if (shape.radius > 0) {
+                    std::vector<std::pair<float, float>> circle;
+                    circle.reserve(64);
+                    for (int i = 0; i < 64; ++i) {
+                        const float angle = 6.28318530718f * (float)i / 64;
+                        circle.emplace_back(shape.x + std::cos(angle) * shape.radius,
+                                            shape.y + std::sin(angle) * shape.radius);
+                    }
+                    addPolygon(std::move(circle));
+                }
+            }
+            if (physicalPolygons.empty()) continue;
+            bool registeredGround = false;
+            const gmThread::State groundState = callEntityGroundMethod(machine, table, registeredGround);
+            if (groundState != gmThread::KILLED) {
+                if (failed(groundState)) dumpLog(machine);
+                continue;
+            }
+            if (!registeredGround) continue;
+            groundMembershipChecked = true;
+        }
+        // GroundProcessNEW registers entities only when their retail isGround() method is true.
+        // A class name containing "Ground" is not sufficient: several textured props are solid
+        // for collision but must keep their own artwork instead of receiving this native fill.
+        if (!groundMembershipChecked) {
+            bool registeredGround = false;
+            const gmThread::State groundState = callEntityGroundMethod(machine, table, registeredGround);
+            if (groundState != gmThread::KILLED) {
+                if (failed(groundState)) dumpLog(machine);
+                continue;
+            }
+            if (!registeredGround) continue;
+        }
         if (std::all_of(corners.begin(), corners.end(), [&](const auto& p) { return p.first < left; }) ||
             std::all_of(corners.begin(), corners.end(), [&](const auto& p) { return p.first > right; }) ||
             std::all_of(corners.begin(), corners.end(), [&](const auto& p) { return p.second < bottom; }) ||
@@ -23256,8 +23773,13 @@ void drawLevelGrounds(gmMachine& machine) {
         tableNumber(cd, &machine, "style", style);
         const float groundZ = fieldFloat(machine.GetGlobals(), &machine, "GROUND_Z", 1);
         const float conversion = fieldFloat(machine.GetGlobals(), &machine, "BACK_CONVERSION", 0.001f);
-        const float offset = (int)style == 1 ? 40 : (int)style == 2 ? 30 : (int)style == 3 ? 8 : 60;
-        const float z = groundZ + offset * conversion;
+        const int groundStyle = (int)style;
+        const bool fire = groundStyle == 2;
+        const float fireZ = fieldFloat(machine.GetGlobals(), &machine, "FIREGROUND_Z", -13.0f);
+        // Style 3 has no verified native cell batch; retain its legacy ordering behind fire.
+        const float legacyDangerZ = fireZ - 30.0f * conversion;
+        const float z = fire ? fireZ : groundStyle == 3 ? legacyDangerZ + 8.0f * conversion : groundZ;
+        const float outlineZ = fire ? fireZ : groundStyle == 3 ? legacyDangerZ : groundZ;
         const char* colourName = "ground_fill";
         if ((int)style == 1) colourName = "ground_noClimb_fill";
         else if ((int)style == 2 || (int)style == 3) colourName = "danger_fill";
@@ -23270,17 +23792,41 @@ void drawLevelGrounds(gmMachine& machine) {
         const float thickness = 2 * pixel;
         Colour outline = colour;
         const DrawSelection selection = entitySelection(machine, table);
+        auto drawFill = [&](std::vector<std::pair<float, float>> contour) {
+            if (groundStyle == 0) normalGrounds.push_back({std::move(contour), colour, z, selection});
+            else if (groundStyle == 1) noClimbGrounds.push_back({std::move(contour), colour, z, selection});
+            else if (fire) fireFills.push_back({std::move(contour), colour, z, selection});
+            else drawTerrainContour(contour, colour, z, selection);
+        };
+        auto drawOutline = [&](std::vector<std::pair<float, float>> contour) {
+            if (fire) fireOutlines.push_back({std::move(contour), outline, outlineZ, selection});
+            else drawTerrainContour(contour, outline, outlineZ, selection);
+        };
         if (!curveShapes.empty()) {
-            for (const auto& shape : curveShapes) drawTerrainContour(shape.polygon, colour, z, selection);
+            for (auto& shape : curveShapes) drawFill(std::move(shape.polygon));
+        } else if (!physicalPolygons.empty()) {
+            const bool danger = ((int)style == 2 || (int)style == 3) &&
+                schemeColour("danger_out", outline);
+            for (const auto& polygon : physicalPolygons) {
+                const float cornerRadius = polygon.size() > 16 ? 0 : radius;
+                if (danger) {
+                    drawOutline(terrainContour(polygon, cornerRadius));
+                    drawFill(terrainContour(polygon, cornerRadius - thickness, thickness));
+                } else {
+                    drawFill(terrainContour(polygon, cornerRadius));
+                }
+            }
         } else if (((int)style == 2 || (int)style == 3) && schemeColour("danger_out", outline)) {
-            // Retail ground draws every outline at OUTLINE_Z (GROUND_Z) and every fill nearer,
-            // so overlapping pieces merge into one silhouette instead of exposing inner outlines.
-            drawTerrainContour(terrainContour(corners, radius), outline, groundZ, selection);
-            drawTerrainContour(terrainContour(corners, radius - thickness, thickness), colour, z, selection);
+            drawOutline(terrainContour(corners, radius));
+            drawFill(terrainContour(corners, radius - thickness, thickness));
         } else {
-            drawTerrainContour(terrainContour(corners, radius), colour, z, selection);
+            drawFill(terrainContour(corners, radius));
         }
     }
+    // The native cell pass draws these batches with GL_LESS (ELF 0x1cc4e0).
+    for (const auto* batch : {&normalGrounds, &noClimbGrounds, &fireFills, &fireOutlines})
+        for (const auto& layer : *batch)
+            drawTerrainContour(layer.contour, layer.colour, layer.z, layer.selection, true);
 }
 
 void registerParityConstants(gmMachine& machine) {
@@ -23293,7 +23839,8 @@ void registerParityConstants(gmMachine& machine) {
              {"TIMESTRETCH_SOURCE_BPM", 0}, {"TIMESTRETCH_PITCH_SEMITONE_OFFSET", 1},
              {"TIMESTRETCH_PLAYBACK_STYLE_NORMAL", 0}, {"TIMESTRETCH_PLAYBACK_STYLE_TRACKER", 1},
              {"RENDERBUFFERMODE_NORMAL", 0}, {"RENDERBUFFERMODE_RENDERTOTEXTURE", 1},
-             {"VIDEO_ALLSURFACES", 7}, {"NULL", 0},
+             {"VIDEO_COLOURSURFACE", 1}, {"VIDEO_DEPTHSURFACE", 2}, {"VIDEO_STENCILSURFACE", 4},
+             {"VIDEO_ALLSURFACES", 7}, {"VIDEO_COLOURSURFACEBLEND", 9}, {"NULL", 0},
              {"VERSION_MAJOR", 0}, {"VERSION_MINOR", 1785}, {"VERSION_SEQUENTIAL", 483},
              {"DEBUG_KEYS_ON", 0},
              {"GROUND_HIGHLIGHT_STENCIL_VALUE", 100}, {"GROUND_ENTITY_DESCRIPTION", 1},
@@ -29536,9 +30083,9 @@ void checkMenuGameplay(gmMachine& machine, int frame, int& failures) {
                 const auto triangles = list.m_type == GM_TABLE ?
                     drawListTriangles(drawListIndex((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref))) :
                     std::vector<RecTri>{};
-                const int texture = animation->frames[(size_t)animation->cur];
-                animated = animated && texture > 0 && std::any_of(triangles.begin(), triangles.end(),
-                    [&](const RecTri& tri) { return tri.tex == texture; });
+                const int animationId = (int)(animation - g_hostAnims.data());
+                animated = animated && std::any_of(triangles.begin(), triangles.end(),
+                    [&](const RecTri& tri) { return tri.animation == animationId && tri.tex > 0; });
                 ++transitions;
             }
         }
@@ -29576,23 +30123,22 @@ void checkMenuGameplay(gmMachine& machine, int frame, int& failures) {
         const gmVariable bomb = entity ? entity->Get(&machine, "bombAnim") : gmVariable(GM_NULL, 0);
         auto* bombAnimation = bomb.m_type == GM_TABLE ?
             hostAnimFromTable((gmTableObject*)GM_MOBJECT(&machine, bomb.m_value.m_ref), &machine) : nullptr;
-        const int fireTexture = animation && !animation->frames.empty() ? animation->frames[animation->cur] : 0;
-        const int bombTexture = bombAnimation && !bombAnimation->frames.empty() ?
-            bombAnimation->frames[bombAnimation->cur] : 0;
+        const int fireId = animation ? (int)(animation - g_hostAnims.data()) : -1;
+        const int bombId = bombAnimation ? (int)(bombAnimation - g_hostAnims.data()) : -1;
         float geometryZ = -1.0e9f, fireZ = -1.0e9f, bombZ = -1.0e9f;
         bool untinted = true;
         if (list.m_type == GM_TABLE) {
             for (const auto& triangle : drawListTriangles(drawListIndex(
                      (gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref)))) {
-                if (triangle.tex == fireTexture || triangle.tex == bombTexture) {
+                if (triangle.animation == fireId || triangle.animation == bombId) {
                     for (const auto& vertex : triangle.v)
                         untinted = untinted && vertex.r == 1 && vertex.g == 1 && vertex.b == 1;
-                    if (triangle.tex == fireTexture) fireZ = triangle.z;
+                    if (triangle.animation == fireId) fireZ = triangle.z;
                     else bombZ = triangle.z;
                 } else geometryZ = std::max(geometryZ, triangle.z);
             }
         }
-        check(fireTexture > 0 && bombTexture > 0 && fireZ > geometryZ && bombZ > fireZ,
+        check(fireId >= 0 && bombId >= 0 && fireZ > geometryZ && bombZ > fireZ,
               "the original expander draws its flames above all growing geometry and its bomb above the flames");
         check(untinted, "expander animation palettes are not tinted by the preceding red procedural outlines");
         std::fprintf(stdout, "Beck expander layers: geometry=%.6f fire=%.6f bomb=%.6f untinted=%d\n",
@@ -32289,6 +32835,7 @@ int main(int argc, char** argv) {
         gmVariable video = machine.GetGlobals()->Get(&machine, "Video");
         if (video.m_type == GM_TABLE) {
             bindDrawSurface(&machine, (gmTableObject*)GM_MOBJECT(&machine, video.m_value.m_ref));
+            bindMethod(&machine, (gmTableObject*)GM_MOBJECT(&machine, video.m_value.m_ref), "clear", gm_videoClear);
             ensureVideoDrawList(&machine);
         }
     }
