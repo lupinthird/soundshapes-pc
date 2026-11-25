@@ -43,6 +43,133 @@ int GM_CDECL contactPreSolveProbe(gmThread* thread) {
     return GM_OK;
 }
 
+bool shapeDefinitionMaskContract() {
+    gmMachine machine;
+    ensureGlobalShapeDef(machine);
+    gmVariable created;
+    if (failed(callFunction(machine, machine.AllocFunctionObject(gm_shapeDef),
+                            gmVariable(GM_NULL, 0), nullptr, 0, &created))) return false;
+    machine.GetGlobals()->Set(&machine, "shapeMaskContract", created);
+    const gmVariable definitions[] = {created, machine.GetGlobals()->Get(&machine, "g_ShapeDef1")};
+    for (const auto& definition : definitions) {
+        auto invoke = [&](const char* name, std::initializer_list<gmVariable> args = {}) {
+            return !failed(callMethod(machine, definition, name, args.begin(), (int)args.size(), nullptr));
+        };
+        auto readMask = [&](int expected) {
+            gmVariable mask;
+            return !failed(callMethod(machine, definition, "getCategoriesToCollideWith", nullptr, 0, &mask)) &&
+                mask.m_type == GM_INT && mask.m_value.m_int == expected;
+        };
+        if (!invoke("setCategoriesToCollideWith", {gmVariable(0x105)}) || !readMask(0x105) ||
+            !invoke("reset") || !readMask(65535)) return false;
+        const gmVariable body = makeBody(&machine);
+        machine.GetGlobals()->Set(&machine, "shapeMaskBody", body);
+        if (!invoke("addCircle", {gmVariable(1)}) ||
+            failed(callMethod(machine, body, "appendShapes", &definition, 1, nullptr)) ||
+            !invoke("reset") || !readMask(65535) ||
+            !invoke("addBox", {gmVariable(0.1f), gmVariable(10), gmVariable(0), gmVariable(5)}) ||
+            !invoke("setIsSensor", {gmVariable(1)}) ||
+            !invoke("setCategoriesToCollideWith", {gmVariable(65535 ^ 4)}) || !readMask(65535 ^ 4) ||
+            failed(callMethod(machine, body, "appendShapes", &definition, 1, nullptr))) return false;
+        const auto shapes = bodyFilterShapes(&machine, (gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref));
+        auto* playerFixture = machine.AllocTableObject();
+        playerFixture->Set(&machine, "category", gmVariable(4));
+        playerFixture->Set(&machine, "collideWith", gmVariable(65535));
+        HostShape player;
+        player.fixture = playerFixture;
+        if (shapes.size() != 2 || shapes[0].sensor || !shapes[1].sensor ||
+            !shapeFiltersAllow(&machine, shapes[0], player) || shapeFiltersAllow(&machine, shapes[1], player))
+            return false;
+    }
+    return true;
+}
+
+bool bodyOwnerContract() {
+    gmMachine machine;
+    auto* shell = machine.AllocTableObject();
+    auto* behavior = machine.AllocTableObject();
+    auto* physics = machine.AllocTableObject();
+    machine.GetGlobals()->Set(&machine, "bodyOwnerShell", gmVariable(shell));
+    machine.GetGlobals()->Set(&machine, "bodyOwnerBehavior", gmVariable(behavior));
+    machine.GetGlobals()->Set(&machine, "bodyOwnerPhysics", gmVariable(physics));
+    shell->Set(&machine, "_hostBehavior", gmVariable(behavior));
+    behavior->Set(&machine, "Entity", gmVariable(shell));
+    behavior->Set(&machine, "PhysicsData", gmVariable(physics));
+    physics->Set(&machine, "_hostOwner", gmVariable(shell));
+    bindPhysics(&machine, physics);
+    std::vector<gmVariable> bodies, ids;
+    for (int i = 0; i < 2; ++i) {
+        gmVariable index, body, id, owner;
+        if (failed(callMethod(machine, gmVariable(physics), "createBody", nullptr, 0, &index)) ||
+            failed(callMethod(machine, gmVariable(physics), "getBody", &index, 1, &body)) ||
+            body.m_type != GM_TABLE ||
+            failed(callMethod(machine, body, "getEntity", nullptr, 0, &owner)) ||
+            owner.m_type != GM_TABLE || owner.m_value.m_ref != gmVariable(behavior).m_value.m_ref ||
+            failed(callMethod(machine, body, "getObjectID", nullptr, 0, &id)) || id.m_type != GM_INT)
+            return false;
+        bodies.push_back(body);
+        ids.push_back(id);
+    }
+    physics->Set(&machine, "_hostOwner", gmVariable(GM_NULL, 0));
+    gmVariable owner;
+    if (failed(callMethod(machine, bodies[1], "getEntity", nullptr, 0, &owner)) || owner.m_type != GM_NULL)
+        return false;
+    physics->Set(&machine, "_hostOwner", gmVariable(behavior));
+    if (failed(callMethod(machine, bodies[1], "getEntity", nullptr, 0, &owner)) ||
+        owner.m_type != GM_TABLE || owner.m_value.m_ref != gmVariable(behavior).m_value.m_ref)
+        return false;
+    const gmVariable secondary(1);
+    if (failed(callMethod(machine, gmVariable(physics), "removeBody", &secondary, 1, nullptr))) return false;
+    auto* byId = machine.AllocFunctionObject(gm_bodyById);
+    gmVariable found;
+    if (failed(callFunction(machine, byId, gmVariable(GM_NULL, 0), &ids[1], 1, &found)) ||
+        found.m_type != GM_NULL ||
+        failed(callFunction(machine, byId, gmVariable(GM_NULL, 0), &ids[0], 1, &found)) ||
+        found.m_type != GM_TABLE || found.m_value.m_ref != bodies[0].m_value.m_ref)
+        return false;
+    return !failed(callMethod(machine, gmVariable(physics), "removeBody", nullptr, 0, nullptr));
+}
+
+bool finiteContactMassContract() {
+    gmMachine machine;
+    const gmVariable heavyValue = makeBody(&machine), lightValue = makeBody(&machine);
+    machine.GetGlobals()->Set(&machine, "heavyContactBody", heavyValue);
+    machine.GetGlobals()->Set(&machine, "lightContactBody", lightValue);
+    auto* heavy = (gmTableObject*)GM_MOBJECT(&machine, heavyValue.m_value.m_ref);
+    auto* light = (gmTableObject*)GM_MOBJECT(&machine, lightValue.m_value.m_ref);
+    heavy->Set(&machine, "mass", gmVariable(1000.0f));
+    light->Set(&machine, "mass", gmVariable(0.02f));
+    light->Set(&machine, "x", gmVariable(2.0f));
+    light->Set(&machine, "vx", gmVariable(-0.006f));
+    light->Set(&machine, "_hostSleeping", gmVariable(1));
+    PolySep contact;
+    contact.hit = true;
+    contact.pen = 0.1f;
+    contact.nx = -1;
+    contact.ny = 0;
+    contact.qx = 1;
+    contact.qy = 0;
+    contact.movingFixture = heavy;
+    contact.surfaceFixture = light;
+    resolveBodyContact(machine, heavy, contact, 0, -0.006f, 0, light, 50, 0);
+    const float heavyVX = fieldFloat(heavy, &machine, "vx", 0);
+    const float lightVX = fieldFloat(light, &machine, "vx", 0);
+    if (!(heavyVX < 0 && std::fabs(heavyVX) < 0.000001f) || lightVX <= -0.001f ||
+        fieldFloat(light, &machine, "_hostSleeping", 1) != 0 ||
+        std::fabs(1000 * heavyVX + 0.02f * lightVX + 0.02f * 0.006f) > 0.000001f)
+        return false;
+    resolveFiniteContactPosition(machine, heavy, light, contact, 0.001f, 0, 50, 0);
+    if (!(fieldFloat(heavy, &machine, "x", 0) < 0 &&
+          fieldFloat(light, &machine, "x", 0) > 2) ||
+        fieldFloat(heavy, &machine, "vx", 0) != heavyVX ||
+        fieldFloat(light, &machine, "vx", 0) != lightVX) return false;
+    heavy->Set(&machine, "vx", gmVariable(0.0f));
+    light->Set(&machine, "vx", gmVariable(-0.006f));
+    resolveBodyContact(machine, heavy, contact, 0, -0.006f, 0, light);
+    return fieldFloat(heavy, &machine, "vx", 0) < -0.005f &&
+        fieldFloat(light, &machine, "vx", 0) == -0.006f;
+}
+
 bool contactDisablingContract() {
     auto scenario = [](int mode, bool reverse, int fixtures, bool disable, bool wrongID, bool retire,
                        int excluded = 0) {
@@ -2006,6 +2133,18 @@ bool telescopeContract(gmMachine& machine) {
 }
 
 int main() {
+    if (!finiteContactMassContract()) {
+        std::fprintf(stderr, "finite contact mass contract failed\n");
+        return 1;
+    }
+    if (!shapeDefinitionMaskContract()) {
+        std::fprintf(stderr, "shape-definition mask contract failed\n");
+        return 1;
+    }
+    if (!bodyOwnerContract()) {
+        std::fputs("direct body owner contract failed\n", stderr);
+        return 1;
+    }
     if (!bulkJointDeletionContract()) {
         std::fputs("bulk joint deletion contract failed\n", stderr);
         return 1;

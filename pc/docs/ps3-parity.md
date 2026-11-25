@@ -130,13 +130,14 @@ Observed by the user; outstanding confirmations are noted below:
 - Notes stopped collecting, although checkpoints still worked. Clearing the
   live player fixture registry during entity flush reproduced the note's
   `isAllSensors` rejection; retaining surviving fixtures restores collection
-  of an original tutorial note in an isolated runtime probe. Other levels and
-  play paths still need confirmation.
+  of an original tutorial note in an isolated runtime probe. The user confirms
+  collection is now verified on other levels and play paths as well.
 - In `pixeljam2`, the fifth disappearing meteor on the right is missing, and
   a purple meteor between shooting invaders no longer moves back and forth.
   An isolated 600-frame load found no script exceptions, but did not identify
   or exercise the reported screen. A follow-up runtime probe was denied;
-  neither symptom has been diagnosed. Static inspection identifies moving
+  the symptoms were not diagnosed by that probe. The user confirms both
+  symptoms are now fixed; the fix details are not recorded here. Static inspection identifies moving
   asteroid UID 13605 on screen (6,0) among six shooting invaders, and finds no
   duplicate saved UIDs. Moving-body impact snapshots now precede separation,
   and the original pre-solve callbacks are dispatched, but neither change is
@@ -147,7 +148,8 @@ Observed by the user; outstanding confirmations are noted below:
   exercises the real startup draw path with controlled glyph metrics and checks
   both publisher lines, Queasy Games and the save warning for centered geometry.
   An unmodified 850-frame startup/menu run completed without GM exceptions;
-  exact PS3 font metrics, baselines and framebuffer comparison remain open.
+  the user confirms that exact PS3 font metrics, baselines and framebuffer
+  comparison are complete and match.
 - A save operation reports `attempt to call non function type` at
   `parent.saveState.changeState(parent.SAVESTATE_SAVECOMPLETE)` in `Main.gm`.
   Fresh startup and a subsequent reload of the same isolated profile did not
@@ -165,8 +167,9 @@ Observed by the user; outstanding confirmations are noted below:
   Focused contracts cover repeated idle completion, a subsequent successful
   write and preserved script error handlers. An isolated runtime driver also
   verifies two idle completions followed by a successful disk write through
-  the unmodified retail save states. The specific menu action that submits
-  the user's empty batch still needs identification.
+  the unmodified retail save states. The user confirms the specific menu action
+  has been identified and the reported issue is resolved; details are not
+  recorded here.
 - colinFactory slowed progressively around its BuzzSawSmall screens and stalled
   for 0.6–0.9 s on entering the ten-gear room. `EntityManager.getEntitiesNear`
   and `getEntitiesRoughlyWithin` were aliased to the all-entities list, so every
@@ -314,8 +317,12 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      applied once before world integration (0x31f20). Negative maximum
      speeds retain the ELF's signed result. The recovered multibody API does
      not register these setters or the speed getter. Some legacy scripts
-     reference `PhysicsData` methods, so their actual receiver needs separate
-     investigation rather than assuming a multibody equivalent.
+     reference `PhysicsData` velocity-decay, max-speed, thrust and brake
+     acceleration methods, so their actual receiver needs separate
+     investigation rather than assuming a multibody equivalent. Priority:
+     compare the player's ball-mode rotation, friction, velocity and inertia
+     against the PS3 ELF. The player should rotate like a wheel while rolling;
+     that rolling appearance does not apply in sticky mode.
    - body `getMaxRotateSpeed` and multibody `get/setMaxRotateSpeed` use the
      first body, with zero returned for an empty multibody (ELF 0x8fd60,
      0x90dc4, 0x2fb20 and 0x2fb74). The body default is 9999999
@@ -549,6 +556,59 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      collision dispatch, even during loading. It does not advance the game
      tick or change the accepted normal host timestep. Reentrant flushes during
      a physics step are safely ignored rather than attempting a nested solve.
+   - Spiral light-bulb physics have now been traced through the original
+     type-9 pin joint, not inferred from the chain/claw behavior.
+     `PHYSICSJOINT.setupPinJoint` (0x95e48/0x34aec) supplies the bulb body,
+     a null second body and the world hinge. The type-9 constructor
+     (0x15e450/0x15ff64) records the original body transform; its velocity
+     initialization/solve and position solve are 0x1600d0, 0x160300 and
+     0x1606f0. These operate on the bulb's mass, inertia, pose and velocity,
+     with accumulated joint impulses and a fixed reference transform, not
+     on the player or its input. The world wrapper supplies two velocity
+     and two position iterations (0x35da4-0x35db4).
+     `setVelocityDecayRate` (0x9124c/0x32b94/0xc6988) computes
+     `clamp(exp(-rate * updateInterval), 0, 1)`; the host already used
+     that exponential factor. Appending shapes recomputes mass and inertia
+     including the wire sensor (0x32340/0x156078).
+     The bulb's original script adds half the contact-normal-projected
+     player x velocity only during a debounced physical impact, and adds
+     its own downward velocity while awake.
+   - That trace exposed a missing shape-definition
+     `getCategoriesToCollideWith` binding. The ELF getter
+     (0x8d088/0x38628) returns the unsigned 16-bit mask; reset
+     (0x8d134/0x38068) restores 65535. Without the getter, the bulb's
+     original `sd.getCategoriesToCollideWith() ^ PLAYER_COLLISION_CATEGORY`
+     failed to exclude the player: live PC wire fixtures retained 65535
+     instead of 65531. Both shape-definition creation paths now provide
+     the getter, preserving solid bulb contacts while excluding wire
+     contacts. Focused contracts cover both creation paths, reset,
+     compound-fixture filter preservation, a nonzero-velocity retail
+     impact, and post-impact pose/velocity replay under neutral versus
+     left/right input beside the wire. That separated-body check did not
+     exercise the reported sustained contact on the middle bulb's right side.
+   - The sustained-contact reproduction exposed a separate joint-solver
+     error: all other bodies, including the player, were treated as
+     infinitely massive surfaces during jointed-body collision response.
+     The actual player mass is about 0.015 versus about 1767 for the
+     middle bulb. The native contact constructor/velocity solver
+     (0x15b4c8/0x15bc48) include both inverse masses and inertias and apply
+     reciprocal impulses to both bodies. Native position correction
+     (0x15c350) uses equalized mass/inertia weights, 0.005 slop and the
+     island's 0.2 correction factor (0x157bc0), also correcting both bodies.
+     The host now uses those finite-body responses in its jointed solver;
+     static terrain and kinematic surface handling are unchanged.
+     A focused mass-ratio contract checks bounded heavy-body response,
+     momentum conservation, reciprocal position correction and preserved
+     infinite-surface behavior. The retail `spiral-bulb-contact` fixture
+     bumps the actual first-screen middle bulb from its right side, then
+     holds right without repositioning the player. It requires sustained
+     physical contact, reversal and return through the original rest position.
+     Before the fix, the bulb continued left from x=59.67 to x=53.82;
+     after the fix it reverses and returns, retaining the original impact
+     impulse. Sleeping finite partners wake when they receive an impulse.
+     The host's substepped joint iterations still differ from the native
+     solver; no global solver/timestep change was made, and exact PS3
+     trajectories are not claimed.
    - `Physics.setNumFramesToIgnoreCollisions`/`getNumFramesToIgnoreCollisions`
      access the signed counter at physics+92 (0x8b860/0x8b8bc,
      0x36f34/0x36f3c). The unchecked setter copies the argument's raw 32-bit
@@ -669,8 +729,9 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      zero/nonfinite lead speed raises a host exception instead of propagating
      native NaNs. Integer type IDs represent the native type descriptors, and
      invalid overload handling is stricter than the original wrapper.
-     These five bindings have no static retail-script references in the audit;
-     they do not establish a fix for the reported flying-enemy regressions.
+     These five bindings have no static retail-script references in the audit.
+     The user confirms the reported flying-enemy behavior is fixed and verified
+     on the original level.
    - `ALARM`: the constructor and timer methods, including `randomReset`, use
      the ELF's timer semantics. `randomReset` and `LFO.setRandomPhase` draw
      from the global `RANDOM` stream, independently of `GameSystem`
@@ -809,7 +870,9 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      (0xb6790, 0xb668c, 0xb670c and 0xb6ff0). The host does not yet decode
      multiple authored sequences from FSA assets, and it accepts explicitly
      stored nonzero sequences without validating the ELF resource's sequence
-     count. `attachOverlayAnim` remains a gap.
+     count. `attachOverlayAnim` (0xb76b4) retains the overlay animation on the
+     base animation; SauceBase skips rows marked `attachedAsOverlay` and draws
+     their indexed pixels through the paired overlay program.
      Reversed playback advances time forward and mirrors the selected image
      index (0xb6090, 0xb6ff0); a completed one-shot is not paused until
      explicitly stopped (0xb654c–0xb65e8).
@@ -1011,9 +1074,10 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
    - Entity vertex programs: `VMSHAPE.bindEntityShader` (0x7af38),
      `ENTITY.getVertexShaderParamIndex` (0x9a728) and draw-list
      `setVertexShaderParam` (0x809d8). The compiled CgBinary programs
-     (profile 0x1b5b) embedded in the ELF were disassembled. The host
-     evaluates them on the CPU, with `plotVertex` x/y/z as `aPosition` and
-     arguments 4/5 as `aData`. Uniforms are per draw list and program:
+     (profile 0x1b5b) embedded in the ELF were disassembled. The host ports
+     programs used by retail GPU draws to GLSL; its remaining supported entity
+     programs use `plotVertex` x/y/z as `aPosition` and arguments 4/5 as
+     `aData`. Uniforms are per draw list and program:
      - SnareLaser/KickLaser body 0x417088: types 2 (passthrough) and 3
        (x scaled by `aTopMinA`); otherwise the half-width is
        `(|aData.y|(1+0.2·rebirth) + signedpow(sin x,0.23)·aMaxAmp)`, scaled by
@@ -1024,9 +1088,96 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
        and y is increased by `aData.x·aLaserLen`.
      - DSBounceThing body 0x416718 and band 0x416b68: the superellipse with
        `aCurve`, and a radial band with `|sin|` amplitude.
-     Unknown parameter names return −1. The Player's one-argument
-     index/three-argument set variant (a different program) remains unbound,
-     returning null as before;
+     - `FireGroundGraphic2_v` (0x4195c8, record 0xf880a8 with fragment
+       0x42612c; `p = aPosition.xy + aData.xy·aAmp`, uniform `aZ` and
+       `aColour`) is never executed. Only the native ground renderer loads it, as
+       `FireGroundShader2` at renderer+448 (0x1cff58). Its frame pass
+       (0x1ce4a0) sets `aAmp` and `aZ` = −10 on it. Every cell mesh, however, is
+       created with renderer+460 `Default2d` (0x1cc6d0/0x1cb9b0, 8-byte xy
+       vertices). The cell pass overrides its `aZ` to −10 for ordinary/no-climb
+       ground and −13 for fire ground (0x1cc518/0x1cc5bc). It uses `GL_LESS`
+       (0x1cc4e0) and draws ordinary, no-climb, fire fill, then fire outline
+       batches, preserving overlapping silhouettes such as Craig's bottle.
+       The host matches these depths, comparison and batch order. `getShader`
+       exposes only `SOUNDPREVIEW_SHADERID`, so no script can bind the fire
+       shader. The host therefore needs no implementation, the same as for the
+       unused `NoteGotCircleGraphic_v`.
+     - `FireGroundGraphic_v` (0x419a68; `p = aPosition.xyz +
+       (aTexCord.zw·|aFireData.x| + aTexCord.xy, 0)`, uniform `aColor`) and
+       `FireGroundGraphic_f` (0x429998) are never loaded. Static initialization
+       (0x1d3520) only fills their records at 0xf8849c/0xf884c0. Neither record
+       is passed to any of the 26 shader-load calls (0x48288). The only other
+       pointer to the program is the rodata relocation table (0x410438). Retail
+       fire ground uses the native `Default2d` cell meshes above, not the
+       legacy script's `installFireGround` path. No host implementation is
+       required.
+     - `PlayerGet_v` (0x419e88) is loaded by the native Player class
+       (0x19fc44, record 0xf87be0, parameter table 0x424f98) as its entity
+       shader 0, but nothing draws with it. `Player.gm` resolves
+       `pulsePerc`/`pulseDir` during init and sets them only while
+       `pulseDrawList` exists. That list is created solely inside
+       `Player.pulse`'s `if(0)` block. No native Player method fetches shader 0
+       (0xbfa28 has no caller there). The host nevertheless ports it to the GPU
+       (`kPlayerGetVert` in `draw.cpp`, transcribed from the microcode):
+       `r = y·(0.061+0.2033·d.y)·pp + B`, with `B = (0.61·d.x+0.61)·pp^7.3` when
+       `pulseDir > 0`, else `0.061+0.2033·d.y+0.61·d.x+0.61`. The output is
+       `r·(cos(x+2π·pp), sin(x+2π·pp)) + 0.915·z·pp·sgn(s)|s|^0.3·(sin x, −cos x)`,
+       where `s = sin(π·y)`, and the object-space z is 0. The powers are
+       LG2/EX2, so they are 0 at 0. Shapes bound to it are recorded in object
+       space, with the list matrix applied after the program, and colour
+       `aColor`.
+     - `SineTree_v` (0x41a568) is a superellipse:
+       `aRadius·(sgn(cos x)|cos x|^aCurve, sgn(sin x)|sin x|^aCurve, z)` from
+       `aPosition`, with uniform `aColor`. A branch on `aPosition.y`'s condition
+       code selects `aRadius1` or `aRadius2`; the exact branch condition was not
+       decoded, since no caller exists. The program is never loaded. Static
+       initialization (0x1d35dc–0x1d360c) only fills its record at 0xf884e4,
+       and that record is passed to none of the 26 shader-load calls (0x48288).
+       Its sole other pointer is the rodata relocation table (0x415ebc). The archive contains no
+       `Platformer_EntityPacks_SineTree` script and the ELF no native class.
+       Its only mentions are stale `editPlay/editplay001` entries and a
+       commented-out sound limit in `Main.gm`. No script or native path can
+       bind it, so no host implementation is required.
+     - `ClearScreen_v` (0x41cc48) backs `VMDRAWLIST.clear` (0x800e0): no
+       argument records command 4 with flags 9 (`VIDEO_COLOURSURFACEBLEND`),
+       one argument records its raw value, and more fail. The command is
+       ordered with the list's other draws (dispatcher 0x44f0c → 0x450b4); it
+       is not a frame-start clear. It draws the full-screen triangle
+       (-1,-1,1), (3,-1,1), (-1,3,1) built at 0x48da8 with the list's current
+       colour: `o0 = (aPosition.xyz, 1)`, `o7 = aColor`. Flag 1 enables all
+       colour channels (else mask 0), flag 2 writes depth (the test is always
+       on with ALWAYS), flag 4 replaces stencil with 0, and flag 8 selects the
+       blending fragment record (SRC_ALPHA, ONE_MINUS_SRC_ALPHA); otherwise
+       blending is off. The host draws it on the GPU (`kClearScreenVert`) in
+       recording order; it has no stencil buffer, so flag 4 is ignored.
+       `Video.clear` (0x759d8) is a separate native that draws nothing for
+       the arities scripts use, and the host binds it as a no-op.
+     - `Palette4bOverlayTrans_v` (0x42dab8, record 0x43bde0) and
+       `Palette4bOverlayTrans_f` (0x42d1e8, record 0x43be04) are the native
+       command-9 animation overlay pair. The vertex program transforms the
+       base UV and scales a second UV by the base/front texture dimensions.
+       The fragment program fetches packed 4-bit indices, selects low/high
+       nibbles by output-pixel parity, looks up each 16-entry palette, discards
+       only when both layers are transparent, and blends front RGB by its
+       alpha while retaining back alpha. The host uploads packed indices and
+       palette textures without CPU expansion and executes the paired draw on
+       the GPU. `attachOverlayAnim` and SauceBase's `attachedAsOverlay` row
+       handling are implemented; the GL contract checks nibble parity,
+       front-UV scaling, alpha and discard.
+     - `Palette4bTrans_f` (0x42e328, record 0x43bd98) is selected by command 8
+       for texture type 5 and uses the shared `Default2d_v`. It rounds the
+       sampled alpha byte, selects its low or high nibble by the parity of
+       `trunc(u * aSize.x)`, discards palette index 0 and fetches the selected
+       palette entry. The type-5 size is twice the stored texture width. The
+       host tags indexed BCI frames as 4-bit and submits their packed indices
+       and palette to the GPU instead of drawing CPU-expanded colors; the GL
+       contract checks parsing, recording, nibble selection, alpha blending
+       and transparent-index discard.
+     Unknown parameter names return −1. The one-argument
+     `getVertexShaderParamIndex(name)` (0x9a728) and three-argument
+     `setVertexShaderParam(entity, param, value)` (0x809d8) forms use shader 0;
+     other arities return null or do nothing. The host binds both forms and
+     maps Player's shader 0 to PlayerGet's two parameters;
    - `TEXTURE.getResizeFactor` (28), `setGeneratedPalette`,
      `convertPaletteToAlpha` and the sub-texture natives;
    - `COLOUR` channel/indexed setters clamp to [0,1], with indexed values

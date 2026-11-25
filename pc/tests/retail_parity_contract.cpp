@@ -69,6 +69,63 @@ bool toolboxLayout = false;
 bool toolboxPopup = false;
 bool editorGrid = false;
 bool editorPlayhead = false;
+bool spiralArtworkChecked = false;
+bool spiralWoodArtwork = false;
+bool spiralBoxArtwork = false;
+bool spiralWoodHasNativeFill = true;
+bool spiralBoxHasNativeFill = true;
+bool spiralWoodGroundFlag = false;
+bool spiralBoxGroundFlag = false;
+bool spiralRetailGroundFound = false;
+bool spiralRetailGroundDrawn = false;
+bool spiralWoodVisible = false;
+bool spiralBoxVisible = false;
+bool spiralWoodSubmitted = false;
+bool spiralBoxSubmitted = false;
+bool spiralCompositingChecked = false;
+bool spiralWoodComposited = false;
+bool spiralBoxComposited = false;
+bool spiralFireComposited = false;
+uint64_t spiralWoodDrawSeq = 0;
+uint64_t spiralBoxDrawSeq = 0;
+int spiralWoodDrawList = -1;
+int spiralBoxDrawList = -1;
+bool spiralArtworkCaptured = false;
+bool spiralFountainContact = false;
+bool spiralFountainOwner = false;
+bool spiralFountainAnchor = false;
+bool spiralFountainSurvived = false;
+bool spiralFountainSeparated = false;
+bool spiralFountainSeparatedLookup = false;
+int spiralFountainContactFrame = 0;
+int spiralFountainOwnerCalls = 0;
+bool expanderDrawChecked = false;
+bool expanderLayers = false;
+bool expanderUntinted = false;
+bool expanderIndexed = false;
+bool craigBottleChecked = false;
+bool craigBottleVisible = false;
+gmTableObject* spiralBulbTarget = nullptr;
+std::string spiralBulbTargetType;
+bool spiralBulbPlaced = false;
+bool spiralBulbTouched = false;
+bool spiralBulbWireFiltered = false;
+bool spiralBulbImpact = false;
+bool spiralBulbSeparated = true;
+bool spiralBulbIndependent = false;
+bool spiralBulbProbeRight = false;
+bool spiralBulbProbeLeft = false;
+int spiralBulbReplayFrame = 0;
+constexpr const char* bulbReplayFields[] = {
+    "x", "y", "ang", "vx", "vy", "rotateVel", "_hostSleepTime", "_hostSleeping"
+};
+std::array<float, std::size(bulbReplayFields)> spiralBulbReplayState{};
+std::vector<std::array<float, std::size(bulbReplayFields)>> spiralBulbReplayTrail;
+float spiralBulbReplayError = 0;
+int bulbContactStart = 0, bulbContactFrames = 0;
+float bulbContactRestX = 0, bulbContactMinX = INFINITY, bulbContactMaxAngle = 0;
+bool bulbContactRight = false;
+bool bulbContactTurned = false, bulbContactReturned = false;
 bool shoulderDown = false;
 int gestureLine = -1;
 int gestureHold = 0;
@@ -85,8 +142,8 @@ bool guidedEditor() {
     return fixture == "editor-toolbox" || fixture == "editor-manipulation";
 }
 
-void captureParityFrame() {
-    const char* path = std::getenv("SS_PARITY_CAPTURE");
+void captureParityFrame(const char* overridePath = nullptr) {
+    const char* path = overridePath ? overridePath : std::getenv("SS_PARITY_CAPTURE");
     if (!path || !g_draw) return;
     std::vector<uint8_t> pixels;
     int width = 0, height = 0;
@@ -102,6 +159,14 @@ void captureParityFrame() {
     png_image_write_to_file(&image, path, 0, pixels.data(), 0, nullptr);
 }
 
+std::array<int, 3> parityPixel(const std::vector<uint8_t>& pixels, int width, int height, float x, float y) {
+    if (width <= 0 || height <= 0 || pixels.size() != (size_t)width * height * 4) return {-1, -1, -1};
+    const int px = std::clamp((int)(x * width), 0, width - 1);
+    const int py = height - 1 - std::clamp((int)(y * height), 0, height - 1);
+    const size_t index = ((size_t)py * width + px) * 4;
+    return {pixels[index], pixels[index + 1], pixels[index + 2]};
+}
+
 gmTableObject* tableField(gmMachine& machine, gmTableObject* table, const char* key) {
     if (!table) return nullptr;
     table = behaviorForEntityShell(&machine, table);
@@ -114,6 +179,47 @@ bool boolMethod(gmMachine& machine, gmTableObject* table, const char* method) {
     gmVariable result(GM_NULL, 0);
     return table && !failed(callMethod(machine, gmVariable(table), method, nullptr, 0, &result)) &&
         result.m_type == GM_INT && result.m_value.m_int != 0;
+}
+
+int GM_CDECL countFountainOwnerLookup(gmThread* thread) {
+    ++spiralFountainOwnerCalls;
+    return gm_bodyGetEntity(thread);
+}
+
+bool texturedEntityDraw(gmMachine& machine, gmTableObject* shell) {
+    if (failed(callMethod(machine, gmVariable(shell), "draw", nullptr, 0, nullptr))) return false;
+    auto* list = tableField(machine, shell, "drawList");
+    if (!list) return false;
+    const auto triangles = drawListTriangles(drawListIndex(list));
+    return std::any_of(triangles.begin(), triangles.end(), [](const RecTri& triangle) {
+        return triangle.tex > 0;
+    });
+}
+
+bool nativeGroundFillFor(gmMachine& machine, gmTableObject* shell) {
+    const gmVariable allValue = machine.GetGlobals()->Get(&machine, "__ss_all");
+    const float cameraX = g_camX, cameraY = g_camY;
+    auto* list = machine.AllocTableObject();
+    list->Set(&machine, 0, gmVariable(behaviorForEntityShell(&machine, shell)));
+    machine.GetGlobals()->Set(&machine, "__ss_groundTestSavedAll", allValue);
+    machine.GetGlobals()->Set(&machine, "__ss_all", gmVariable(list));
+    auto* body = tableField(machine, shell, "mainpb");
+    if (body) {
+        g_camX = fieldFloat(body, &machine, "x", 0);
+        g_camY = fieldFloat(body, &machine, "y", 0);
+    } else if (auto* data = tableField(machine, shell, "configureData")) {
+        g_camX = fieldFloat(data, &machine, "posX", cameraX);
+        g_camY = fieldFloat(data, &machine, "posY", cameraY);
+    }
+    const size_t start = dlist(0).tris.size();
+    drawLevelGrounds(machine);
+    const bool drew = dlist(0).tris.size() > start;
+    dlist(0).tris.resize(start);
+    machine.GetGlobals()->Set(&machine, "__ss_all", allValue);
+    machine.GetGlobals()->Set(&machine, "__ss_groundTestSavedAll", gmVariable(GM_NULL, 0));
+    g_camX = cameraX;
+    g_camY = cameraY;
+    return drew;
 }
 
 bool alignedNoteOutline(gmMachine& machine, gmTableObject* tutorial, gmTableObject* line) {
@@ -649,9 +755,13 @@ void stepCarDLC(gmMachine& machine, gmTableObject* player, gmTableObject* player
 
 std::deque<SDL_Event> injectedEvents;
 int browserStart = 0, browserOriginX = 0, browserOriginY = 0, browserX = 0;
+int browserDX = 1;
 float browserPlayerX = 0, browserPlayerY = 0;
 double browserSimMs = 0;
 bool browserEntered = false, browserMoved = false, browserFrozen = false, browserShot = false, browserRestored = false;
+int browserGroundCount = 0, browserGroundVisible = 0;
+bool browserGroundBodiesPreserved = true;
+std::unordered_map<int, int> browserGroundBodyIDs;
 
 void injectKey(SDL_Scancode scancode) {
     SDL_Event event{};
@@ -665,11 +775,22 @@ void injectKey(SDL_Scancode scancode) {
 void stepScreenBrowser(gmMachine& machine, gmTableObject* main, gmTableObject* playerBody) {
     if (!browserStart) {
         browserStart = fixtureFrame;
-        g_screenshotDirectory = std::filesystem::temp_directory_path() / "soundshapes-browser-shots";
-        std::filesystem::remove_all(g_screenshotDirectory);
+        const char* screenshotDir = std::getenv("SS_BROWSER_SHOT_DIR");
+        if (screenshotDir && *screenshotDir) {
+            g_screenshotDirectory = screenshotDir;
+            if (std::filesystem::exists(g_screenshotDirectory)) {
+                std::fprintf(stderr, "browser screenshot directory already exists: %s\n", screenshotDir);
+                return;
+            }
+        } else {
+            g_screenshotDirectory = std::filesystem::temp_directory_path() / "soundshapes-browser-shots";
+            std::filesystem::remove_all(g_screenshotDirectory);
+        }
     }
     const int elapsed = fixtureFrame - browserStart;
-    if (elapsed == 10) {
+    if (elapsed == 5) {
+        if (const char* path = std::getenv("SS_BROWSER_ORIGIN_CAPTURE")) captureParityFrame(path);
+    } else if (elapsed == 10) {
         browserOriginX = screenField(main, &machine, "currentScreenX");
         browserOriginY = screenField(main, &machine, "currentScreenY");
         injectKey(SDL_SCANCODE_TAB);
@@ -678,20 +799,89 @@ void stepScreenBrowser(gmMachine& machine, gmTableObject* main, gmTableObject* p
         browserPlayerX = fieldFloat(playerBody, &machine, "x", 0);
         browserPlayerY = fieldFloat(playerBody, &machine, "y", 0);
         browserSimMs = g_simMs;
-        injectKey(SDL_SCANCODE_RIGHT);
+        browserDX = levelScreenExists(machine, main, browserOriginX + 1, browserOriginY) ? 1 : -1;
+        if (fixture == "spiral-browser") {
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* entity = behaviorForEntityShell(&machine,
+                    (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+                const auto type = entityInstanceTypeName(entity, &machine);
+                if ((type != "Platformer_EntityPacks_SpiralWoodGround" &&
+                     type != "Platformer_EntityPacks_SpiralBoxGrounds") ||
+                    !entityOccupiesScreen(&machine, entity, browserOriginX + browserDX, browserOriginY)) continue;
+                auto* data = tableField(machine, entity, "configureData");
+                auto* body = tableField(machine, entity, "mainpb");
+                browserGroundBodyIDs[(int)fieldFloat(data, &machine, "uid", -1)] =
+                    (int)fieldFloat(body, &machine, "objectID", -1);
+            }
+        }
+        injectKey(browserDX > 0 ? SDL_SCANCODE_RIGHT : SDL_SCANCODE_LEFT);
     } else if (elapsed == 20) {
         browserX = g_screenBrowser.x;
-        browserMoved = browserX == browserOriginX + 1 && screenField(main, &machine, "currentScreenX") == browserX &&
+        browserMoved = browserX == browserOriginX + browserDX &&
+            screenField(main, &machine, "currentScreenX") == browserX &&
             std::fabs(g_camX - (browserX + 0.5f) * 39.0365f) < 0.01f;
+        if (fixture == "spiral-browser") {
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* entity = behaviorForEntityShell(&machine,
+                    (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+                const auto type = entityInstanceTypeName(entity, &machine);
+                if (type != "Platformer_EntityPacks_SpiralWoodGround" &&
+                    type != "Platformer_EntityPacks_SpiralBoxGrounds") continue;
+                if (!entityOccupiesScreen(&machine, entity, browserX, browserOriginY)) continue;
+                auto* data = tableField(machine, entity, "configureData");
+                auto* body = tableField(machine, entity, "mainpb");
+                auto* list = tableField(machine, entity, "drawList");
+                const int index = list ? drawListIndex(list) : -1;
+                const auto triangles = index < 0 ? std::vector<RecTri>{} : drawListTriangles(index);
+                ++browserGroundCount;
+                if (body && fieldFloat(entity, &machine, "_hostEnabled", 1) != 0 &&
+                    std::any_of(triangles.begin(), triangles.end(), [](const RecTri& tri) { return tri.tex > 0; }))
+                    ++browserGroundVisible;
+                const int uid = (int)fieldFloat(data, &machine, "uid", -1);
+                browserGroundBodiesPreserved = browserGroundBodiesPreserved &&
+                    browserGroundBodyIDs.contains(uid) &&
+                    browserGroundBodyIDs.at(uid) == (int)fieldFloat(body, &machine, "objectID", -1);
+                if (std::getenv("SS_SPIRAL_DRAW_TRACE"))
+                    std::fprintf(stderr, "spiral draw uid=%d type=%s enabled=%g body=%d list=%d tris=%zu\n",
+                        uid, type.c_str(), fieldFloat(entity, &machine, "_hostEnabled", 1),
+                        body != nullptr, index, triangles.size());
+            }
+            captureParityFrame();
+        }
         injectKey(SDL_SCANCODE_F12);
     } else if (elapsed == 60) {
         browserFrozen = g_simMs == browserSimMs &&
             fieldFloat(playerBody, &machine, "x", 0) == browserPlayerX && fieldFloat(playerBody, &machine, "y", 0) == browserPlayerY;
         std::error_code error;
-        const std::string prefix = "craig2_x" + std::to_string(browserX) + "y" + std::to_string(browserOriginY) + "_";
-        for (const auto& entry : std::filesystem::directory_iterator(g_screenshotDirectory, error))
-            if (entry.path().filename().string().rfind(prefix, 0) == 0 && entry.path().extension() == ".png" &&
-                entry.file_size() > 10000) browserShot = true;
+        char levelBuffer[256];
+        const gmVariable levelName = main->Get(&machine, "levelName");
+        const std::string level = levelName.m_type == GM_STRING ?
+            levelName.AsString(&machine, levelBuffer, sizeof(levelBuffer)) : "craig2";
+        const std::string prefix = level + "_x" + std::to_string(browserX) + "y" + std::to_string(browserOriginY) + "_";
+        std::vector<uint8_t> framebuffer;
+        int width = 0, height = 0;
+        if (g_draw && g_draw->capture(framebuffer, width, height)) {
+            for (const auto& entry : std::filesystem::directory_iterator(g_screenshotDirectory, error)) {
+                if (entry.path().filename().string().rfind(prefix, 0) != 0 || entry.path().extension() != ".png")
+                    continue;
+                png_image image{};
+                image.version = PNG_IMAGE_VERSION;
+                if (png_image_begin_read_from_file(&image, entry.path().c_str())) {
+                    if (image.width == (png_uint_32)width && image.height == (png_uint_32)height) {
+                        image.format = PNG_FORMAT_RGBA;
+                        std::vector<uint8_t> pixels(PNG_IMAGE_SIZE(image));
+                        browserShot = browserShot || png_image_finish_read(&image, nullptr, pixels.data(), 0, nullptr);
+                    }
+                }
+                png_image_free(&image);
+            }
+        }
         injectKey(SDL_SCANCODE_TAB);
     } else if (elapsed == 70) {
         browserRestored = !g_screenBrowser.active && g_simMs > browserSimMs &&
@@ -712,7 +902,474 @@ void stepFixture() {
     auto* main = (gmTableObject*)GM_MOBJECT(&machine, active.m_value.m_ref);
     auto* player = tableField(machine, main, "player");
     auto* playerBody = tableField(machine, player, "mainpb");
+    if (fixture == "spiral-art" && std::getenv("SS_SPIRAL_BULB_TRACE") && fixtureFrame % 20 == 0) {
+        auto* all = committedEntityTable(&machine);
+        int traced = 0;
+        for (int i = 0; all && i < all->Count() && traced < 3; ++i) {
+            const gmVariable value = all->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            if (!entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralLightBulb")) continue;
+            if (fieldFloat(shell, &machine, "_hostEnabled", 1) == 0) continue;
+            auto* body = tableField(machine, entity, "mainpb");
+            if (!body) continue;
+            std::fprintf(stderr, "spiral bulb frame=%d enabled=%d x=%.5f y=%.5f angle=%.5f vx=%.5f vy=%.5f omega=%.5f\n",
+                         fixtureFrame, (int)fieldFloat(shell, &machine, "_hostEnabled", 1),
+                         fieldFloat(body, &machine, "x", 0), fieldFloat(body, &machine, "y", 0),
+                         fieldFloat(body, &machine, "ang", 0), fieldFloat(body, &machine, "vx", 0),
+                         fieldFloat(body, &machine, "vy", 0), fieldFloat(body, &machine, "rotateVel", 0));
+            ++traced;
+        }
+    }
     if (!playerBody || fixtureFrame < 200) return;
+    if (fixture == "beck-expander") {
+        if (expanderDrawChecked) return;
+        if (!placed) {
+            const gmVariable pos[] = {gmVariable(220.0f), gmVariable(10.0f)};
+            const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+            placed = true;
+            return;
+        }
+        if (!targetID) {
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* shell = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                auto* entity = behaviorForEntityShell(&machine, shell);
+                auto* data = tableField(machine, entity, "configureData");
+                if (entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_HappyAfricaGrowingCircle") &&
+                    (int)fieldFloat(data, &machine, "uid", 0) == 853) {
+                    targetID = (int)fieldFloat(shell, &machine, "_hostObjectID", 0);
+                    break;
+                }
+            }
+        }
+        auto* entity = entityByObjectID(&machine, targetID, false);
+        if (!entity || !tableField(machine, entity, "mainpb") ||
+            fieldFloat(entity, &machine, "_hostEnabled", 0) == 0) return;
+        const gmVariable args[] = {gmVariable(0), gmVariable(0), gmVariable(0), gmVariable(0)};
+        if (failed(callMethod(machine, gmVariable(entity), "onMusicTrigger", args, 4, nullptr))) return;
+        stepScriptedEntityDraw(machine, active);
+        auto* list = tableField(machine, entity, "drawList");
+        auto* fire = tableField(machine, entity, "fireAnim");
+        auto* bomb = tableField(machine, entity, "bombAnim");
+        if (!list || !fire || !bomb) return;
+        const int fireID = (int)fieldFloat(fire, &machine, "_hostAnim", -1);
+        const int bombID = (int)fieldFloat(bomb, &machine, "_hostAnim", -1);
+        float geometryZ = -INFINITY, fireZ = INFINITY, bombZ = INFINITY;
+        bool fireSeen = false, bombSeen = false, untinted = true, indexed = true;
+        for (const auto& triangle : drawListTriangles(drawListIndex(list))) {
+            if (triangle.animation == fireID || triangle.animation == bombID) {
+                if (triangle.animation == fireID) {
+                    fireSeen = true;
+                    fireZ = std::min(fireZ, triangle.z);
+                } else {
+                    bombSeen = true;
+                    bombZ = std::min(bombZ, triangle.z);
+                }
+                indexed = indexed && triangle.program.id == DrawProgram::Palette4bTrans && triangle.tex > 0;
+                for (const auto& vertex : triangle.v)
+                    untinted = untinted && vertex.r == 1 && vertex.g == 1 && vertex.b == 1;
+            } else {
+                geometryZ = std::max(geometryZ, triangle.z);
+            }
+        }
+        expanderDrawChecked = true;
+        expanderLayers = fireSeen && bombSeen && std::isfinite(geometryZ) &&
+            fireZ > geometryZ && bombZ > fireZ;
+        expanderUntinted = fireSeen && bombSeen && untinted;
+        expanderIndexed = fireSeen && bombSeen && indexed;
+        std::fprintf(stderr, "beck expander: geometry=%g fire=%g bomb=%g indexed=%d untinted=%d\n",
+                     geometryZ, fireZ, bombZ, expanderIndexed, expanderUntinted);
+        return;
+    }
+    if (fixture == "spiral-fountain") {
+        if (!targetID) {
+            auto* all = committedEntityTable(&machine);
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* shell = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                auto* entity = behaviorForEntityShell(&machine, shell);
+                auto* data = tableField(machine, entity, "configureData");
+                if (entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralDangerFountain") &&
+                    (int)fieldFloat(data, &machine, "uid", 0) == 1300) {
+                    targetID = (int)fieldFloat(shell, &machine, "_hostObjectID", 0);
+                    break;
+                }
+            }
+        }
+        auto* fountain = entityByObjectID(&machine, targetID, false);
+        auto* data = tableField(machine, fountain, "configureData");
+        if (!fountain || !data) return;
+        if (!placed) {
+            const gmVariable pos[] = {gmVariable(fieldFloat(data, &machine, "posX", 0)),
+                                      gmVariable(fieldFloat(data, &machine, "posY", 0) + 5)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            placed = true;
+            return;
+        }
+        auto* head = tableField(machine, fountain, "headpb");
+        if (!head || fieldFloat(fountain, &machine, "_hostEnabled", 0) == 0 ||
+            fieldFloat(head, &machine, "_hostRetired", 0) != 0) return;
+        if (!spiralFountainContact) {
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, head, shapes);
+            auto* physics = tableField(machine, player, "PhysicsData");
+            if (shapes.empty() || !physics) return;
+            float x = shapes[0].x, y = shapes[0].y;
+            if (!shapes[0].polygon.empty()) {
+                x = y = 0;
+                for (const auto& point : shapes[0].polygon) { x += point.first; y += point.second; }
+                x /= shapes[0].polygon.size();
+                y /= shapes[0].polygon.size();
+            }
+            const gmVariable pos[] = {gmVariable(x), gmVariable(y)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            if (!fillShapeContacts(&machine, physics, fountain, nullptr)) return;
+            gmVariable owner;
+            spiralFountainOwner = !failed(callMethod(machine, gmVariable(head), "getEntity", nullptr, 0, &owner)) &&
+                owner.m_type == GM_TABLE && owner.m_value.m_ref == gmVariable(fountain).m_value.m_ref;
+            spiralFountainContact = true;
+            spiralFountainContactFrame = fixtureFrame;
+            dispatchPlayerTouches(machine);
+            auto* state = tableField(machine, player, "state");
+            auto* states = tableField(machine, state, "stateData");
+            const int hangID = (int)fieldFloat(player, &machine, "HANG_STATEID", -1);
+            const gmVariable hang = states ? states->Get(hangID) : gmVariable(GM_NULL, 0);
+            gmVariable bodyID;
+            callMethod(machine, gmVariable(head), "getObjectID", nullptr, 0, &bodyID);
+            spiralFountainAnchor = stateID(machine, player) == hangID && hang.m_type == GM_TABLE &&
+                bodyID.m_type == GM_INT &&
+                (int)fieldFloat((gmTableObject*)GM_MOBJECT(&machine, hang.m_value.m_ref),
+                                &machine, "anchorBodyID", -1) == bodyID.m_value.m_int;
+            bindMethod(&machine, head, "getEntity", countFountainOwnerLookup);
+        } else if (fixtureFrame == spiralFountainContactFrame + 1) {
+            const gmVariable pos[] = {gmVariable(fieldFloat(head, &machine, "x", 0)),
+                                      gmVariable(fieldFloat(head, &machine, "y", 0) + 4)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            auto* physics = tableField(machine, player, "PhysicsData");
+            const int state = stateID(machine, player);
+            const int hangID = (int)fieldFloat(player, &machine, "HANG_STATEID", -1);
+            auto* states = tableField(machine, tableField(machine, player, "state"), "stateData");
+            const gmVariable hang = states ? states->Get(hangID) : gmVariable(GM_NULL, 0);
+            auto* hangTable = hang.m_type == GM_TABLE ?
+                (gmTableObject*)GM_MOBJECT(&machine, hang.m_value.m_ref) : nullptr;
+            const gmVariable args[] = {hangTable ? hangTable->Get(&machine, "hangTimeResults") : gmVariable(GM_NULL, 0),
+                                       gmVariable(0), gmVariable(1)};
+            gmVariable result;
+            spiralFountainSeparated = physics && hangTable && state == hangID &&
+                !fillShapeContacts(&machine, physics, fountain, nullptr) &&
+                !failed(callMethod(machine, gmVariable(player), "checkHangTime", args, 3, &result)) &&
+                !varTruthy(result);
+            if (spiralFountainSeparated) {
+                const int before = spiralFountainOwnerCalls;
+                const gmVariable updateArgs[] = {gmVariable(0.0f), gmVariable(player)};
+                spiralFountainSeparatedLookup =
+                    !failed(callMethod(machine, hang, "update", updateArgs, 2, nullptr)) &&
+                    spiralFountainOwnerCalls > before;
+            }
+        } else if (fixtureFrame > spiralFountainContactFrame + 5 && !g_scriptExceptions) {
+            spiralFountainSurvived = true;
+        }
+        return;
+    }
+    if (fixture == "spiral-art") {
+        if (spiralArtworkChecked) {
+            if (fixtureFrame > 200) {
+                if (spiralWoodDrawList >= 0)
+                    spiralWoodSubmitted = dlist(spiralWoodDrawList).seq > spiralWoodDrawSeq;
+                if (spiralBoxDrawList >= 0)
+                    spiralBoxSubmitted = dlist(spiralBoxDrawList).seq > spiralBoxDrawSeq;
+            }
+            if (!spiralCompositingChecked && fixtureFrame > 210 && g_draw) {
+                std::vector<uint8_t> pixels;
+                int width = 0, height = 0;
+                if (g_draw->capture(pixels, width, height)) {
+                    const auto wood = parityPixel(pixels, width, height, 150.0f / 1280, 700.0f / 720);
+                    const auto box = parityPixel(pixels, width, height, 430.0f / 1280, 660.0f / 720);
+                    const auto fire = parityPixel(pixels, width, height, 600.0f / 1280, 650.0f / 720);
+                    spiralWoodComposited = wood[0] < 100;
+                    spiralBoxComposited = box[0] < 130;
+                    spiralFireComposited = fire[0] > 140 && fire[0] > 2 * fire[1];
+                    spiralCompositingChecked = true;
+                }
+            }
+            if (!spiralArtworkCaptured && fixtureFrame > 210 && std::getenv("SS_PARITY_CAPTURE")) {
+                captureParityFrame();
+                spiralArtworkCaptured = true;
+            }
+            return;
+        }
+        auto* all = committedEntityTable(&machine);
+        const int screenX = screenField(main, &machine, "currentScreenX");
+        const int screenY = screenField(main, &machine, "currentScreenY");
+        bool woodFound = false, boxFound = false;
+        for (int i = 0; all && i < all->Count(); ++i) {
+            const gmVariable value = all->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* shell = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            auto* entity = behaviorForEntityShell(&machine, shell);
+            if (!woodFound &&
+                entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralWoodGround")) {
+                if (!entityOccupiesScreen(&machine, shell, screenX, screenY) || !procShouldStep(machine, shell))
+                    continue;
+                woodFound = true;
+                spiralWoodVisible = true;
+                spiralWoodGroundFlag = boolMethod(machine, shell, "isGround");
+                spiralWoodArtwork = texturedEntityDraw(machine, shell);
+                spiralWoodHasNativeFill = nativeGroundFillFor(machine, shell);
+                auto* list = tableField(machine, shell, "drawList");
+                if (list) {
+                    spiralWoodDrawList = drawListIndex(list);
+                    spiralWoodDrawSeq = dlist(spiralWoodDrawList).seq;
+                }
+            } else if (!boxFound &&
+                       entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralBoxGrounds")) {
+                if (!entityOccupiesScreen(&machine, shell, screenX, screenY) || !procShouldStep(machine, shell))
+                    continue;
+                boxFound = true;
+                spiralBoxVisible = true;
+                spiralBoxGroundFlag = boolMethod(machine, shell, "isGround");
+                spiralBoxArtwork = texturedEntityDraw(machine, shell);
+                spiralBoxHasNativeFill = nativeGroundFillFor(machine, shell);
+                auto* list = tableField(machine, shell, "drawList");
+                if (list) {
+                    spiralBoxDrawList = drawListIndex(list);
+                    spiralBoxDrawSeq = dlist(spiralBoxDrawList).seq;
+                }
+            } else if (!spiralRetailGroundDrawn && boolMethod(machine, shell, "isGround")) {
+                spiralRetailGroundFound = true;
+                spiralRetailGroundDrawn = nativeGroundFillFor(machine, shell);
+            }
+        }
+        spiralArtworkChecked = woodFound && boxFound;
+        return;
+    }
+    if (fixture == "craig-bottle") {
+        if (!craigBottleChecked && fixtureFrame > 250 && g_draw) {
+            std::vector<uint8_t> pixels;
+            int width = 0, height = 0;
+            if (g_draw->capture(pixels, width, height)) {
+                const auto bottle = parityPixel(pixels, width, height, 318.0f / 640, 130.0f / 360);
+                const auto background = parityPixel(pixels, width, height, 330.0f / 640, 130.0f / 360);
+                craigBottleVisible = bottle[0] > background[0] + 20 &&
+                    bottle[1] > background[1] + 20 && bottle[2] > background[2] + 20;
+                craigBottleChecked = true;
+            }
+        }
+        return;
+    }
+    if (fixture == "spiral-bulb-contact") {
+        auto* all = committedEntityTable(&machine);
+        if (!spiralBulbTarget) {
+            std::vector<std::pair<float, gmTableObject*>> bulbs;
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* entity = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+                auto* body = tableField(machine, entity, "mainpb");
+                if (body && fieldFloat(entity, &machine, "_hostEnabled", 1) != 0 &&
+                    entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralLightBulb") &&
+                    entityOccupiesScreen(&machine, entity, screenField(main, &machine, "currentScreenX"),
+                                        screenField(main, &machine, "currentScreenY")))
+                    bulbs.emplace_back(fieldFloat(body, &machine, "x", 0), entity);
+            }
+            std::sort(bulbs.begin(), bulbs.end());
+            if (bulbs.size() != 3) return;
+            spiralBulbTarget = bulbs[1].second;
+            bulbContactRestX = bulbs[1].first;
+        }
+        auto* body = tableField(machine, spiralBulbTarget, "mainpb");
+        if (!spiralBulbPlaced) {
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, body, shapes);
+            float right = -INFINITY, y = fieldFloat(body, &machine, "y", 0);
+            for (const auto& shape : shapes) {
+                if (shape.sensor) continue;
+                if (shape.polygon.empty()) {
+                    right = std::max(right, shape.x + shape.radius);
+                    y = shape.y;
+                } else for (const auto& point : shape.polygon) right = std::max(right, point.first);
+            }
+            const gmVariable position[] = {gmVariable(right + fieldFloat(playerBody, &machine, "radius", 0.5f) + 0.04f), gmVariable(y)};
+            const gmVariable velocity[] = {gmVariable(-0.006f), gmVariable(0)};
+            hostKey(SDL_SCANCODE_LEFT, true);
+            spiralBulbPlaced =
+                !failed(callMethod(machine, gmVariable(playerBody), "setPos", position, 2, nullptr)) &&
+                !failed(callMethod(machine, gmVariable(playerBody), "setVel", velocity, 2, nullptr));
+        }
+        gmVariable contactInfo;
+        const gmVariable contactPlayer(player);
+        const bool contacting =
+            !failed(callMethod(machine, gmVariable(tableField(machine, spiralBulbTarget, "PhysicsData")),
+                               "getCollisionInfo", &contactPlayer, 1, &contactInfo)) &&
+            contactInfo.m_type == GM_TABLE &&
+            fieldFloat((gmTableObject*)GM_MOBJECT(&machine, contactInfo.m_value.m_ref), &machine, "_hit", 0) != 0;
+        if (contacting && fieldFloat(spiralBulbTarget, &machine, "timeSinceLastTouch", 400) < 50) {
+            spiralBulbTouched = true;
+            ++bulbContactFrames;
+            if (!bulbContactStart) bulbContactStart = fixtureFrame;
+        }
+        if (bulbContactStart) {
+            const bool neutral = std::getenv("SS_BULB_CONTACT_NEUTRAL");
+            hostKey(SDL_SCANCODE_LEFT, false);
+            hostKey(SDL_SCANCODE_RIGHT, !neutral);
+            bulbContactRight = bulbContactRight || fieldFloat(playerBody, &machine, "vx", 0) > 0.0001f;
+            bulbContactMinX = std::min(bulbContactMinX, fieldFloat(body, &machine, "x", 0));
+            bulbContactMaxAngle = std::max(bulbContactMaxAngle, std::fabs(fieldFloat(body, &machine, "ang", 0)));
+            const float x = fieldFloat(body, &machine, "x", 0);
+            bulbContactTurned = bulbContactTurned || (contacting && fixtureFrame > bulbContactStart + 25 &&
+                x < bulbContactRestX - 0.25f && fieldFloat(body, &machine, "vx", 0) > 0.001f);
+            bulbContactReturned = bulbContactReturned || (contacting && bulbContactTurned && x >= bulbContactRestX);
+            if (fixtureFrame == bulbContactStart + 180) captureParityFrame();
+        }
+        if (std::getenv("SS_BULB_TRACE") && fixtureFrame % 25 == 0)
+            std::fprintf(stderr, "bulb sustained frame=%d x=%.5f angle=%.6f vx=%.6f playerX=%.5f playerVX=%.6f playerMass=%.6f bulbMass=%.3f touch=%.2f\n",
+                fixtureFrame, fieldFloat(body, &machine, "x", 0), fieldFloat(body, &machine, "ang", 0),
+                fieldFloat(body, &machine, "vx", 0), fieldFloat(playerBody, &machine, "x", 0),
+                fieldFloat(playerBody, &machine, "vx", 0), fieldFloat(playerBody, &machine, "mass", 0),
+                fieldFloat(body, &machine, "mass", 0), fieldFloat(spiralBulbTarget, &machine, "timeSinceLastTouch", 400));
+        return;
+    }
+    if (fixture == "spiral-bulb") {
+        auto* all = committedEntityTable(&machine);
+        if (!spiralBulbTarget) {
+            for (int i = 0; all && i < all->Count(); ++i) {
+                const gmVariable value = all->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* shell = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                auto* entity = behaviorForEntityShell(&machine, shell);
+                if (entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_SpiralLightBulb") &&
+                    fieldFloat(shell, &machine, "_hostEnabled", 1) != 0 && tableField(machine, entity, "mainpb")) {
+                    spiralBulbTarget = entity;
+                    spiralBulbTargetType = entityInstanceTypeName(entity, &machine);
+                    const auto shapes = bodyFilterShapes(&machine, tableField(machine, entity, "mainpb"));
+                    bool solidPlayerContact = false, wireFound = false, wirePlayerContact = false;
+                    for (const auto& shape : shapes) {
+                        const bool allowed = shapeBodyFiltersAllow(&machine, shape, playerBody);
+                        if (shape.sensor) {
+                            wireFound = true;
+                            wirePlayerContact = wirePlayerContact || allowed;
+                        } else solidPlayerContact = solidPlayerContact || allowed;
+                    }
+                    spiralBulbWireFiltered = wireFound && solidPlayerContact && !wirePlayerContact;
+                    break;
+                }
+            }
+        }
+        if (spiralBulbTarget && !spiralBulbPlaced) {
+            auto* body = tableField(machine, spiralBulbTarget, "mainpb");
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, body, shapes);
+            float left = INFINITY, impactY = fieldFloat(body, &machine, "y", 0);
+            for (const auto& shape : shapes) {
+                if (shape.sensor) continue;
+                if (shape.polygon.empty()) {
+                    left = std::min(left, shape.x - shape.radius);
+                    impactY = shape.y;
+                } else for (const auto& point : shape.polygon) left = std::min(left, point.first);
+            }
+            const gmVariable position[] = {gmVariable(left - fieldFloat(playerBody, &machine, "radius", 0.5f) - 0.04f),
+                                           gmVariable(impactY)};
+            const gmVariable velocity[] = {gmVariable(0.02f), gmVariable(0)};
+            hostKey(SDL_SCANCODE_Z, true);
+            hostKey(SDL_SCANCODE_RIGHT, true);
+            const bool positioned =
+                !failed(callMethod(machine, gmVariable(playerBody), "setPos", position, 2, nullptr)) &&
+                !failed(callMethod(machine, gmVariable(playerBody), "setVel", velocity, 2, nullptr));
+            spiralBulbPlaced = positioned;
+        }
+        if (spiralBulbTarget && fieldFloat(spiralBulbTarget, &machine, "timeSinceLastTouch", 400) < 50)
+            spiralBulbTouched = true;
+        if (spiralBulbTarget && spiralBulbTouched && !spiralBulbReplayFrame) {
+            auto* body = tableField(machine, spiralBulbTarget, "mainpb");
+            spiralBulbImpact = std::hypot(fieldFloat(body, &machine, "vx", 0),
+                fieldFloat(body, &machine, "vy", 0)) > 0.0001f;
+            if (spiralBulbImpact) {
+                spiralBulbReplayFrame = fixtureFrame;
+                hostKey(SDL_SCANCODE_Z, false);
+                for (size_t i = 0; i < std::size(bulbReplayFields); ++i)
+                    spiralBulbReplayState[i] = fieldFloat(body, &machine, bulbReplayFields[i], 0);
+            }
+        }
+        if (spiralBulbReplayFrame && !spiralBulbIndependent) {
+            // Replay the same post-impact body state: neutral input, then left/right input beside the wire.
+            auto* body = tableField(machine, spiralBulbTarget, "mainpb");
+            const int elapsed = fixtureFrame - spiralBulbReplayFrame;
+            std::array<float, std::size(bulbReplayFields)> state{};
+            for (size_t i = 0; i < state.size(); ++i)
+                state[i] = fieldFloat(body, &machine, bulbReplayFields[i], 0);
+            if (elapsed > 0 && elapsed <= 60) spiralBulbReplayTrail.push_back(state);
+            if (elapsed > 60 && elapsed <= 120) {
+                const float playerVX = fieldFloat(playerBody, &machine, "vx", 0);
+                spiralBulbProbeRight = spiralBulbProbeRight || (elapsed < 90 && playerVX > 0.0001f);
+                spiralBulbProbeLeft = spiralBulbProbeLeft || (elapsed > 90 && playerVX < -0.0001f);
+                const auto& expected = spiralBulbReplayTrail[elapsed - 61];
+                for (size_t i = 0; i < 6; ++i)
+                    spiralBulbReplayError = std::max(spiralBulbReplayError, std::fabs(state[i] - expected[i]));
+            }
+            if (elapsed == 60) {
+                for (size_t i = 0; i < state.size(); ++i)
+                    body->Set(&machine, bulbReplayFields[i], gmVariable(spiralBulbReplayState[i]));
+                spiralBulbTarget->Set(&machine, "timeSinceLastTouch", gmVariable(400.0f));
+            }
+            if (elapsed == 120) {
+                spiralBulbIndependent = spiralBulbReplayError < 0.0001f && spiralBulbSeparated &&
+                    spiralBulbProbeRight && spiralBulbProbeLeft;
+                hostKey(SDL_SCANCODE_LEFT, false);
+                hostKey(SDL_SCANCODE_RIGHT, false);
+                hostKey(SDL_SCANCODE_Z, false);
+            } else {
+                hostKey(SDL_SCANCODE_LEFT, elapsed >= 90);
+                hostKey(SDL_SCANCODE_RIGHT, elapsed >= 60 && elapsed < 90);
+                const float halfWire = fieldFloat(spiralBulbTarget, &machine, "wireLength", 0) * 0.5f;
+                const float angle = fieldFloat(body, &machine, "ang", 0);
+                const gmVariable position[] = {
+                    gmVariable(fieldFloat(body, &machine, "x", 0) - std::sin(angle) * halfWire),
+                    gmVariable(fieldFloat(body, &machine, "y", 0) + std::cos(angle) * halfWire)
+                };
+                if (failed(callMethod(machine, gmVariable(playerBody), "setPos", position, 2, nullptr)))
+                    spiralBulbSeparated = false;
+                gmVariable info;
+                const gmVariable other(player);
+                if (failed(callMethod(machine, gmVariable(tableField(machine, spiralBulbTarget, "PhysicsData")),
+                                      "getCollisionInfo", &other, 1, &info)) || info.m_type != GM_TABLE ||
+                    fieldFloat((gmTableObject*)GM_MOBJECT(&machine, info.m_value.m_ref), &machine, "_hit", 0) != 0)
+                    spiralBulbSeparated = false;
+            }
+        }
+        if (spiralBulbTarget && std::getenv("SS_BULB_TRACE") && fixtureFrame % 50 == 0) {
+            auto* body = tableField(machine, spiralBulbTarget, "mainpb");
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, body, shapes);
+            int pins = 0;
+            auto* joints = jointRegistry(&machine);
+            for (int i = 0; i < joints->Count(); ++i) {
+                const gmVariable value = joints->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* joint = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                const gmVariable a = joint->Get(&machine, "_a");
+                if (a.m_type == GM_TABLE && a.m_value.m_ref == gmVariable(body).m_value.m_ref &&
+                    fieldFloat(joint, &machine, "_ready", 0) != 0) ++pins;
+            }
+            std::fprintf(stderr, "bulb frame=%d pos=%.5f,%.5f vel=%.6f,%.6f ang=%.6f omega=%.6f mass=%.4f pins=%d shapes=%zu timer=%.2f player=%.5f,%.5f\n",
+                fixtureFrame, fieldFloat(body, &machine, "x", 0), fieldFloat(body, &machine, "y", 0),
+                fieldFloat(body, &machine, "vx", 0), fieldFloat(body, &machine, "vy", 0),
+                fieldFloat(body, &machine, "ang", 0), fieldFloat(body, &machine, "rotateVel", 0),
+                fieldFloat(body, &machine, "mass", 0), pins, shapes.size(),
+                fieldFloat(spiralBulbTarget, &machine, "timeSinceLastTouch", 400),
+                fieldFloat(playerBody, &machine, "x", 0), fieldFloat(playerBody, &machine, "y", 0));
+            for (const auto& shape : shapes)
+                std::fprintf(stderr, "bulb shape=%d sensor=%d category=%d mask=%d\n", shape.id, shape.sensor,
+                    shapeFilter(&machine, shape, "category", 1), shapeFilter(&machine, shape, "collideWith", 65535));
+        }
+        return;
+    }
     if (fixture == "crate") {
         stepCrate(machine, player, playerBody);
         return;
@@ -729,7 +1386,7 @@ void stepFixture() {
         stepDoorSensor(machine, player, playerBody);
         return;
     }
-    if (fixture == "browser") {
+    if (fixture == "browser" || fixture == "spiral-browser") {
         stepScreenBrowser(machine, main, playerBody);
         return;
     }
@@ -1422,13 +2079,15 @@ int main(int argc, char** argv) {
     if (fixture != "car" && fixture != "ufo" && fixture != "editor" && fixture != "editor-stick" &&
         fixture != "editor-note" && fixture != "editor-toolbox" && fixture != "editor-manipulation" &&
         fixture != "editing" && fixture != "selection" && fixture != "crate" && fixture != "lift" &&
-        fixture != "fireflies" && fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
-        fixture != "invader" && fixture != "cardlc" && fixture != "transpose") return 1;
+        fixture != "fireflies" && fixture != "spiral-art" && fixture != "spiral-fountain" && fixture != "spiral-bulb" && fixture != "spiral-bulb-contact" && fixture != "spiral-browser" &&
+        fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
+        fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
+        fixture != "craig-bottle") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
-        fixture == "ufo" ? "colinUFO" : fixture == "fireflies" ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : fixture == "transpose" ? "beckCities" : (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander") ? "beckCities" : fixture == "craig-bottle" ? "craig1" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -1436,7 +2095,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : "1000",
                                      "--save-dir", directory};
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
@@ -1481,11 +2140,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "colinFactory gears: frames=%zu median=%.2fms max=%.2fms\n", sorted.size(), median, worst);
         return result || g_scriptExceptions || !entered || sorted.size() < 1500 || median > 20.0;
     }
-    if (fixture == "browser") {
+    if (fixture == "browser" || fixture == "spiral-browser") {
         std::fprintf(stderr, "screen browser: entered=%d moved=%d frozen=%d screenshot=%d restored=%d\n", browserEntered,
                      browserMoved, browserFrozen, browserShot, browserRestored);
+        if (fixture == "spiral-browser")
+            std::fprintf(stderr, "spiral second-screen ground: visible=%d/%d bodiesPreserved=%d\n",
+                browserGroundVisible, browserGroundCount, browserGroundBodiesPreserved);
         return result || g_scriptExceptions || !browserEntered || !browserMoved || !browserFrozen || !browserShot ||
-            !browserRestored;
+            !browserRestored || (fixture == "spiral-browser" &&
+                (browserGroundCount != 32 || browserGroundVisible != browserGroundCount || !browserGroundBodiesPreserved));
     }
     if (fixture == "doorsensor") {
         std::fprintf(stderr, "craig2 door sensor: spawned=%d controlled=%d opened=%d\n", entered, doorBoulderControlled, doorOpened);
@@ -1503,6 +2166,53 @@ int main(int argc, char** argv) {
     if (fixture == "transpose") {
         std::fprintf(stderr, "beckCities transpose: frames=%d wrong=%d scriptReset=%d\n", transposeFrames, transposeWrong, transposeScriptReset);
         return result || g_scriptExceptions || transposeFrames < 300 || transposeWrong || !transposeScriptReset;
+    }
+    if (fixture == "beck-expander") {
+        return result || g_scriptExceptions || !expanderDrawChecked || !expanderLayers ||
+            !expanderUntinted || !expanderIndexed;
+    }
+    if (fixture == "craig-bottle") {
+        std::fprintf(stderr, "Craig bottle: checked=%d visible=%d\n", craigBottleChecked, craigBottleVisible);
+        return result || g_scriptExceptions || !craigBottleChecked || !craigBottleVisible;
+    }
+    if (fixture == "spiral-art") {
+        std::fprintf(stderr, "beckSpiralStaircase art: checked=%d wood=%d/%d visible=%d submitted=%d ground=%d boxes=%d/%d visible=%d submitted=%d ground=%d retailGround=%d/%d composited=%d/%d/%d/%d captured=%d\n",
+                     spiralArtworkChecked, spiralWoodArtwork, !spiralWoodHasNativeFill,
+                     spiralWoodVisible, spiralWoodSubmitted, spiralWoodGroundFlag,
+                     spiralBoxArtwork, !spiralBoxHasNativeFill, spiralBoxVisible, spiralBoxSubmitted,
+                     spiralBoxGroundFlag, spiralRetailGroundFound, spiralRetailGroundDrawn,
+                     spiralCompositingChecked, spiralWoodComposited, spiralBoxComposited, spiralFireComposited,
+                     spiralArtworkCaptured);
+        return result || g_scriptExceptions || !spiralArtworkChecked || !spiralWoodArtwork ||
+            spiralWoodHasNativeFill || !spiralBoxArtwork || spiralBoxHasNativeFill ||
+            !spiralWoodVisible || !spiralBoxVisible || !spiralWoodSubmitted || !spiralBoxSubmitted ||
+            spiralWoodGroundFlag || spiralBoxGroundFlag || !spiralRetailGroundFound || !spiralRetailGroundDrawn ||
+            !spiralCompositingChecked || !spiralWoodComposited || !spiralBoxComposited || !spiralFireComposited;
+    }
+    if (fixture == "spiral-fountain") {
+        std::fprintf(stderr, "beckSpiralStaircase fountain: placed=%d contact=%d owner=%d anchor=%d separated=%d lookup=%d survived=%d\n",
+                     placed, spiralFountainContact, spiralFountainOwner, spiralFountainAnchor, spiralFountainSeparated,
+                     spiralFountainSeparatedLookup, spiralFountainSurvived);
+        return result || g_scriptExceptions || !placed || !spiralFountainContact || !spiralFountainOwner ||
+            !spiralFountainAnchor || !spiralFountainSeparated || !spiralFountainSeparatedLookup ||
+            !spiralFountainSurvived;
+    }
+    if (fixture == "spiral-bulb-contact") {
+        std::fprintf(stderr, "middle bulb sustained: placed=%d touched=%d right=%d contactFrames=%d turned=%d returned=%d restX=%.5f minX=%.5f maxAngle=%.6f\n",
+            spiralBulbPlaced, spiralBulbTouched, bulbContactRight, bulbContactFrames, bulbContactTurned, bulbContactReturned,
+            bulbContactRestX, bulbContactMinX, bulbContactMaxAngle);
+        return result || g_scriptExceptions || !spiralBulbPlaced || !spiralBulbTouched ||
+            (!std::getenv("SS_BULB_CONTACT_NEUTRAL") && !bulbContactRight) ||
+            bulbContactFrames < 150 || !bulbContactTurned || !bulbContactReturned;
+    }
+    if (fixture == "spiral-bulb") {
+        std::fprintf(stderr, "beckSpiralStaircase bulb: placed=%d touched=%d wireFiltered=%d impact=%d separated=%d inputRight=%d inputLeft=%d independent=%d replayError=%.7f target=%s\n",
+                     spiralBulbPlaced, spiralBulbTouched, spiralBulbWireFiltered, spiralBulbImpact,
+                     spiralBulbSeparated, spiralBulbProbeRight, spiralBulbProbeLeft,
+                     spiralBulbIndependent, spiralBulbReplayError,
+                     spiralBulbTargetType.empty() ? "none" : spiralBulbTargetType.c_str());
+        return result || g_scriptExceptions || !spiralBulbPlaced ||
+            !spiralBulbTouched || !spiralBulbWireFiltered || !spiralBulbImpact || !spiralBulbIndependent;
     }
     if (fixture == "invader") {
         std::fprintf(stderr, "pixeljam4 invaders: count=%zu travel=%.3f drift=%.3f\n", invaders.size(), invaderTravel, invaderDrift);
