@@ -7873,6 +7873,39 @@ int GM_CDECL gm_dlScale(gmThread* a_thread) {
     return GM_OK;
 }
 
+float wrapAngleDifference(float from, float to) {
+    constexpr float pi = 3.1415927410125732f, twoPi = 6.2831854820251465f;
+    float difference = std::fmod(to - from, twoPi);
+    if (difference < 0) difference += twoPi;
+    if (difference > pi) difference -= twoPi;
+    return difference;
+}
+
+// The PS3 draws the player's eye natively (ELF 0x1a17a4-0x1a2660), not through
+// testDraw's lastEyeDirDrawn: the stored eye direction follows input only while
+// sticky, and rolling turns it with the body relative to its angle at run start.
+float nativePlayerEyeAngle(gmMachine* machine, gmTableObject* player) {
+    const bool sticky = fieldFloat(player, machine, "stickyOn", 1) != 0;
+    float eyeX = fieldFloat(player, machine, "_hostEyeX", 1), eyeY = fieldFloat(player, machine, "_hostEyeY", 0);
+    float x = 0, y = 0;
+    if (sticky && fieldFloat(player, machine, "dirPerc", 0) > 0 &&
+        vecXY(machine, player->Get(machine, "logicalDir"), x, y) && std::hypot(x, y) > 0) {
+        eyeX = x / std::hypot(x, y);
+        eyeY = y / std::hypot(x, y);
+        player->Set(machine, "_hostEyeX", gmVariable(eyeX));
+        player->Set(machine, "_hostEyeY", gmVariable(eyeY));
+    }
+    const float eye = std::atan2(eyeY, eyeX);
+    float runAngle = 0;
+    if (vecXY(machine, player->Get(machine, "mainpbDirOnRun"), x, y)) runAngle = std::atan2(y, x);
+    const gmVariable body = player->Get(machine, "mainpb");
+    const float bodyAngle = body.m_type == GM_TABLE ?
+        fieldFloat((gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref), machine, "ang", 0) : 0;
+    const float rolled = eye + wrapAngleDifference(runAngle, bodyAngle);
+    if (!sticky) return rolled;
+    return eye + wrapAngleDifference(eye, rolled) * 2.0f * fieldFloat(player, machine, "runPerc", 0);
+}
+
 int GM_CDECL gm_dlRotate(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     if (!self) return GM_OK;
@@ -7881,6 +7914,12 @@ int GM_CDECL gm_dlRotate(gmThread* a_thread) {
         float x = 0, y = 0;
         argXY(a_thread, 0, x, y);
         angle = std::atan2(y, x);
+        gmMachine* machine = a_thread->GetMachine();
+        const gmVariable eye = g_drawnPlayer ? g_drawnPlayer->Get(machine, "lastEyeDirDrawn") : gmVariable(GM_NULL, 0);
+        if (eye.m_type == GM_TABLE && eye.m_value.m_ref == a_thread->Param(0).m_value.m_ref) {
+            angle = nativePlayerEyeAngle(machine, g_drawnPlayer);
+            g_drawnPlayer->Set(machine, "_hostEyeAngle", gmVariable(angle));
+        }
     }
     const float co = std::cos(angle), si = std::sin(angle);
     Aff r;
@@ -20877,6 +20916,11 @@ void applyPlayerContactFriction(gmMachine& machine, const std::vector<HostGround
     float angularSpeed = fieldFloat(body, &machine, "rotateVel", 0);
     float vx = fieldFloat(body, &machine, "vx", 0) + carryVX;
     float vy = fieldFloat(body, &machine, "vy", 0) + carryVY;
+    // Overlapping grounds share one normal impulse, as in Box2D's contact solver: each
+    // contact's normal impulse is applied before the next one is solved, so the total
+    // friction budget does not multiply with the number of overlapping blocks. Normal
+    // velocity itself remains owned by separation, so those impulses are removed again.
+    float normalVX = 0, normalVY = 0;
     for (const auto& ground : grounds) {
         if (ground.entity == player) continue;
         const PolySep contact = separateGroundGeometry(ground, x, y,
@@ -20910,9 +20954,13 @@ void applyPlayerContactFriction(gmMachine& machine, const std::vector<HostGround
         vx += tx * impulse * inverseMass;
         vy += ty * impulse * inverseMass;
         angularSpeed += tangentArm * impulse * inverseInertia;
+        vx += contact.nx * normalImpulse * inverseMass;
+        vy += contact.ny * normalImpulse * inverseMass;
+        normalVX += contact.nx * normalImpulse * inverseMass;
+        normalVY += contact.ny * normalImpulse * inverseMass;
     }
-    body->Set(&machine, "vx", gmVariable(vx - carryVX));
-    body->Set(&machine, "vy", gmVariable(vy - carryVY));
+    body->Set(&machine, "vx", gmVariable(vx - normalVX - carryVX));
+    body->Set(&machine, "vy", gmVariable(vy - normalVY - carryVY));
     body->Set(&machine, "rotateVel", gmVariable(angularSpeed));
 }
 
@@ -21391,15 +21439,11 @@ void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& c
             }
         }
     }
-    float ang = fieldFloat(body, &machine, "ang", 0.0f);
-    float surfaceX = 0, surfaceY = 0;
-    playerSurfaceVelocity(&machine, player, surfaceX, surfaceY);
-    if (radius > 0.05f) ang -= ((vx + carryVX - surfaceX) * dtMs) / radius;
+    // The body angle integrates only its (script-capped) rotateVel, as Box2D does.
     body->Set(&machine, "x", gmVariable(x));
     body->Set(&machine, "y", gmVariable(y));
     body->Set(&machine, "vx", gmVariable(vx));
     body->Set(&machine, "vy", gmVariable(vy));
-    body->Set(&machine, "ang", gmVariable(ang));
     // Native terrain remains lethal even when its script body has been culled.
     for (const PlayerContact& contact : g_playerContacts) {
         if (!contact.ground) continue;
@@ -32073,10 +32117,39 @@ void moveScreenBrowser(gmMachine& machine, int dx, int dy) {
     std::fprintf(stderr, "screen browser: %d,%d\n", x, y);
 }
 
+void printPlayerPosition(gmMachine& machine) {
+    const gmVariable mainVar = levelMain(&machine);
+    if (mainVar.m_type != GM_TABLE) {
+        std::fprintf(stderr, "player position: no level\n");
+        return;
+    }
+    auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+    gmVariable player = main->Get(&machine, "player");
+    if (player.m_type == GM_TABLE) {
+        const gmVariable linked = ((gmTableObject*)GM_MOBJECT(&machine, player.m_value.m_ref))->Get(&machine, "_hostBehavior");
+        if (linked.m_type == GM_TABLE) player = linked;
+    }
+    const gmVariable body = player.m_type == GM_TABLE ?
+        ((gmTableObject*)GM_MOBJECT(&machine, player.m_value.m_ref))->Get(&machine, "mainpb") : gmVariable(GM_NULL, 0);
+    if (body.m_type != GM_TABLE) {
+        std::fprintf(stderr, "player position: no player body\n");
+        return;
+    }
+    auto* pb = (gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref);
+    std::fprintf(stderr, "player position: x=%.6f y=%.6f vx=%.6f vy=%.6f ang=%.6f screen=%d,%d\n",
+        fieldFloat(pb, &machine, "x", 0), fieldFloat(pb, &machine, "y", 0),
+        fieldFloat(pb, &machine, "vx", 0), fieldFloat(pb, &machine, "vy", 0), fieldFloat(pb, &machine, "ang", 0),
+        screenField(main, &machine, "currentScreenX"), screenField(main, &machine, "currentScreenY"));
+}
+
 // Returns true when the key is consumed by a host feature instead of reaching scripts.
 bool hostShortcutKey(gmMachine& machine, const gmVariable& active, const SDL_KeyboardEvent& key) {
     if (key.scancode == SDL_SCANCODE_F12) {
         if (!key.repeat) g_screenshotRequested = true;
+        return true;
+    }
+    if (key.scancode == SDL_SCANCODE_F9) {
+        if (!key.repeat) printPlayerPosition(machine);
         return true;
     }
     if (!g_screenBrowser.active) {

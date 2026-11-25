@@ -25,6 +25,9 @@ Sint16 parityJoystickAxis(SDL_Joystick*, int);
 namespace {
 std::string fixture;
 int fixtureFrame = 0;
+bool rollPlaced = false;
+float rollBeforeSeam = 0, rollAfterSeam = 0;
+int rollAfterFrames = 0;
 int targetID = 0;
 int controllerID = 0;
 int controlFrame = 0;
@@ -1164,6 +1167,37 @@ void stepFixture() {
         }
         return;
     }
+    if (fixture == "rolling") {
+        // campaignTutorial: roll from screen (-10,-4) across a seam where two flat
+        // GroundResizeNoRotate blocks overlap at the start of screen (-9,-4).
+        static int start = 0;
+        if (!start) start = fixtureFrame;
+        const int elapsed = fixtureFrame - start;
+        if (elapsed == 120) {
+            const gmVariable position[] = {gmVariable(-361.932251f), gmVariable(-70.270004f)};
+            const gmVariable velocity[] = {gmVariable(0.0f), gmVariable(0.0f)};
+            rollPlaced = !failed(callMethod(machine, gmVariable(playerBody), "setPos", position, 2, nullptr)) &&
+                !failed(callMethod(machine, gmVariable(playerBody), "setVel", velocity, 2, nullptr));
+        }
+        if (elapsed < 120 || elapsed > 400) return;
+        const bool rolling = elapsed >= 200;
+        hostKey(SDL_SCANCODE_Z, rolling);
+        hostKey(SDL_SCANCODE_RIGHT, rolling);
+        const float x = fieldFloat(playerBody, &machine, "x", 0), y = fieldFloat(playerBody, &machine, "y", 0);
+        const float vx = fieldFloat(playerBody, &machine, "vx", 0);
+        const bool flat = std::fabs(y + 70.27f) < 0.05f;
+        const int sx = screenField(main, &machine, "currentScreenX"), sy = screenField(main, &machine, "currentScreenY");
+        if (rolling && flat && sx == -10 && sy == -4 && x > -356) rollBeforeSeam = std::max(rollBeforeSeam, vx);
+        if (rolling && flat && sx == -9 && sy == -4 && x > -348.5f && x < -343.5f) {
+            rollAfterSeam = std::max(rollAfterSeam, vx);
+            ++rollAfterFrames;
+        }
+        if (std::getenv("SS_ROLL_TRACE") && elapsed % 4 == 0)
+            std::fprintf(stderr, "roll t=%d x=%.4f y=%.4f vx=%.6f w=%.6f ang=%.4f eye=%.4f screen=%d,%d\n", elapsed, x, y, vx,
+                fieldFloat(playerBody, &machine, "rotateVel", 0), fieldFloat(playerBody, &machine, "ang", 0),
+                fieldFloat(player, &machine, "_hostEyeAngle", -99), sx, sy);
+        return;
+    }
     if (fixture == "spiral-bulb-contact") {
         auto* all = committedEntityTable(&machine);
         if (!spiralBulbTarget) {
@@ -2082,12 +2116,12 @@ int main(int argc, char** argv) {
         fixture != "fireflies" && fixture != "spiral-art" && fixture != "spiral-fountain" && fixture != "spiral-bulb" && fixture != "spiral-bulb-contact" && fixture != "spiral-browser" &&
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
-        fixture != "craig-bottle") return 1;
+        fixture != "craig-bottle" && fixture != "rolling") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander") ? "beckCities" : fixture == "craig-bottle" ? "craig1" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander") ? "beckCities" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2095,7 +2129,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : "1000",
                                      "--save-dir", directory};
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
@@ -2196,6 +2230,12 @@ int main(int argc, char** argv) {
         return result || g_scriptExceptions || !placed || !spiralFountainContact || !spiralFountainOwner ||
             !spiralFountainAnchor || !spiralFountainSeparated || !spiralFountainSeparatedLookup ||
             !spiralFountainSurvived;
+    }
+    if (fixture == "rolling") {
+        std::fprintf(stderr, "campaignTutorial rolling seam: placed=%d before=%.6f after=%.6f frames=%d\n",
+                     rollPlaced, rollBeforeSeam, rollAfterSeam, rollAfterFrames);
+        return result || g_scriptExceptions || !rollPlaced || rollBeforeSeam < 0.011f ||
+            rollAfterFrames < 10 || rollAfterSeam < 0.97f * rollBeforeSeam;
     }
     if (fixture == "spiral-bulb-contact") {
         std::fprintf(stderr, "middle bulb sustained: placed=%d touched=%d right=%d contactFrames=%d turned=%d returned=%d restX=%.5f minX=%.5f maxAngle=%.6f\n",

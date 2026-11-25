@@ -34,6 +34,8 @@ not change layout or gameplay.
 These keys are handled by the PC host and never reach the game:
 
 - **F12** saves a screenshot to `pc/screenshots/<level>_x<screenX>y<screenY>_<date>_<time>.png`.
+- **F9** prints the player's exact position, velocity, body angle and current
+  screen to the console.
 - **TAB** during play (not in the editor) freezes the game and audio so you can
   look at other screens of the level with the arrow keys. **TAB** or **Esc**
   returns to your screen and resumes.
