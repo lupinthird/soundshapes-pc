@@ -153,6 +153,8 @@ bool dangerPlaced = false;
 bool snarePlaced = false;
 bool manipulationDone = false;
 std::vector<float> gestureStart;
+bool titleShopVisible = false;
+int titleTabPixels = -1;
 
 bool guidedEditor() {
     return fixture == "editor-toolbox" || fixture == "editor-manipulation";
@@ -544,6 +546,7 @@ void stepLift(gmMachine& machine, gmTableObject* player, gmTableObject* playerBo
 bool gearsPlaced = false;
 int gearsPlacedFrame = 0;
 std::vector<double> gearFrameMS;
+int gearsChecked = 0, gearsPaletted = 0;
 std::chrono::steady_clock::time_point gearLastTick;
 
 void stepGears(gmMachine& machine, gmTableObject* player, gmTableObject* playerBody) {
@@ -577,6 +580,28 @@ void stepGears(gmMachine& machine, gmTableObject* player, gmTableObject* playerB
         gearsPlacedFrame = fixtureFrame;
     }
     const int elapsed = fixtureFrame - gearsPlacedFrame;
+    if (elapsed == routeLength * framesPerStop - 60) {
+        // A resting FactoryGear draws through Texture.getSubTexture()'s palette; without it the
+        // shared PNG's raw red/green/blue key colours are drawn.
+        auto* all = entityAllTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            const gmVariable entry = all->Get(i);
+            if (entry.m_type != GM_TABLE) continue;
+            auto* gear = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref));
+            if (!entityBehaviorMatchesType(gear, &machine, "Platformer_EntityPacks_FactoryGear") || !procShouldStep(machine, gear)) continue;
+            auto* texture = tableField(machine, gear, "Texture");
+            if (!texture) continue;
+            gear->Set(&machine, "colourized", gmVariable(0));
+            callMethod(machine, gmVariable(gear), "draw", nullptr, 0, nullptr);
+            auto* list = tableField(machine, gear, "drawList");
+            const int raw = (int)fieldFloat(texture, &machine, "handle", 0);
+            bool paletted = list && !drawListTriangles(drawListIndex(list)).empty();
+            for (const auto& tri : list ? drawListTriangles(drawListIndex(list)) : std::vector<RecTri>{})
+                paletted = paletted && tri.tex > 0 && tri.tex != raw;
+            ++gearsChecked;
+            gearsPaletted += paletted;
+        }
+    }
     if (std::getenv("SS_GEARS_HOLD")) hostKey(SDL_SCANCODE_RIGHT, elapsed >= (routeLength - 1) * framesPerStop);
     if (elapsed % framesPerStop || elapsed / framesPerStop >= routeLength) return;
     const auto* stop = route[elapsed / framesPerStop];
@@ -912,6 +937,30 @@ void stepFixture() {
     if (!g_machine) return;
     auto& machine = *g_machine;
     if (fixture == "editor-stick" || fixture == "editor-note" || guidedEditor()) pollGamepadAxes(nullptr);
+    if (fixture == "title") {
+        if (fixtureFrame == 450) {
+            // CommunityScreen's preDraw stencils its widgets to its own region, so its Home
+            // tab (positioned below that region) must not appear on the title screen.
+            std::vector<uint8_t> pixels;
+            int width = 0, height = 0;
+            if (g_draw && g_draw->capture(pixels, width, height)) {
+                const auto background = parityPixel(pixels, width, height, 0.5f, 0.25f);
+                const auto shop = parityPixel(pixels, width, height, 0.05f, 0.08f);
+                int tabPixels = 0;
+                for (float y = 0.24f; y <= 0.34f; y += 0.005f)
+                    for (float x = 0.05f; x <= 0.23f; x += 0.005f) {
+                        const auto pixel = parityPixel(pixels, width, height, x, y);
+                        for (int i = 0; i < 3; ++i)
+                            if (std::abs(pixel[i] - background[i]) > 6) { ++tabPixels; break; }
+                    }
+                titleShopVisible = shop[0] < 120 && shop[1] < 120 && shop[2] < 120;
+                titleTabPixels = tabPixels;
+                std::fprintf(stderr, "title screen: shop=%d tabPixels=%d\n", titleShopVisible, tabPixels);
+            }
+            if (std::getenv("SS_PARITY_CAPTURE")) captureParityFrame();
+        }
+        return;
+    }
     if (reloading && !reloaded) hostKey(SDL_SCANCODE_RETURN, fixtureFrame % 90 == 40);
     const gmVariable active = levelMain(&machine);
     if (active.m_type != GM_TABLE || !levelStarted(machine, active)) return;
@@ -994,6 +1043,41 @@ void stepFixture() {
                                              fieldFloat(body, &machine, "y", 0) - fieldFloat(data, &machine, "posY", 0));
                 smokestackChecks = fieldFloat(stack, &machine, "_hostEnabled", 1) != 0;
             }
+        }
+        return;
+    }
+    if (fixture == "results") {
+        // campaignTutorial's goal opens WinScreenProcessBase: heavy stats, bold level name
+        // and normal credits, all distance-field prints at their ELF baselines.
+        static int start = 0;
+        if (!start) start = fixtureFrame;
+        const int elapsed = fixtureFrame - start - 300;
+        if (elapsed == 0) {
+            // The PS3 campaign menu supplies these fields; a direct --level launch has none.
+            machine.ExecuteString(R"(local d=SAVEDATAHELPER_GetLevelData(); d.trackName="Campaign Tutorial";
+                d.artist="Queasy Games"; d.graphicArtist="Queasy Games"; d.campaign=true;)", nullptr, true, "results.gm");
+        }
+        if (elapsed >= 0 && elapsed < 60) {
+            std::vector<gmVariable> goals;
+            collectEntitiesByType(&machine, "Platformer_EntityPacks_WinThing", goals);
+            if (goals.size() == 1) {
+                auto* goal = (gmTableObject*)GM_MOBJECT(&machine, goals[0].m_value.m_ref);
+                const gmVariable physics = goal->Get(&machine, "PhysicsData");
+                std::vector<HostShape> shapes;
+                if (physics.m_type == GM_TABLE)
+                    physicsShapes(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref), shapes);
+                if (!shapes.empty()) {
+                    char script[384];
+                    std::snprintf(script, sizeof(script), R"(local p=GameSystem.getProcess("Platformer_Main").player;
+                        p.invincible=true; p.mainpb.setPos(vector2D(%.3f,%.3f)); p.mainpb.setVel(vector2D());)",
+                        shapes.back().x, shapes.back().y);
+                    machine.ExecuteString(script, nullptr, true, "results.gm");
+                }
+            }
+        }
+        if (std::getenv("SS_PARITY_CAPTURE") && (elapsed == 500 || elapsed == 650)) {
+            const std::string path = std::string(std::getenv("SS_PARITY_CAPTURE")) + "-" + std::to_string(elapsed) + ".png";
+            captureParityFrame(path.c_str());
         }
         return;
     }
@@ -2363,12 +2447,12 @@ int main(int argc, char** argv) {
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
         fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames" &&
-        fixture != "pixeljam-cannons" && fixture != "beck-chasebass" && fixture != "beck-people") return 1;
+        fixture != "pixeljam-cannons" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2376,8 +2460,14 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : "1000",
                                      "--save-dir", directory};
+    if (fixture == "title") {
+        // Boot the real PS3 startup/menu path with a profile that has completed the tutorial.
+        std::filesystem::copy_file("saves/save.json", std::string(directory) + "/save.json");
+        std::filesystem::copy_file("saves/eula.json", std::string(directory) + "/eula.json");
+        args = {argv[0], "--frames", "1320", "--save-dir", directory};
+    }
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
     for (auto& arg : args) pointers.push_back(arg.data());
@@ -2385,6 +2475,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "retail parity %s: entered=%d sustained=%d moved=%d returned=%d selected=%d placed=%d edited=%d played=%d saved=%d reloaded=%d exceptions=%d\n",
                  fixture.c_str(), entered, sustained, moved, returned, selected, placed, edited, played, saved, reloaded, g_scriptExceptions);
     std::filesystem::remove_all(directory);
+    if (fixture == "results") return result || g_scriptExceptions;
+    if (fixture == "title") return result || g_scriptExceptions || !titleShopVisible || titleTabPixels != 0;
     if (fixture == "editor-note") {
         std::fprintf(stderr, "editor note preview: ready=%d limitPopup=%d previewsDormant=%d\n",
                      noteReady, limitPopupSeen, notePreviewsDormant);
@@ -2418,8 +2510,10 @@ int main(int argc, char** argv) {
         std::sort(sorted.begin(), sorted.end());
         const double median = sorted.empty() ? 0 : sorted[sorted.size() / 2];
         const double worst = sorted.empty() ? 0 : sorted.back();
-        std::fprintf(stderr, "colinFactory gears: frames=%zu median=%.2fms max=%.2fms\n", sorted.size(), median, worst);
-        return result || g_scriptExceptions || !entered || sorted.size() < 1500 || median > 20.0;
+        std::fprintf(stderr, "colinFactory gears: frames=%zu median=%.2fms max=%.2fms paletted=%d/%d\n", sorted.size(), median, worst,
+                     gearsPaletted, gearsChecked);
+        return result || g_scriptExceptions || !entered || sorted.size() < 1500 || median > 20.0 ||
+            !gearsChecked || gearsPaletted != gearsChecked;
     }
     if (fixture == "browser" || fixture == "spiral-browser") {
         std::fprintf(stderr, "screen browser: entered=%d moved=%d frozen=%d screenshot=%d restored=%d\n", browserEntered,

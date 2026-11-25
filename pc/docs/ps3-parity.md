@@ -1008,7 +1008,17 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      - Host choices: lists keep their own depth state rather than leaking it to
        later lists. Process layers draw in stack order with a depth clear between
        them so modal UI stays above gameplay. Colour-masked depth writes are not
-       modelled. `setAttrStencil` (154) is still `gm_dlNop`.
+       modelled.
+     - Stencil (`setAttrStencil` 0x804d0 → command 0x22): `{func, sfail, zfail,
+       zpass, ref, mask}` is copied into the renderer's attribute block
+       (+0x88); `push/popAttributes` (0x1a/0x1b) save and reapply it, and a
+       list `clear` (command 4) reapplies it. `setAttrDefaultStencil` (0x23)
+       applies the default to the GPU without changing the block. VIDEOPARAMS
+       ops 0/1 KEEP, 2 ZERO, 3 REPLACE, 4 INCR, 5 DECR, 6 INVERT; functions 7
+       NEVER … 14 ALWAYS. The host has an 8-bit GL stencil buffer, clears it
+       with depth each frame and honours colour-masked stencil writes.
+       CommunityScreen's stencil region hides the title screen's "Home" tab;
+       the `title` fixture checks that it draws no pixels.
    - On PS3 they record per-list attribute commands. `setAttrDepthTest(on)`
      records draw op 28 with compare code 2 when enabled and 7 (always-pass)
      when disabled; `setAttrDepthWrite(on)` records op 29 with a boolean write
@@ -1046,14 +1056,41 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      Not modelled: the PS3 defers lists with a custom shader (list +16) to the
      end of the sorted range (0x45dec). Entity shaders are evaluated on the CPU.
    - `Video.clearDepthBuffer`/`clearStencilBuffer` are also stubs.
+   - `TEXTURE.getSubTexture` (0x62862 in the export) returns the texture's own
+     palette object (texture +0x4c), the same object on each call. FactoryGear
+     colours it with `COLOURSCHEME_SetGeneratedPaletteColour` and applies it with
+     `setTextureSubImg`; without the method a resting gear drew the PNG's raw
+     red/green/blue key colours. The `gears` fixture checks every gear.
 2. **Text and colour:**
    - `TEXTALIGN_LEFT`, `RIGHT`, and `CENTER` use the native values 0, 1, and 2;
      printing extracts alignment from the low two bits so cutoff flags do not
-     change it (0x634b8–0x63500, 0x3f57c). Text cutoff itself remains incomplete.
-     The ELF's ellipsis path (0x4083c–0x409cc) truncates the box width to an
-     integer for its cutoff comparisons, reserves three period glyphs and
-     appends them when the text exceeds that width. Its coordinate and
-     reported-width behavior still need verification before implementing it.
+     change it (0x634b8–0x63500, 0x3f57c).
+   - `VMDRAWLIST.print` (parse 0x816c8 → layout 0x40650 → per line 0x3f4b8):
+     leading numbers are `x`, `x,y`, `x,y,z` or `left,right,y,z` (a
+     horizontal box, not bottom/top; ScrollingString passes
+     `(left, right, -h/3, 0)`). Lines step down 1.13×size and break on a
+     single `^` or `\n`. It returns 1.13×size×lines (size for empty text).
+     PRINTINFO starts with left/right swapped and top = bottom = y, then grows
+     to the line extents with `top = y + size` and `bottom = lastY - 0.1×size`.
+     Flag 0x10000 truncates with ellipses; 0x20000 scrolls, clipping glyphs to
+     the box. Glyph quads use `pen + bearingX×size`, `width×size`, and
+     `baseline - yOfs×size`. The PS3 parses float-typed numbers only; the
+     host also accepts ints. The scroll offset formula is from the decompile
+     and only approximately verified.
+   - Fonts are the archive's distance-field atlases (`<font>.json` plus its
+     512×1024 `_00.png`, 64px), not FreeType rasterization. Atlas V is
+     bottom-up. `setNormalFont`/`setHeavyFont`/`setFont(name)` select
+     `HelveticaNeueLTCom-Lt`/`-Hv`/any atlas (default Lt).
+   - Distance rendering (RPCS3 fragment cache): kill when `d <= lo`, then
+     `alpha = smoothstep(lo, hi, d) × colour.a`. `setFontRenderAttributes` and
+     `setDistanceTextureRenderAttributes` share one `(lo, hi)` pair
+     (initially 0.35, 0.5, attribute-stacked); only the latter also marks
+     ordinary textures as distance textures, and glyphs always use it.
+     Open question: the ELF wrapper 0x3e040 appears to transform the pair
+     (`a >= 0 ? 0.5 : 0.25`, `(b + |a|)/2`), but the cached GPU constants are
+     the raw script pairs (e.g. 0.1/0.9, 0.5/0.55), so the host uses them raw.
+     `resetFontRenderAttributes` is only called from commented-out lines. The
+     `results` fixture captures the campaignTutorial results slide.
    - `VMSHAPE.getNumVertices` returns the plotted vertex count, including
      after `endShape`, and `reset` clears it (`0x7bad4`, `0x7b924`,
      `0x7bac0`); standalone and draw-list-created host shapes expose it.
@@ -1061,7 +1098,7 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      path, as in ELF 0x81b80/0x81cdc. The host's text layout remains
      approximate, and `printUntranslated` still shares token expansion;
      `printArray`, `splitString`, and
-     `setFontRenderAttributes`/`resetFontRenderAttributes` (stubs);
+     `resetFontRenderAttributes` (stub);
    - draw-list and Video `setInterpolatedColour` and
      `COLOURSCHEME_SetInterpolatedColour` use the retail HSL interpolation
      with optional alpha (0x7f238/0x76a10/0x1d27a0);
@@ -1149,7 +1186,7 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
        on with ALWAYS), flag 4 replaces stencil with 0, and flag 8 selects the
        blending fragment record (SRC_ALPHA, ONE_MINUS_SRC_ALPHA); otherwise
        blending is off. The host draws it on the GPU (`kClearScreenVert`) in
-       recording order; it has no stencil buffer, so flag 4 is ignored.
+       recording order; flag 4 writes stencil 0.
        `Video.clear` (0x759d8) is a separate native that draws nothing for
        the arities scripts use, and the host binds it as a no-op.
      - `Palette4bOverlayTrans_v` (0x42dab8, record 0x43bde0) and

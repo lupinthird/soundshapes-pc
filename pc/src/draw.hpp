@@ -28,6 +28,16 @@ struct DrawDepth {
     bool operator==(const DrawDepth&) const = default;
 };
 
+// Stencil state from draw-list command 0x22 (ELF 0x30a02c). Functions and operations are
+// VIDEOPARAMS_* indices (KEEP 1 ... ALWAYS 14); disabled is the retail default/pop state.
+// colourWrite false is setColourMask(true): the triangle only updates stencil.
+struct DrawStencil {
+    bool enabled = false;
+    int func = 14, sfail = 1, zfail = 1, zpass = 1, ref = 0, mask = 0xff;
+    bool colourWrite = true;
+    bool operator==(const DrawStencil&) const = default;
+};
+
 // Vertex program for a Triangles command. Default2d uses each vertex's x, y and z.
 // PlayerGet_v (EBOOT 0x419e88) instead takes aPosition = (x, y, z) and aDetail = (u, v)
 // in object space, evaluates the pulse ring on the GPU, and draws at depth `z` here.
@@ -53,6 +63,7 @@ struct DrawCmd {
     DrawWorld world;
     DrawDepth depth;
     DrawProgram program;
+    DrawStencil stencil;
     std::vector<DrawVert> verts;
 };
 
@@ -72,7 +83,8 @@ public:
     void addDepthClear();
     void addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
                       float distLo = 0, float distHi = 0, const DrawSelection& selection = {},
-                      const DrawWorld& world = {}, const DrawDepth& depth = {}, const DrawProgram& program = {});
+                      const DrawWorld& world = {}, const DrawDepth& depth = {}, const DrawProgram& program = {},
+                      const DrawStencil& stencil = {});
     void flush(int width, int height, float left, float right, float bottom, float top,
                std::vector<uint8_t>* capture = nullptr, bool present = true);
     bool capture(std::vector<uint8_t>& pixels, int& width, int& height);
