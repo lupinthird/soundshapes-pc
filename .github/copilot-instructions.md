@@ -423,7 +423,8 @@ includes minor bugs and missing behaviors.
   Saves normally live beside the build directory in `pc/saves`; `--save-dir PATH`
   selects an isolated directory without changing completion/unlock flags.
   Host-only keys (consumed before scripts): F12 saves the framebuffer to
-  `pc/screenshots/<levelName>_x<screenX>y<screenY>_<YYYY-MM-DD_HH-MM-SS>.png`.
+  `pc/screenshots/<levelName>_x<screenX>y<screenY>_<YYYY-MM-DD_HH-MM-SS>.png`;
+  F9 prints the player's position, velocity, angle and screen to stderr.
   During play (not edit mode), TAB freezes simulation/audio and lets arrows
   activate adjacent screens that exist in Main's `screenData`; TAB/Esc returns
   to the original screen. The `browser` contract fixture covers both.

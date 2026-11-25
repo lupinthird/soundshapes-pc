@@ -26,6 +26,8 @@ namespace {
 std::string fixture;
 int fixtureFrame = 0;
 bool rollPlaced = false;
+bool flamesCaptured = false;
+int flamesArrived = 0;
 float rollBeforeSeam = 0, rollAfterSeam = 0;
 int rollAfterFrames = 0;
 int targetID = 0;
@@ -926,6 +928,26 @@ void stepFixture() {
         }
     }
     if (!playerBody || fixtureFrame < 200) return;
+    if (fixture == "beck-flames") {
+        // beckCities screen (3,0): danger TriangleGround spikes, danger circles and HiHatLava fire.
+        static int start = 0;
+        if (!start) start = fixtureFrame;
+        const int elapsed = fixtureFrame - start;
+        if (elapsed == 10) injectKey(SDL_SCANCODE_TAB);
+        else if (elapsed > 12 && elapsed < 200 && g_screenBrowser.active && elapsed % 4 == 0 &&
+                 (g_screenBrowser.x != 3 || g_screenBrowser.y != 0)) {
+            injectKey(g_screenBrowser.x < 3 ? SDL_SCANCODE_RIGHT : g_screenBrowser.x > 3 ? SDL_SCANCODE_LEFT :
+                      g_screenBrowser.y < 0 ? SDL_SCANCODE_UP : SDL_SCANCODE_DOWN);
+        } else if (!flamesCaptured && elapsed > 12 && g_screenBrowser.active &&
+                   g_screenBrowser.x == 3 && g_screenBrowser.y == 0) {
+            if (!flamesArrived) flamesArrived = elapsed;
+            if (elapsed - flamesArrived == 10) {
+                captureParityFrame();
+                flamesCaptured = true;
+            }
+        }
+        return;
+    }
     if (fixture == "beck-expander") {
         if (expanderDrawChecked) return;
         if (!placed) {
@@ -2116,12 +2138,12 @@ int main(int argc, char** argv) {
         fixture != "fireflies" && fixture != "spiral-art" && fixture != "spiral-fountain" && fixture != "spiral-bulb" && fixture != "spiral-bulb-contact" && fixture != "spiral-browser" &&
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
-        fixture != "craig-bottle" && fixture != "rolling") return 1;
+        fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander") ? "beckCities" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames") ? "beckCities" : fixture == "craig-bottle" ? "craig1" : fixture == "rolling" ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2129,7 +2151,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "320" : "1000",
                                      "--save-dir", directory};
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
@@ -2230,6 +2252,10 @@ int main(int argc, char** argv) {
         return result || g_scriptExceptions || !placed || !spiralFountainContact || !spiralFountainOwner ||
             !spiralFountainAnchor || !spiralFountainSeparated || !spiralFountainSeparatedLookup ||
             !spiralFountainSurvived;
+    }
+    if (fixture == "beck-flames") {
+        std::fprintf(stderr, "beckCities flames: captured=%d\n", flamesCaptured);
+        return result || g_scriptExceptions || !flamesCaptured;
     }
     if (fixture == "rolling") {
         std::fprintf(stderr, "campaignTutorial rolling seam: placed=%d before=%.6f after=%.6f frames=%d\n",

@@ -6005,8 +6005,25 @@ bool failed(gmThread::State state);
 bool dumpLog(gmMachine& machine);
 void placeConfiguredBodies(gmMachine& machine);
 
+// Native GroundProcessNEW fire pulse (ELF 0x1ceec0/0x1ceb88/0x1d0314): a 600ms triangle LFO,
+// advanced while unpaused and reset to 1 on every eighth sequencer step.
+float g_dangerPulse = 0;
+float g_dangerPulseDir = 1;
+
+void stepDangerPulse(float dtMs) {
+    g_dangerPulse += std::clamp(dtMs * (2.0f / 600.0f), 0.0f, 1.0f) * g_dangerPulseDir;
+    if (g_dangerPulse > 1) {
+        g_dangerPulseDir = -g_dangerPulseDir;
+        g_dangerPulse = 2 - g_dangerPulse;
+    } else if (g_dangerPulse < 0) {
+        g_dangerPulseDir = -g_dangerPulseDir;
+        g_dangerPulse = -g_dangerPulse;
+    }
+}
+
 void stepSequencer(gmMachine& machine, float dtMs) {
     if (g_seqPaused || pauseProcessIndex(&machine) >= 0) return;
+    if (dtMs >= 0) stepDangerPulse(dtMs);
     if (dtMs >= 0) stepIndependentSequencers(machine, dtMs);
     placeConfiguredBodies(machine);
     for (auto& [key, slot] : g_seqTrigs) {
@@ -6034,6 +6051,7 @@ void stepSequencer(gmMachine& machine, float dtMs) {
             if (++g_seqPattern >= g_seqPatterns) g_seqPattern = 0;
         }
         if (g_seqStep < 0) return;
+        if (g_seqStep % 8 == 0) g_dangerPulse = 1;
         const auto key = std::make_pair(g_seqPattern, g_seqStep);
         auto slot = g_seqTrigs.find(key);
         if (slot == g_seqTrigs.end()) return;
@@ -23654,8 +23672,48 @@ void emitWorldTri(float x0, float y0, float x1, float y1, float x2, float y2, co
     dlist(0).dirty = true;
 }
 
+// ELF 0x0c4d20: interpolate in HSL (hue in turns), taking the shorter way around the hue circle.
+Colour hslLerp(const Colour& a, const Colour& b, float t) {
+    auto toHsl = [](const Colour& c, float hsl[3]) {
+        const float hi = std::max({c.r, c.g, c.b}), lo = std::min({c.r, c.g, c.b}), range = hi - lo;
+        float hue = 0;
+        if (range > 0) {
+            if (c.r >= c.g && c.r >= c.b) hue = std::fmod((c.g - c.b) / range * 60 + 360, 360.0f);
+            else if (c.g >= c.r && c.g >= c.b) hue = (c.b - c.r) / range * 60 + 120;
+            else hue = (c.r - c.g) / range * 60 + 240;
+        }
+        hsl[2] = (hi + lo) * 0.5f;
+        hsl[1] = range > 0 ? range / (hsl[2] > 0.5f ? 2 - hsl[2] * 2 : hsl[2] * 2) : 0;
+        hsl[0] = hue / 360;
+    };
+    float x[3], y[3];
+    toHsl(a, x);
+    toHsl(b, y);
+    t = std::clamp(t, 0.0f, 1.0f);
+    float hue = x[0] + (y[0] - x[0]) * t;
+    if (std::fabs(y[0] - x[0]) >= 0.5f) {
+        const float shifted = y[0] < 0.5f ? y[0] + 1 : y[0] - 1;
+        hue = std::fmod(x[0] + (shifted - x[0]) * t + 2, 1.0f);
+    }
+    const float sat = x[1] + (y[1] - x[1]) * t, light = x[2] + (y[2] - x[2]) * t;
+    const float q = light < 0.5f ? light * (1 + sat) : light + sat - light * sat, p = 2 * light - q;
+    auto channel = [&](float h) {
+        h = h - std::floor(h);
+        if (h < 1.0f / 6) return p + (q - p) * 6 * h;
+        if (h < 0.5f) return q;
+        if (h < 2.0f / 3) return p + (q - p) * (2.0f / 3 - h) * 6;
+        return p;
+    };
+    return {channel(hue + 1.0f / 3), channel(hue), channel(hue - 1.0f / 3), a.a + (b.a - a.a) * t};
+}
+
+// PS3 ground corners (ELF 0x194c40/0x195d28) first move each vertex by offset * (unit vectors toward
+// both neighbours), then replace convex vertices with six points from 0.2318 units along each edge,
+// bowed toward the vertex by 0.39 * the chord-midpoint distance. The cut length is fixed, so acute
+// spikes stay sharp. A zero tangent keeps the vertices and applies a mitred inset (used for circles).
+constexpr float kGroundCornerTangent = 0.2318f;
 std::vector<std::pair<float, float>> terrainContour(const std::vector<std::pair<float, float>>& polygon,
-                                                  float radius, float inset = 0) {
+                                                  float tangentLength, float inset = 0) {
     if (polygon.size() < 3) return polygon;
     float area = 0, cx = 0, cy = 0;
     for (size_t i = 0; i < polygon.size(); ++i) {
@@ -23670,14 +23728,16 @@ std::vector<std::pair<float, float>> terrainContour(const std::vector<std::pair<
     cx /= polygon.size();
     cy /= polygon.size();
     std::vector<std::pair<float, float>> points = polygon;
-    for (size_t i = 0; i < polygon.size(); ++i) {
-        const auto& p = polygon[i];
-        const auto& q = polygon[(i + 1) % polygon.size()];
-        const float dx = q.first - p.first, dy = q.second - p.second;
-        const float length = std::hypot(dx, dy);
-        if (length > 0.0001f)
-            inset = std::min(inset, std::max(0.0f, winding * (dx * (cy - p.second) - dy * (cx - p.first)) /
-                                                        length * 0.5f));
+    if (inset > 0) {
+        for (size_t i = 0; i < polygon.size(); ++i) {
+            const auto& p = polygon[i];
+            const auto& q = polygon[(i + 1) % polygon.size()];
+            const float dx = q.first - p.first, dy = q.second - p.second;
+            const float length = std::hypot(dx, dy);
+            if (length > 0.0001f)
+                inset = std::min(inset, std::max(0.0f, winding * (dx * (cy - p.second) - dy * (cx - p.first)) /
+                                                            length * 0.5f));
+        }
     }
     for (size_t i = 0; i < polygon.size(); ++i) {
         const auto& prev = polygon[(i + polygon.size() - 1) % polygon.size()];
@@ -23687,11 +23747,17 @@ std::vector<std::pair<float, float>> terrainContour(const std::vector<std::pair<
         const float bx = next.first - p.first, by = next.second - p.second;
         const float al = std::hypot(ax, ay), bl = std::hypot(bx, by);
         if (al < 0.0001f || bl < 0.0001f) continue;
+        if (tangentLength > 0) {
+            points[i].first += inset * (bx / bl - ax / al);
+            points[i].second += inset * (by / bl - ay / al);
+            continue;
+        }
         const float divisor = 1 + (ax * bx + ay * by) / (al * bl);
         if (divisor < 0.0001f) continue;
         points[i].first += inset * winding * (-ay / al - by / bl) / divisor;
         points[i].second += inset * winding * (ax / al + bx / bl) / divisor;
     }
+    if (tangentLength <= 0) return points;
     std::vector<std::pair<float, float>> contour;
     for (size_t i = 0; i < points.size(); ++i) {
         const auto& prev = points[(i + points.size() - 1) % points.size()];
@@ -23705,21 +23771,19 @@ std::vector<std::pair<float, float>> terrainContour(const std::vector<std::pair<
         ay /= al;
         bx /= bl;
         by /= bl;
-        const float turn = std::atan2(ax * by - ay * bx, ax * bx + ay * by);
-        const float tangentScale = std::tan(std::fabs(turn) * 0.5f);
-        if (turn * winding <= 0.0001f || radius <= 0 || tangentScale < 0.0001f) {
+        if ((ax * by - ay * bx) * winding <= 0.0001f) {
             contour.push_back(p);
             continue;
         }
-        const float r = std::min(radius, std::min(al, bl) * 0.45f / tangentScale);
-        const float tangent = r * tangentScale;
-        const float x = p.first - ax * tangent - ay * winding * r;
-        const float y = p.second - ay * tangent + ax * winding * r;
-        const float start = std::atan2(-ax * winding, ay * winding);
-        const int steps = std::max(1, (int)std::ceil(std::fabs(turn) / (3.14159265f / 12)));
-        for (int j = 0; j <= steps; ++j) {
-            const float angle = start + turn * (float)j / steps;
-            contour.emplace_back(x + std::cos(angle) * r, y + std::sin(angle) * r);
+        // Halving short edges keeps neighbouring corner curves from crossing.
+        const float tangent = std::min(tangentLength, std::min(al, bl) * 0.5f);
+        const float x0 = p.first - ax * tangent, y0 = p.second - ay * tangent;
+        const float x1 = p.first + bx * tangent, y1 = p.second + by * tangent;
+        const float mx = (x0 + x1) * 0.5f, my = (y0 + y1) * 0.5f;
+        const float hx = p.first - mx, hy = p.second - my;
+        for (int j = 0; j <= 5; ++j) {
+            const float t = (float)j / 5, bulge = 0.39f * std::sin(0.6283185482f * j);
+            contour.emplace_back(x0 + (x1 - x0) * t + hx * bulge, y0 + (y1 - y0) * t + hy * bulge);
         }
     }
     return contour;
@@ -23831,9 +23895,16 @@ void drawLevelGrounds(gmMachine& machine) {
         if ((int)style == 0) colour = {0.93f, 0.94f, 0.90f, 1.0f};
         else if ((int)style == 2 || (int)style == 3) colour = {0.86f, 0.16f, 0.14f, 1.0f};
         schemeColour(colourName, colour);
-        const float pixel = 39.0365f / 1280;
-        const float radius = 8 * pixel;
-        const float thickness = 2 * pixel;
+        // ELF 0x1ce4a0 tints the fire fill toward danger_out as the native pulse rises.
+        if (fire) {
+            Colour out = colour;
+            if (schemeColour("danger_out", out))
+                colour = hslLerp(colour, out, 1 - ((1 - g_dangerPulse) * 0.61f + 0.39f));
+        }
+        // Native ground classes (ELF 0x1cd798): style 0 and 3 inset 0.02, no-climb outsets 0.01, and fire
+        // draws its outline outset 0.01 behind a fill inset 0.02.
+        const float fillOffset = groundStyle == 1 ? -0.01f : 0.02f;
+        const float outlineOffset = -0.01f;
         Colour outline = colour;
         const DrawSelection selection = entitySelection(machine, table);
         auto drawFill = [&](std::vector<std::pair<float, float>> contour) {
@@ -23852,19 +23923,14 @@ void drawLevelGrounds(gmMachine& machine) {
             const bool danger = ((int)style == 2 || (int)style == 3) &&
                 schemeColour("danger_out", outline);
             for (const auto& polygon : physicalPolygons) {
-                const float cornerRadius = polygon.size() > 16 ? 0 : radius;
-                if (danger) {
-                    drawOutline(terrainContour(polygon, cornerRadius));
-                    drawFill(terrainContour(polygon, cornerRadius - thickness, thickness));
-                } else {
-                    drawFill(terrainContour(polygon, cornerRadius));
-                }
+                const float tangent = polygon.size() > 16 ? 0 : kGroundCornerTangent;
+                if (danger) drawOutline(terrainContour(polygon, tangent, outlineOffset));
+                drawFill(terrainContour(polygon, tangent, fillOffset));
             }
-        } else if (((int)style == 2 || (int)style == 3) && schemeColour("danger_out", outline)) {
-            drawOutline(terrainContour(corners, radius));
-            drawFill(terrainContour(corners, radius - thickness, thickness));
         } else {
-            drawFill(terrainContour(corners, radius));
+            if (((int)style == 2 || (int)style == 3) && schemeColour("danger_out", outline))
+                drawOutline(terrainContour(corners, kGroundCornerTangent, outlineOffset));
+            drawFill(terrainContour(corners, kGroundCornerTangent, fillOffset));
         }
     }
     // The native cell pass draws these batches with GL_LESS (ELF 0x1cc4e0).
@@ -24807,6 +24873,24 @@ int runHostSelfTests(const char* only) {
         const auto thin = terrainContour({{0,0}, {0.01f,0}, {0,0.02f}}, 0.25f, 0.06f);
         for (const auto& p : thin) finite = finite && std::isfinite(p.first) && std::isfinite(p.second);
         check(finite && !thin.empty(), "rounded terrain handles either winding and thin triangles");
+        float spikeTop = -1;
+        for (const auto& p : terrainContour({{0,0}, {1,0}, {0.5f,4}}, kGroundCornerTangent, 0.02f))
+            spikeTop = std::max(spikeTop, p.second);
+        check(spikeTop > 3.8f && spikeTop < 3.95f,
+              "acute ground spikes keep the PS3 fixed-length corner cut instead of collapsing into blobs");
+        const float savedPulse = g_dangerPulse, savedDir = g_dangerPulseDir;
+        g_dangerPulse = 1;
+        g_dangerPulseDir = 1;
+        stepDangerPulse(150);
+        const bool pulseBounces = std::fabs(g_dangerPulse - 0.5f) < 1e-4f && g_dangerPulseDir < 0;
+        stepDangerPulse(450);
+        check(pulseBounces && std::fabs(g_dangerPulse - 0.5f) < 1e-4f && g_dangerPulseDir > 0,
+              "fire pulse is a 600ms triangle LFO bouncing at both ends");
+        g_dangerPulse = savedPulse;
+        g_dangerPulseDir = savedDir;
+        const Colour magenta = hslLerp({1, 0, 0, 1}, {0, 0, 1, 1}, 0.5f);
+        check(magenta.r > 0.99f && magenta.g < 0.01f && magenta.b > 0.99f,
+              "fire pulse colours interpolate along the shorter hue path");
         const auto savedColours = g_colours;
         const auto savedIds = g_colourIds;
         const auto savedNames = g_colourNames;
