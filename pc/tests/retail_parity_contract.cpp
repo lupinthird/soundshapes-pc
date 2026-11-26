@@ -52,6 +52,7 @@ bool placed = false;
 float startX = 0;
 int bubbleTouchFrames = 0;
 bool selected = false;
+float selectionStartY = 0;
 bool edited = false;
 bool played = false;
 bool saved = false;
@@ -1772,6 +1773,77 @@ void stepFixture() {
     }
     if (fixture == "selection") {
         if (fixtureFrame == 300) selected = selectionPixels();
+        // Pick up and drop a placed entity with CROSS, then marquee-select backwards.
+        auto* editor = tableField(machine, main, "TouchEditProcess");
+        auto* cursor = editor ? tableField(machine, editor, "cursorTool") : nullptr;
+        auto* cursorState = cursor ? tableField(machine, cursor, "state") : nullptr;
+        if (!cursorState) return;
+        gmVariable stateID(GM_NULL, 0);
+        callMethod(machine, gmVariable(cursorState), "getState", nullptr, 0, &stateID);
+        const int state = stateID.m_type == GM_INT ? stateID.m_value.m_int : -1;
+        auto* position = tableField(machine, cursor, "position");
+        if (fixtureFrame == 310 && position) {
+            auto* menu = tableField(machine, main, "entityMenuProcess");
+            const gmVariable type(machine.AllocStringObject("Platformer_EntityPacks_SingleCircleGround"));
+            callMethod(machine, gmVariable(menu), "setActiveEntityByType", &type, 1, nullptr);
+            const gmVariable at[] = {gmVariable(fieldFloat(position, &machine, "x", 0)),
+                                     gmVariable(fieldFloat(position, &machine, "y", 0))};
+            gmVariable entity(GM_NULL, 0);
+            if (!failed(callMethod(machine, gmVariable(editor), "createEntityFromMenuSelection", at, 2, &entity)) &&
+                entity.m_type == GM_TABLE) {
+                auto* behavior = behaviorForEntityShell(&machine,
+                    (gmTableObject*)GM_MOBJECT(&machine, entity.m_value.m_ref));
+                editedID = entityFlagOwner(&machine, behavior)->Get(&machine, "_hostObjectID").m_value.m_int;
+                placed = true;
+            }
+        }
+        const int hidden = (int)fieldFloat(cursor, &machine, "HIDDEN_STATEID", -2);
+        const int hovering = (int)fieldFloat(cursor, &machine, "HOVERING_STATEID", -2);
+        const int stamp = (int)fieldFloat(cursor, &machine, "STAMP_STATEID", -2);
+        auto underCursor = [&]() {
+            gmVariable under(GM_NULL, 0);
+            callMethod(machine, gmVariable(cursor), "getEntityUnder", nullptr, 0, &under);
+            return under.m_type == GM_TABLE;
+        };
+        if (fixtureFrame >= 320 && fixtureFrame <= 326) hostKey(SDL_SCANCODE_Z, fixtureFrame < 326);
+        if (fixtureFrame == 330) placed = placed && state == stamp;
+        if (fixtureFrame >= 335 && fixtureFrame <= 341) hostKey(SDL_SCANCODE_ESCAPE, fixtureFrame < 341);
+        if (fixtureFrame >= 350 && fixtureFrame <= 356) hostKey(SDL_SCANCODE_Z, fixtureFrame < 356);
+        if (fixtureFrame == 365) moved = placed && boolMethod(machine, editor, "isSomethingSelected") && state == hidden;
+        if (fixtureFrame >= 375 && fixtureFrame <= 381) hostKey(SDL_SCANCODE_Z, fixtureFrame < 381);
+        if (fixtureFrame == 330 || fixtureFrame == 345 || fixtureFrame == 365 || fixtureFrame == 388)
+            std::fprintf(stderr, "editor select: frame=%d state=%d (hover=%d stamp=%d hidden=%d) selected=%d under=%d\n",
+                         fixtureFrame, state, hovering, stamp, hidden,
+                         boolMethod(machine, editor, "isSomethingSelected"), underCursor());
+        if (fixtureFrame == 388) {
+            edited = moved && !boolMethod(machine, editor, "isSomethingSelected") && state == hovering && underCursor();
+            startX = fieldFloat(position, &machine, "x", 0);
+            selectionStartY = fieldFloat(position, &machine, "y", 0);
+        }
+        if (fixtureFrame >= 395 && fixtureFrame <= 435) hostKey(SDL_SCANCODE_Z, fixtureFrame < 435);
+        if (fixtureFrame == 400) {
+            const gmVariable target = makeVec(&machine, startX - 3, selectionStartY - 2);
+            callMethod(machine, gmVariable(cursor), "setRelativePosFromAbsolute", &target, 1, nullptr);
+        }
+        if (fixtureFrame == 420) {
+            auto* stateData = tableField(machine, cursorState, "stateData");
+            const gmVariable marqueeID = cursor->Get(&machine, "MARQUEE_STATEID");
+            gmTableObject* marquee = nullptr;
+            if (stateData && marqueeID.m_type == GM_INT) {
+                const gmVariable value = stateData->Get(marqueeID);
+                if (value.m_type == GM_TABLE) marquee = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            }
+            auto* startPoint = marquee ? tableField(machine, marquee, "startPoint") : nullptr;
+            auto* aabb = marquee ? tableField(machine, marquee, "marqueeAABB") : nullptr;
+            const float sx = fieldFloat(startPoint, &machine, "x", 0), sy = fieldFloat(startPoint, &machine, "y", 0);
+            const float width = fieldFloat(aabb, &machine, "maxx", 0) - fieldFloat(aabb, &machine, "minx", 0);
+            const float height = fieldFloat(aabb, &machine, "maxy", 0) - fieldFloat(aabb, &machine, "miny", 0);
+            std::fprintf(stderr, "editor marquee: state=%d start=%g,%g expected=%g,%g size=%gx%g\n", state, sx, sy,
+                         startX, selectionStartY, width, height);
+            returned = marqueeID.m_type == GM_INT && state == marqueeID.m_value.m_int &&
+                std::fabs(sx - startX) < 0.01f && std::fabs(sy - selectionStartY) < 0.01f &&
+                width > 2.5f && height > 1.5f;
+        }
         return;
     }
     if (fixture == "editor-stick" || fixture == "editor-note" || guidedEditor()) {
@@ -2634,7 +2706,11 @@ int main(int argc, char** argv) {
                      entered, crateAsleepAtSpawn, crateMinX, crateWoke, crateLanded, liftMoved);
         return result || g_scriptExceptions || !entered || !crateAsleepAtSpawn || !crateWoke || !crateLanded || !liftMoved;
     }
-    if (fixture == "selection") return result || g_scriptExceptions || !selected;
+    if (fixture == "selection") {
+        std::fprintf(stderr, "editor selection: pixels=%d placed=%d pickedUp=%d dropped=%d marquee=%d\n",
+                     selected, placed, moved, edited, returned);
+        return result || g_scriptExceptions || !selected || !moved || !edited || !returned;
+    }
     if (fixture == "editor-stick")
         return result || g_scriptExceptions || !entered || !moved || !returned ||
             !editorLeftPromptVisible || !editorStayedRight;

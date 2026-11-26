@@ -14,6 +14,8 @@
 #define YYPARSER
 #include "gmConfig.h"
 #include "gmCodeTree.h"
+#include "gmExists.h"
+#include <string.h>
 #define YYSTYPE gmCodeTreeNode *
 
 extern gmCodeTreeNode * g_codeTree;
@@ -52,6 +54,13 @@ gmCodeTreeNode * CreateOperation(int a_subTypeType, gmCodeTreeNode * a_left = NU
   gmCodeTreeNode * node = gmCodeTreeNode::Create(CTNT_EXPRESSION, CTNET_OPERATION, gmlineno, a_subTypeType);
   node->SetChild(0, a_left);
   node->SetChild(1, a_right);
+  if(a_subTypeType == CTNOT_DOT && a_right && a_right->m_type == CTNT_EXPRESSION &&
+     a_right->m_subType == CTNET_IDENTIFIER && a_right->m_data.m_string &&
+     strncmp(a_right->m_data.m_string, gmArrowFieldPrefix, gmArrowFieldPrefixLen) == 0)
+  {
+    a_right->m_data.m_string += gmArrowFieldPrefixLen;
+    node->m_flags |= gmCodeTreeNode::CTN_ARROW;
+  }
   return node;
 }
 

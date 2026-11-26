@@ -1958,6 +1958,21 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
   uses fixture density 0 for static bodies and 0.0001 otherwise; the host
   includes that sensor density in fixture-mass recomputation.
   Selection handling for the stored sensor is not implemented.
+  Editor fixes (verified against RPCS3 and the retail editor scripts):
+  - Explicit-UV textured shapes use a bottom-origin V convention, like
+    animation meshes and `drawTextureByHandle`. `EditScreen2PS3` draws saved
+    level thumbnails with `drawShapeWithTexture` (bottom vertices v≈0), and the
+    PS3 saves thumbnails upright (RPCS3 `LEVELS_0.PNG`, written top-down like the
+    host's). `emitTexturedShape` therefore flips V for every caller; previously
+    only animation meshes did, so grid thumbnails were upside down.
+  - A gamepad Cross/Circle press dispatches the physical `JOYSTICK0_CROSS`/
+    `CIRCLE` key, then the `ACCEPT`/`CANCEL` alias. TouchEditProcessPS3 picks up
+    objects on ACCEPT and stamps them on CROSS; ACCEPT-only dispatch meant a
+    picked-up object could never be placed again.
+  - PS3 vectors are value types. The host's table-backed vector2D now copies
+    the target before an infix `->` store, so the marquee's start and current
+    corners no longer alias and dragging backwards draws a proper box. The
+    `selection` contract fixture covers re-stamping and reverse marquees.
 
 ### Tier 4: debug only (intentional no-ops)
 `debug_setWorldMarker`/`LineMarker`/`clearWorldMarkers`, FPS display and

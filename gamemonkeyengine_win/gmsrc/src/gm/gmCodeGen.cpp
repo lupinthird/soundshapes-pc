@@ -107,6 +107,8 @@ public:
   bool GenExprOpAnd(const gmCodeTreeNode * a_node, gmByteCodeGen * a_byteCode);
   bool GenExprOpOr(const gmCodeTreeNode * a_node, gmByteCodeGen * a_byteCode);
   bool GenExprOpAssign(const gmCodeTreeNode * a_node, gmByteCodeGen * a_byteCode);
+  bool GenStoreIdentifier(const gmCodeTreeNode * a_lValue, gmByteCodeGen * a_byteCode);
+  bool GenArrowOwnWriteBack(const gmCodeTreeNode * a_object, gmByteCodeGen * a_byteCode);
   bool GenExprConstant(const gmCodeTreeNode * a_node, gmByteCodeGen * a_byteCode);
   bool GenExprIdentifier(const gmCodeTreeNode * a_node, gmByteCodeGen * a_byteCode);
   bool GenExprCall(const gmCodeTreeNode * a_node, gmByteCodeGen * a_byteCode);
@@ -1297,6 +1299,7 @@ bool gmCodeGenPrivate::GenExprOpAssign(const gmCodeTreeNode * a_node, gmByteCode
 
   if(lValue->m_type == CTNT_EXPRESSION && lValue->m_subType == CTNET_OPERATION && lValue->m_subTypeType == CTNOT_DOT)
   {
+    if((lValue->m_flags & gmCodeTreeNode::CTN_ARROW) && !GenArrowOwnWriteBack(lValue->m_children[0], a_byteCode)) return false;
     // Generate half l-value
     if(!Generate(lValue->m_children[0], a_byteCode)) return false;
     type = 0;
@@ -1332,38 +1335,7 @@ bool gmCodeGenPrivate::GenExprOpAssign(const gmCodeTreeNode * a_node, gmByteCode
   }
   else if(type == 2)
   {
-    gmCodeTreeVariableType vtype;
-    int offset = m_currentFunction->GetVariableOffset(lValue->m_data.m_string, vtype);
-
-    // if local, set local regardless
-    // if member set this
-    // if global, set global
-    // set and add local
-
-    if((lValue->m_flags & gmCodeTreeNode::CTN_MEMBER) > 0)
-    {
-      return a_byteCode->EmitPtr(BC_SETTHIS, m_hooks->GetSymbolId(lValue->m_data.m_string));
-    }
-    if(offset >= 0 && vtype == CTVT_LOCAL)
-    {
-      return a_byteCode->Emit(BC_SETLOCAL, (gmuint32) offset);
-    }
-    else if(offset == -1)
-    {
-      if(vtype == CTVT_MEMBER)
-      {
-        return a_byteCode->EmitPtr(BC_SETTHIS, m_hooks->GetSymbolId(lValue->m_data.m_string));
-      }
-      else if(vtype == CTVT_GLOBAL)
-      {
-        return a_byteCode->EmitPtr(BC_SETGLOBAL, m_hooks->GetSymbolId(lValue->m_data.m_string));
-      }
-      if(m_log) m_log->LogEntry("internal error");
-      return false;
-    }
-
-    offset = m_currentFunction->SetVariableType(lValue->m_data.m_string, CTVT_LOCAL);
-    return a_byteCode->Emit(BC_SETLOCAL, (gmuint32) offset);
+    return GenStoreIdentifier(lValue, a_byteCode);
   }
   else
   {
@@ -1374,6 +1346,88 @@ bool gmCodeGenPrivate::GenExprOpAssign(const gmCodeTreeNode * a_node, gmByteCode
 
   return true;
 }
+
+
+bool gmCodeGenPrivate::GenStoreIdentifier(const gmCodeTreeNode * lValue, gmByteCodeGen * a_byteCode)
+{
+  gmCodeTreeVariableType vtype;
+  int offset = m_currentFunction->GetVariableOffset(lValue->m_data.m_string, vtype);
+
+  // if local, set local regardless
+  // if member set this
+  // if global, set global
+  // set and add local
+
+  if((lValue->m_flags & gmCodeTreeNode::CTN_MEMBER) > 0)
+  {
+    return a_byteCode->EmitPtr(BC_SETTHIS, m_hooks->GetSymbolId(lValue->m_data.m_string));
+  }
+  if(offset >= 0 && vtype == CTVT_LOCAL)
+  {
+    return a_byteCode->Emit(BC_SETLOCAL, (gmuint32) offset);
+  }
+  else if(offset == -1)
+  {
+    if(vtype == CTVT_MEMBER)
+    {
+      return a_byteCode->EmitPtr(BC_SETTHIS, m_hooks->GetSymbolId(lValue->m_data.m_string));
+    }
+    else if(vtype == CTVT_GLOBAL)
+    {
+      return a_byteCode->EmitPtr(BC_SETGLOBAL, m_hooks->GetSymbolId(lValue->m_data.m_string));
+    }
+    if(m_log) m_log->LogEntry("internal error");
+    return false;
+  }
+
+  offset = m_currentFunction->SetVariableType(lValue->m_data.m_string, CTVT_LOCAL);
+  return a_byteCode->Emit(BC_SETLOCAL, (gmuint32) offset);
+}
+
+
+
+// Sound Shapes: PS3 vector2D is a value type, so `p->x = v` must not modify other
+// variables that share the same vector. Host vectors are tables; before writing a
+// field through `->`, replace the object l-value with __ss_vecOwn(object), which
+// returns a private copy for vectors and the original value otherwise.
+bool gmCodeGenPrivate::GenArrowOwnWriteBack(const gmCodeTreeNode * a_object, gmByteCodeGen * a_byteCode)
+{
+  if(a_object->m_type != CTNT_EXPRESSION) return true;
+  int kind;
+  if(a_object->m_subType == CTNET_IDENTIFIER)
+  {
+    // An undeclared name reads a global but a store would declare a local; leave it alone.
+    gmCodeTreeVariableType vtype;
+    if(!(a_object->m_flags & gmCodeTreeNode::CTN_MEMBER) &&
+       m_currentFunction->GetVariableOffset(a_object->m_data.m_string, vtype) == -2) return true;
+    kind = 2;
+  }
+  else if(a_object->m_subType == CTNET_OPERATION && a_object->m_subTypeType == CTNOT_DOT) kind = 0;
+  else if(a_object->m_subType == CTNET_OPERATION && a_object->m_subTypeType == CTNOT_ARRAY_INDEX) kind = 1;
+  else return true;
+
+  if(kind == 0)
+  {
+    if(!Generate(a_object->m_children[0], a_byteCode)) return false;
+  }
+  else if(kind == 1)
+  {
+    if(!Generate(a_object->m_children[0], a_byteCode)) return false;
+    if(!Generate(a_object->m_children[1], a_byteCode)) return false;
+  }
+
+  int stackLevel = a_byteCode->GetTos();
+  a_byteCode->Emit(BC_PUSHNULL);
+  a_byteCode->EmitPtr(BC_GETGLOBAL, m_hooks->GetSymbolId("__ss_vecOwn"));
+  if(!Generate(a_object, a_byteCode)) return false;
+  a_byteCode->Emit(BC_CALL, (gmuint32) 1);
+  a_byteCode->SetTos(stackLevel + 1);
+
+  if(kind == 0) return a_byteCode->EmitPtr(BC_SETDOT, m_hooks->GetSymbolId(a_object->m_children[1]->m_data.m_string));
+  if(kind == 1) return a_byteCode->Emit(BC_SETIND);
+  return GenStoreIdentifier(a_object, a_byteCode);
+}
+
 
 
 

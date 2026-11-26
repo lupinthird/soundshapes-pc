@@ -1684,6 +1684,9 @@ void hostKey(int scancode, bool down) {
     else if (scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) pressed = "JOYSTICK0_RIGHT";
     else if (scancode == SDL_SCANCODE_Q) pressed = "JOYSTICK0_L1";
     else if (scancode == SDL_SCANCODE_E) pressed = "JOYSTICK0_R1";
+    // Keyboard Return/Z and Escape stand in for CROSS and CIRCLE, which precede their aliases.
+    if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_Z) dispatchProcessKey("JOYSTICK0_CROSS", down);
+    else if (scancode == SDL_SCANCODE_ESCAPE) dispatchProcessKey("JOYSTICK0_CIRCLE", down);
     if (pressed) dispatchProcessKey(pressed, down);
     else if (rawKey) dispatchProcessKey(rawKey, down);
     const char* typed = nullptr;
@@ -1733,19 +1736,19 @@ void hostPadButton(int button, bool down) {
             pressed = m.name;
         }
     }
-    if (button == SDL_GAMEPAD_BUTTON_SOUTH) {
-        setDown("JOYSTICK0_ACCEPT", down);
-        pressed = "JOYSTICK0_ACCEPT";
-    }
-    if (button == SDL_GAMEPAD_BUTTON_EAST) {
-        setDown("JOYSTICK0_CANCEL", down);
-        pressed = "JOYSTICK0_CANCEL";
-    }
+    // The PS3 engine reports both the physical button and its ACCEPT/CANCEL alias:
+    // retail scripts pick up editor selections on ACCEPT but drop them on CROSS,
+    // and pause menus exit on CIRCLE.
+    const char* alias = nullptr;
+    if (button == SDL_GAMEPAD_BUTTON_SOUTH) alias = "JOYSTICK0_ACCEPT";
+    if (button == SDL_GAMEPAD_BUTTON_EAST) alias = "JOYSTICK0_CANCEL";
+    if (alias) setDown(alias, down);
     refreshActionKeys();
     const bool isJump = keyDown(keyOf(nullptr, "KEYBOARD_X"));
     if (wasJump != isJump) dispatchEntityKey("KEYBOARD_X", isJump);
     if (button == SDL_GAMEPAD_BUTTON_WEST) dispatchEntityKey("JOYSTICK0_SQUARE", down, true);
     if (pressed) dispatchProcessKey(pressed, down);
+    if (alias) dispatchProcessKey(alias, down);
 }
 
 void hostPadAxis(float x, float y, float rx, float ry) {
@@ -8347,7 +8350,10 @@ void emitPlayerGetShape(gmMachine* machine, gmTableObject* list, gmTableObject* 
     }
 }
 
-void emitTexturedShape(gmMachine* machine, gmTableObject* list, gmTableObject* shape, int handle, bool flipV = false) {
+// Retail textures use a bottom-row origin (v=0 is the image's last row) for every
+// explicit-UV shape: animation meshes, drawShapeWithTexture and setTextureByHandle.
+// Host textures are uploaded top row first, so script V coordinates are mirrored.
+void emitTexturedShape(gmMachine* machine, gmTableObject* list, gmTableObject* shape, int handle) {
     if (!list || !shape) return;
     std::vector<float> xy, zs;
     int type;
@@ -8401,7 +8407,7 @@ void emitTexturedShape(gmMachine* machine, gmTableObject* list, gmTableObject* s
             y[j] = fieldFloat(point, machine, "y", 0);
             u[j] = fieldFloat(point, machine, "u", 0);
             v[j] = fieldFloat(point, machine, "v", 0);
-            if (flipV) v[j] = 1 - v[j];
+            v[j] = 1 - v[j];
             z += fieldFloat(point, machine, "z", 0) / 3;
         }
         auto& matrix = listOf(list).mats.back();
@@ -8672,7 +8678,7 @@ int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
     g_recordAnimation = animationId;
     g_recordProgram = animationProgram;
     if (shape) {
-        emitTexturedShape(machine, list, shape, handle, true);
+        emitTexturedShape(machine, list, shape, handle);
     } else if (handle > 0) {
         emitTexTri(list, handle, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 0);
         emitTexTri(list, handle, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0);
@@ -15792,6 +15798,33 @@ int GM_CDECL gm_fillCurveVerts(gmThread* a_thread) {
             points->Set(machine, i, makeVec(machine, point.first, point.second));
         }
     }
+    return GM_OK;
+}
+
+// PS3 vector2D is a value type (GM type 3 with inline x/y), so writes such as
+// `local p = q; p->x = 1` must not modify q. The compiler calls this before any
+// `obj->field = value` store and writes the result back to obj's l-value.
+bool isHostVector(gmMachine* machine, gmTableObject* table) {
+    const gmVariable marker = table->Get(machine, "isPrettyMuchEqual");
+    if (marker.m_type == GM_FUNCTION)
+        return ((gmFunctionObject*)GM_MOBJECT(machine, marker.m_value.m_ref))->m_cFunction == gm_vecPrettyMuchEqual;
+    if (table->Count() != 2) return false;
+    const gmVariable x = table->Get(machine, "x");
+    const gmVariable y = table->Get(machine, "y");
+    return (x.m_type == GM_FLOAT || x.m_type == GM_INT) && (y.m_type == GM_FLOAT || y.m_type == GM_INT);
+}
+
+int GM_CDECL gm_ssVecOwn(gmThread* a_thread) {
+    GM_CHECK_NUM_PARAMS(1);
+    if (a_thread->ParamType(0) == GM_TABLE) {
+        gmMachine* machine = a_thread->GetMachine();
+        gmTableObject* table = a_thread->ParamTable(0);
+        if (isHostVector(machine, table)) {
+            a_thread->PushTable(table->Duplicate(machine));
+            return GM_OK;
+        }
+    }
+    a_thread->Push(a_thread->Param(0));
     return GM_OK;
 }
 
@@ -25181,9 +25214,11 @@ int runHostSelfTests(const char* only) {
             bindHostAnimMethods(&machine, anim);
         }
         machine.RegisterLibraryFunction("visualBeginShape", gm_videoBeginShape);
+        machine.GetGlobals()->Set(&machine, "SHAPETYPE_TRIANGLES", gmVariable(kShapeTriangles));
+        machine.GetGlobals()->Set(&machine, "SHAPETYPE_TRIANGLESTRIP", gmVariable(kShapeTriangleStrip));
         if (!script(R"(
             local ext=visualTiledAnim.getTextureExt();
-            global visualTiles=visualBeginShape(4,8,5);
+            global visualTiles=visualBeginShape(SHAPETYPE_TRIANGLESTRIP,8,5);
             for (i=0;i<2;i+=1) {
                 visualTiles.plotVertex(i,1,2,0,ext.y);
                 visualTiles.plotVertex(i,0,2,0,0);
@@ -25219,7 +25254,7 @@ int runHostSelfTests(const char* only) {
         check(listOf(platformList).tris.size() == 2 && near(listOf(platformList).tris[0].v[1].x, 1),
               "clearing an animation shape restores the ordinary unit quad");
         if (!script(R"(
-            global visualPetal=visualBeginShape(3,6,5);
+            global visualPetal=visualBeginShape(SHAPETYPE_TRIANGLES,6,5);
             visualPetal.plotVertex(0,1,2,0,0);
             visualPetal.plotVertex(0,0,2,0,1);
             visualPetal.plotVertex(1,0,2,1,1);
@@ -25232,11 +25267,15 @@ int runHostSelfTests(const char* only) {
             visualPlatformList.drawShape(visualPetal);
             visualPlatformList.clearTexture();
             visualPlatformList.drawShape(visualPetal);
+            visualPlatformList.drawShapeWithTexture(visualPetal, {handle=72});
         )")) return 1;
         const auto petalTriangles = listOf(platformList).tris;
-        check(petalTriangles.size() == 4 && petalTriangles[0].tex == 71 && petalTriangles[1].tex == 71 &&
-              petalTriangles[2].tex == 0 && near(petalTriangles[0].v[0].v, 0) && near(petalTriangles[0].z, 2),
-              "bound vine textures use complete triangle meshes and original UVs, then clear without affecting later shapes");
+        check(petalTriangles.size() == 6 && petalTriangles[0].tex == 71 && petalTriangles[1].tex == 71 &&
+              petalTriangles[2].tex == 0 && near(petalTriangles[0].v[0].v, 1) && near(petalTriangles[0].v[1].v, 0) &&
+              near(petalTriangles[0].z, 2),
+              "bound vine textures use complete triangle meshes and bottom-origin UVs, then clear without affecting later shapes");
+        check(petalTriangles[4].tex == 72 && near(petalTriangles[4].v[0].v, 1) && near(petalTriangles[4].v[1].v, 0),
+              "drawShapeWithTexture uses the retail bottom-origin V convention, like drawTextureByHandle");
         if (!script(R"(
             global visualSauce = {
                 drawList=visualPlatformList, mainpb={x=10.0,y=20.0,ang=1.57079632679}, z=-2.0,
@@ -27655,6 +27694,21 @@ int runHostSelfTests(const char* only) {
     }
     if (selected("processes")) {
         registerOfflineServices(machine);
+        machine.RegisterLibraryFunction("vector2D", gm_vector2D);
+        machine.RegisterLibraryFunction("MATH_MIN", gm_mathMin);
+        machine.RegisterLibraryFunction("__ss_vecOwn", gm_ssVecOwn);
+        check(script(R"(
+            local start = vector2D(5, 6);
+            local cursor = { position = vector2D(1, 2) };
+            local p1 = start; p1->x = MATH_MIN(start.x, cursor.position.x); p1->y += 1;
+            local p2 = cursor.position; p2->x = 9;
+            assert(start.x == 5 && start.y == 6 && p1.x == 1 && p1.y == 7);
+            assert(cursor.position.x == 1 && p2.x == 9);
+            cursor.position->y = 4;
+            assert(cursor.position.y == 4 && p2.y == 2 && p2.isPrettyMuchEqual(vector2D(9, 2)));
+            local plain = { x = 1, y = 2, z = 3 }; local alias = plain; alias->x = 8;
+            assert(plain.x == 8);
+        )"), "vector2D arrow writes copy the PS3 value type without copying ordinary tables");
         check(script(R"(
             local query="author.id:%2F~identity%3A"+Watermelon_GetUserIdentityId();
             assert(query=="author.id:%2F~identity%3A");
@@ -27808,7 +27862,7 @@ int runHostSelfTests(const char* only) {
         )"), "entity iteration filters numeric type IDs and names, with empty unknown types and unfiltered enumeration");
         if (!script(R"(
             global fixtureMain = function(p) {
-                return { Process=p, keys=0, onKeyPress=function(kc) { this.keys+=1; this.lastKey=kc; } };
+                return { Process=p, keys=0, seen={}, onKeyPress=function(kc) { this.keys+=1; this.lastKey=kc; if (!?this.seen[kc]) { this.seen[kc]=0; } this.seen[kc]+=1; } };
             };
             global fixtureOverlay = function(p) {
                 return {
@@ -27917,14 +27971,25 @@ int runHostSelfTests(const char* only) {
         hostPadButton(SDL_GAMEPAD_BUTTON_SOUTH, true);
         hostPadButton(SDL_GAMEPAD_BUTTON_SOUTH, false);
         g_machine = previousMachine;
-        check(fieldFloat((gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref), &machine, "keys", -1) == 2,
-              "keyboard and controller confirmation each dispatch once despite aliases, repeats, and duplicate device events");
+        {
+            auto* mainTable = (gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref);
+            const gmVariable seenVar = mainTable->Get(&machine, "seen");
+            auto* seen = seenVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, seenVar.m_value.m_ref) : nullptr;
+            auto seenCount = [&](const char* name) {
+                const gmVariable count = seen ? seen->Get(gmVariable(keyOf(&machine, name))) : gmVariable();
+                return count.m_type == GM_INT ? count.m_value.m_int : 0;
+            };
+            check(fieldFloat(mainTable, &machine, "keys", -1) == 4 && seenCount("JOYSTICK0_CROSS") == 2 &&
+                      seenCount("JOYSTICK0_ACCEPT") == 2 &&
+                      fieldFloat(mainTable, &machine, "lastKey", -1) == keyOf(&machine, "JOYSTICK0_ACCEPT"),
+                  "keyboard and controller confirmation each dispatch CROSS then ACCEPT once despite repeats and duplicate device events");
+        }
         g_machine = &machine;
         hostPadButton(SDL_GAMEPAD_BUTTON_NORTH, true);
         hostPadButton(SDL_GAMEPAD_BUTTON_NORTH, false);
         g_machine = previousMachine;
         auto* menu = (gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref);
-        check(fieldFloat(menu, &machine, "keys", -1) == 3 &&
+        check(fieldFloat(menu, &machine, "keys", -1) == 5 &&
               fieldFloat(menu, &machine, "lastKey", -1) == keyOf(&machine, "JOYSTICK0_TRIANGLE"),
               "triangle sends its own menu action once without also sending cross confirmation");
         startProcess(machine, "fixtureOverlay", false);
@@ -33094,6 +33159,7 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("runProcess", gm_runProcess, "GameSystem");
     machine.RegisterLibraryFunction("getProcess", gm_getProcess, "GameSystem");
     machine.RegisterLibraryFunction("vector2D", gm_vector2D);
+    machine.RegisterLibraryFunction("__ss_vecOwn", gm_ssVecOwn);
     machine.RegisterLibraryFunction("MATHUTIL_CalculateExponentialDecay", gm_expDecay);
     machine.RegisterLibraryFunction("MATHUTIL_CalculateExponentialDecayReversed", gm_expDecayRev);
     machine.RegisterLibraryFunction("MATHUTIL_GETINRANGE", gm_inRange);

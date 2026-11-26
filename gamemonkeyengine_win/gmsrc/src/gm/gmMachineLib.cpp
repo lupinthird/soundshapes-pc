@@ -379,6 +379,17 @@ static int GM_CDECL gmSsExists(gmThread * a_thread)
 
 
 
+// Default for `a->f = v` copy-before-write (see gmCodeGen GenArrowOwnWriteBack).
+// Hosts with value-type vectors replace this global with a copying version.
+static int GM_CDECL gmSsVecOwn(gmThread * a_thread)
+{
+  GM_CHECK_NUM_PARAMS(1);
+  a_thread->Push(a_thread->Param(0));
+  return GM_OK;
+}
+
+
+
 static int GM_CDECL gmAssert(gmThread * a_thread)
 {
   if(a_thread->GetNumParams() > 0)
@@ -1302,6 +1313,7 @@ static gmFunctionEntry s_binding[] =
   */
   {"format", gmfFormat},
   {"__ss_exists", gmSsExists},
+  {"__ss_vecOwn", gmSsVecOwn},
 };
 
 
