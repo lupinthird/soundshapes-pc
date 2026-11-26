@@ -284,7 +284,9 @@ art; an unset duration uses the default frame rate. Supply `getNumFrames` so
 retail frame-time-based animations retain their intended durations. CraigClock
 uses a zero-duration idle and a timed pulse; preserve its original pulse triggers.
 Textured shapes must preserve triangle/strip/fan/quad topology, UVs and vertex
-depth. Only animation meshes flip V; vine PNG meshes already use top-down UVs.
+depth. Retail explicit UVs are bottom-origin (v=0 is the image's bottom row), so
+every textured shape flips V into the host's top-down textures: animation meshes,
+`drawShapeWithTexture` (editor level thumbnails) and bound vine textures alike.
 Bind `setTextureByHandle`/`clearTexture` and honor generated palette substitution,
 so danger-vine stems and petals draw in their original red scheme.
 Wallpaper is decorative, not fallback terrain; drawing its physics box hides the
@@ -381,6 +383,12 @@ Preserve non-hangable styles, rolling behavior and the retail jump exclusion.
 Native motion tests cover floor/wall/ceiling transfers; the campaign fixture
 holds down across an actual tutorial ceiling-to-wall corner without jump/roll.
 Optional grief-report screenshot preparation remains a native no-op.
+vector2D values are tables on the host but value types on PS3: infix `->` stores
+copy the target vector first (`__ss_vecOwn`, emitted by the bundled code generator),
+so aliased vectors such as the editor marquee corners stay independent.
+Confirm/cancel buttons (and keyboard Return/Z, Escape) dispatch the physical
+`JOYSTICK0_CROSS`/`CIRCLE` event and then the `ACCEPT`/`CANCEL` alias: the editor
+picks up on ACCEPT but stamps on CROSS, and UnlockProcess advances only on CROSS.
 Native support geometry is rebuilt after platform/secondary-body motion and
 reused only within that motion step. Never retain these raw pointers or poses
 across script updates or collections. A collision-entity query can reuse its

@@ -221,6 +221,7 @@ struct gmCodeTreeNode
   {
     CTN_POP     = (1 << 0),
     CTN_MEMBER  = (1 << 1),
+    CTN_ARROW   = (1 << 2), // DOT written as `a->f` in source
   };
 
   /// \brief Create() will create a tree node.  the singleton gmCodeTree must be locked.

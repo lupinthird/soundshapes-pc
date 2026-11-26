@@ -169,6 +169,32 @@ bool copyIdent(Scan& sc, std::string& word) {
 bool copyArrowAsDot(Scan& sc) {
   if (!(sc.at(sc.i) == '-' && sc.at(sc.i + 1) == '>')) return false;
   sc.out.push_back('.');
+  // Infix `a->f` (not prefix `->member`) marks the field so the compiler can give
+  // vector2D writes the PS3's value-type semantics (gmArrowFieldPrefix).
+  size_t k = sc.out.size() - 1;
+  while (k > 0 && (sc.out[k - 1] == ' ' || sc.out[k - 1] == '\t' || sc.out[k - 1] == '\r' || sc.out[k - 1] == '\n')) --k;
+  // `)` is excluded: `if (c) ->m = v` is a prefix arrow, and calls are not l-values.
+  bool infix = k > 0 && (isIdentCont(sc.out[k - 1]) || sc.out[k - 1] == ']');
+  if (infix && isIdentCont(sc.out[k - 1])) {
+    size_t w = k;
+    while (w > 0 && isIdentCont(sc.out[w - 1])) --w;
+    const std::string prev = sc.out.substr(w, k - w);
+    static const char* const keywords[] = {"return", "else", "local", "global", "member", "and", "or",
+                                           "not", "in", "do", "yield", "case", nullptr};
+    for (const char* const* kw = keywords; *kw; ++kw) {
+      if (prev == *kw) infix = false;
+    }
+  }
+  if (infix) {
+    size_t j = sc.i + 2;
+    while (sc.at(j) == ' ' || sc.at(j) == '\t') ++j;
+    if (isIdentStart(sc.at(j))) {
+      sc.out.append(gmArrowFieldPrefix);
+      sc.i = j;
+      sc.rewrote = true;
+      return true;
+    }
+  }
   sc.i += 2;
   sc.rewrote = true;
   return true;

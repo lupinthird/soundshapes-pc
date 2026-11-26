@@ -101,7 +101,23 @@ int main() {
         "global get = function() { return ->v; };\n"
         "global t = { v = 5 };\n"
         "assert(t:get() == 5);\n"
-        "print(`a->b`);\n";
+        "print(`a->b`);\n"
+        // Infix `->` stores pass the object through __ss_vecOwn and write it back.
+        "global __ss_vecOwn = function(v) { if (typeid(v) == GM_TABLE && v.isVec) { return { isVec = 1, x = v.x, y = v.y }; } return v; };\n"
+        "global f = function() {\n"
+        "  local a = { isVec = 1, x = 1, y = 2 };\n"
+        "  local b = a; b->x = 5; b->y += 1;\n"
+        "  assert(a.x == 1 && a.y == 2 && b.x == 5 && b.y == 3);\n"
+        "  local h = { p = a }; local q = h.p; h.p->x = 7;\n"
+        "  assert(q.x == 1 && h.p.x == 7);\n"
+        "  local arr = {}; arr[0] = a; arr[0]->y = 9;\n"
+        "  assert(a.y == 2 && arr[0].y == 9);\n"
+        "  local plain = { x = 1 }; local alias = plain; alias->x = 2;\n"
+        "  assert(plain.x == 2);\n"
+        "};\n"
+        "f();\n"
+        "global g = function() { if (1) ->v = 3; };\n"
+        "global t2 = {}; t2:g(); assert(t2.v == 3);\n";
     const int arrowErrors = machine.ExecuteString(arrow, nullptr, true, "arrow.gm");
     if (arrowErrors || drainLog(machine)) return 1;
 
