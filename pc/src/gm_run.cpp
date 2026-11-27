@@ -17295,17 +17295,19 @@ int GM_CDECL gm_animIsDone(gmThread* a_thread) {
     return GM_OK;
 }
 
+// The ELF returns whole-pixel sizes as GM floats (GM_ANIMATION_getSourcePixelWidth/Height),
+// so script ratios such as SlimeEyes' squished scale use real division.
 int GM_CDECL gm_animWidth(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine());
-    a_thread->PushInt(anim ? anim->srcW : (self ? (int)fieldFloat(self, a_thread->GetMachine(), "w", 128.0f) : 128));
+    a_thread->PushFloat((float)(anim ? anim->srcW : (self ? (int)fieldFloat(self, a_thread->GetMachine(), "w", 128.0f) : 128)));
     return GM_OK;
 }
 
 int GM_CDECL gm_animHeight(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     HostAnim* anim = hostAnimFromTable(self, a_thread->GetMachine());
-    a_thread->PushInt(anim ? anim->srcH : (self ? (int)fieldFloat(self, a_thread->GetMachine(), "h", 128.0f) : 128));
+    a_thread->PushFloat((float)(anim ? anim->srcH : (self ? (int)fieldFloat(self, a_thread->GetMachine(), "h", 128.0f) : 128)));
     return GM_OK;
 }
 

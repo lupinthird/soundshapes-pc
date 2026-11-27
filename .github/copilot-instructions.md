@@ -295,6 +295,9 @@ palette helper. An explicit animation play time of zero freezes looping idle
 art; an unset duration uses the default frame rate. Supply `getNumFrames` so
 retail frame-time-based animations retain their intended durations. CraigClock
 uses a zero-duration idle and a timed pulse; preserve its original pulse triggers.
+Animation `getSourcePixelWidth`/`Height` return whole-pixel GM floats, as in the
+ELF, not ints: SlimeEyes divides touch by walk sizes, and integer division gives
+a zero-height touched body on vic3 (`vic3-slime` fixture).
 Textured shapes must preserve triangle/strip/fan/quad topology, UVs and vertex
 depth. Retail explicit UVs are bottom-origin (v=0 is the image's bottom row), so
 every textured shape flips V into the host's top-down textures: animation meshes,
