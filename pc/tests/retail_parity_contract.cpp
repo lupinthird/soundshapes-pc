@@ -161,6 +161,7 @@ bool manipulationDone = false;
 std::vector<float> gestureStart;
 bool titleShopVisible = false;
 bool titleIconTokens = false;
+int paletteThumbnails = -1;
 int titleTabPixels = -1;
 
 bool guidedEditor() {
@@ -972,6 +973,55 @@ void stepFixture() {
             std::fprintf(stderr, "title icon tokens: %d\n", titleIconTokens);
             if (std::getenv("SS_PARITY_CAPTURE")) captureParityFrame();
         }
+        return;
+    }
+    if (fixture == "editor-palette") {
+        if (fixtureFrame != 120) return;
+        // The editor's scheme picker gives each cell its own Video.createPalette CLUT for one shared PNG.
+        machine.ExecuteString(R"(GameMonkeyScript.loadScript("Platformer/EntityMenu_ColourSchemeCell.gm");
+            global __palette_lists = table(); global __palette_cells = table(); local parent = Video.createDrawList(256, 16);
+            foreach(id in {100, 101, 102}) { local cell = ENTITYMENU_COLOURSCHEMECELL();
+                local data = table(); data.type = "colourScheme"; data.id = id; cell.setup(data);
+                cell.setDrawSize(0.1, 0.1); cell.draw(parent); __palette_lists[id] = cell.drawList; __palette_cells[id] = cell; })",
+            nullptr, true, "palette.gm");
+        const int raw = textureId("Platformer/images/EntityMenu/schemeTest.png");
+        const int background = textureId("Platformer/images/EntityMenu/Icons/cellbg.png");
+        const gmVariable lists = machine.GetGlobals()->Get(&machine, "__palette_lists");
+        std::set<int> distinct;
+        int resolved = 0;
+        for (int id : {100, 101, 102}) {
+            const gmVariable list = lists.m_type == GM_TABLE ?
+                ((gmTableObject*)GM_MOBJECT(&machine, lists.m_value.m_ref))->Get(id) : gmVariable::s_null;
+            if (list.m_type != GM_TABLE) continue;
+            for (const auto& tri : drawListTriangles(drawListIndex((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref))))
+                if (tri.tex > 0 && tri.tex != background) {
+                    resolved += tri.tex != raw;
+                    distinct.insert(tri.tex);
+                }
+        }
+        // schemeTest.png uses indices 0..8; each must hold that cell's own colours.dat entry.
+        static const char* const used[] = {"clear", "creature_fill", "interact_fill", "ground_noClimb_fill",
+                                           "struct_fill", "danger_fill", "ground_fill", "structVis_fill", "boulder_fill"};
+        const gmVariable cells = machine.GetGlobals()->Get(&machine, "__palette_cells");
+        int matched = 0;
+        for (int id : {100, 101, 102}) {
+            const gmVariable cellVar = cells.m_type == GM_TABLE ?
+                ((gmTableObject*)GM_MOBJECT(&machine, cells.m_value.m_ref))->Get(id) : gmVariable::s_null;
+            auto* cell = cellVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, cellVar.m_value.m_ref) : nullptr;
+            auto* palette = tableField(machine, cell, "palette");
+            auto* entries = tableField(machine, palette, "_hostPaletteEntries");
+            for (int i = 0; entries && i < 9; ++i) {
+                const auto found = g_colours.find("s" + std::to_string(id) + "_" + used[i]);
+                const gmVariable entry = entries->Get(i);
+                if (found == g_colours.end() || entry.m_type != GM_INT) continue;
+                const uint32_t expected = paletteChannel(found->second.r) | (uint32_t)paletteChannel(found->second.g) << 8 |
+                    (uint32_t)paletteChannel(found->second.b) << 16 | 0xff000000u;
+                matched += (uint32_t)entry.m_value.m_int == expected;
+            }
+        }
+        std::fprintf(stderr, "editor palette entries matching colours.dat: %d/27\n", matched);
+        paletteThumbnails = resolved > 0 && !distinct.count(raw) && matched == 27 ? (int)distinct.size() : 0;
+        std::fprintf(stderr, "editor palette thumbnails: distinct=%d raw=%d\n", (int)distinct.size(), (int)distinct.count(raw));
         return;
     }
     if (reloading && !reloaded) hostKey(SDL_SCANCODE_RETURN, fixtureFrame % 90 == 40);
@@ -2640,12 +2690,12 @@ int main(int argc, char** argv) {
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
         fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames" &&
-        fixture != "pixeljam-cannons" && fixture != "vic4-launcher" && fixture != "vic4-cannons" && fixture != "vic3-slime" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results") return 1;
+        fixture != "pixeljam-cannons" && fixture != "vic4-launcher" && fixture != "vic4-cannons" && fixture != "vic3-slime" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results" && fixture != "editor-palette") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : (fixture == "vic4-launcher" || fixture == "vic4-cannons") ? "vic4_master" : fixture == "vic3-slime" ? "vic3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : (fixture == "vic4-launcher" || fixture == "vic4-cannons") ? "vic4_master" : fixture == "vic3-slime" ? "vic3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results" || fixture == "editor-palette") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2653,7 +2703,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "vic4-launcher" ? "500" : fixture == "vic4-cannons" ? "1000" : fixture == "vic3-slime" ? "600" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "vic4-launcher" ? "500" : fixture == "vic4-cannons" ? "1000" : fixture == "vic3-slime" ? "600" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : fixture == "editor-palette" ? "200" : "1000",
                                      "--save-dir", directory};
     if (fixture == "title") {
         // Boot the real PS3 startup/menu path with a profile that has completed the tutorial.
@@ -2669,6 +2719,7 @@ int main(int argc, char** argv) {
                  fixture.c_str(), entered, sustained, moved, returned, selected, placed, edited, played, saved, reloaded, g_scriptExceptions);
     std::filesystem::remove_all(directory);
     if (fixture == "results") return result || g_scriptExceptions;
+    if (fixture == "editor-palette") return result || g_scriptExceptions || paletteThumbnails != 3;
     if (fixture == "title") return result || g_scriptExceptions || !titleShopVisible || titleTabPixels != 0 || !titleIconTokens;
     if (fixture == "editor-note") {
         std::fprintf(stderr, "editor note preview: ready=%d limitPopup=%d previewsDormant=%d\n",

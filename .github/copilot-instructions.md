@@ -298,6 +298,10 @@ uses a zero-duration idle and a timed pulse; preserve its original pulse trigger
 Animation `getSourcePixelWidth`/`Height` return whole-pixel GM floats, as in the
 ELF, not ints: SlimeEyes divides touch by walk sizes, and integer division gives
 a zero-height touched body on vic3 (`vic3-slime` fixture).
+`Video.createPalette` returns a real CLUT object: `setPaletteColour`/`setGeneratedPalette`
+entries apply to indexed PNG pixel indices when the texture is drawn, not when
+`setTextureSubImg` is called. Do not create entries before an explicit write, so
+name-based `COLOURSCHEME_SetGeneratedPaletteColour` palettes (vines, flowers) still work.
 Text `{NAME}` icons use the ELF FontSpecialChars name list, including digit names
 such as `L1`/`R1`; other braced text such as `{TM}` must remain literal.
 Textured shapes must preserve triangle/strip/fan/quad topology, UVs and vertex
@@ -518,7 +522,10 @@ against PS3 behavior and address them on the PC side without changing scripts.
   thread, and return `GM_OK` or `GM_EXCEPTION`. Register global/library
   functions in startup and table methods with `bindMethod`. Allocate strings
   and tables through the machine and retain live objects in GC-visible roots,
-  not only raw C++ pointers.
+  not only raw C++ pointers. `gmVariable()` is uninitialized (the engine leaves
+  `GMMACHINE_NULL_VAR_CTOR` off); use `gmVariable::s_null` for null values,
+  since storing a default-constructed variable puts garbage references into
+  tables and crashes later GC traces.
 - `__ss_active`, `__ss_procs`, and `__ss_all` root active/process/behavior
   tables. `_hostProc` and other `_host*` fields bridge native state to those
   tables. Frame-local raw shape pointers are cleared before script execution
