@@ -628,6 +628,13 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      CLUT entries 0..8 (all indices `schemeTest.png` uses) to equal each
      scheme's own `colours.dat` values. Every scheme defines all 13 cell colour
      names; near-black `ground_noClimb_fill` values are authored, not missing.
+   - `FILE_IsExists` (`GM_FILE_IsExists` -> 0x16fcf0) checks `"PS3_" + path` before the
+     literal path, gated by the same always-set PS3-asset flag (+0x8184) as
+     texture loading. DLC toolbox icons exist only under
+     `PS3_Platformer/images/EntityMenu/Icons/`; the literal-only check made
+     every DLC Decorations/Objects/Terrain/Notes cell fall back to its text
+     placeholder. `editor-palette` sets up a real PineNeedles cell and requires
+     its icon rather than the placeholder.
    - Text icon tokens resolve against the ELF's FontSpecialChars names
      (U+2510..U+2523, table 0x41f81c via 0x44540): CROSS..TRIANGLE, L1/R1/L2/R2,
      LS/RS/RSX/RSY, START, SELECT, LSX/LSY, DPAD, CASSETTE, SKULL/SKULL_EMPTY.

@@ -2650,15 +2650,20 @@ int GM_CDECL gm_fileIsExists(gmThread* a_thread) {
         GM_CHECK_INT_PARAM(value, 1);
         area = value;
     }
-    bool exists = false;
-    if (area == 0) {
-        const auto data = readSave(path);
-        exists = data && !data->empty();
-    } else if (area == 1 && g_vfs) {
-        const auto data = g_vfs->read(path);
-        exists = data && !data->empty();
-    }
-    a_thread->PushInt(exists);
+    // ELF 0x16fcf0 first tries "PS3_"+path (the always-set PS3-asset flag at +0x8184,
+    // shared with texture loading), then the literal path; both require non-empty size.
+    auto nonEmpty = [&](const std::string& name) {
+        if (area == 0) {
+            const auto data = readSave(name);
+            return data && !data->empty();
+        }
+        if (area == 1 && g_vfs) {
+            const auto data = g_vfs->read(name);
+            return data && !data->empty();
+        }
+        return false;
+    };
+    a_thread->PushInt(nonEmpty(std::string("PS3_") + path) || nonEmpty(path));
     return GM_OK;
 }
 

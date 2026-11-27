@@ -1020,6 +1020,16 @@ void stepFixture() {
             }
         }
         std::fprintf(stderr, "editor palette entries matching colours.dat: %d/27\n", matched);
+        // DLC toolbox icons exist only as PS3_Platformer/...; FILE_IsExists must find them.
+        machine.ExecuteString(R"(GameMonkeyScript.loadScript("Platformer/EntityMenu_EntityCell.gm");
+            global __dlc_cell = ENTITYMENU_ENTITYCELL(); local data = table(); data.type = "createEntity";
+            data.label = "PineNeedles"; data.entityType = "Platformer_EntityPacks_dlcNature_PineNeedles1";
+            __dlc_cell.setup(data);)", nullptr, true, "dlcicon.gm");
+        auto* dlcCell = tableField(machine, machine.GetGlobals(), "__dlc_cell");
+        const gmVariable placeholder = dlcCell ? dlcCell->Get(&machine, "usingPlaceholder") : gmVariable::s_null;
+        const bool dlcIcon = dlcCell && placeholder.m_type == GM_NULL && tableField(machine, dlcCell, "texture");
+        std::fprintf(stderr, "editor dlc icon: %d\n", dlcIcon);
+        if (!dlcIcon) matched = 0;
         paletteThumbnails = resolved > 0 && !distinct.count(raw) && matched == 27 ? (int)distinct.size() : 0;
         std::fprintf(stderr, "editor palette thumbnails: distinct=%d raw=%d\n", (int)distinct.size(), (int)distinct.count(raw));
         return;
