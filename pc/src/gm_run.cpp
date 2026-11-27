@@ -22911,6 +22911,16 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     for (const gmVariable value : enabled) {
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         if (!entityMotionInert(machine, entity)) stepEntityPrePhysics(machine, entity);
+        // Kicked Craig boxes are free Box2D bodies steered only through setVel: they need
+        // contact friction and rolling, not the frictionless kinematic carrier path.
+        if (entityInstanceTypeName(entity, &machine) == "Platformer_EntityPacks_CraigCompKicked") {
+            const gmVariable pb = entity->Get(&machine, "mainpb");
+            if (pb.m_type == GM_TABLE) {
+                auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
+                const bool rigid = fieldFloat(body, &machine, "mass", 0) > 0 && !bodySensorOnly(&machine, body);
+                body->Set(&machine, "_hostForceDriven", gmVariable(rigid ? 1 : 0));
+            }
+        }
     }
     // Enabled entities not cached as motion-inert. The list is rebuilt whenever
     // any inert entry is invalidated, so filtering through it matches checking
@@ -26090,6 +26100,23 @@ int runHostSelfTests(const char* only) {
         stepHostMotion(machine, 16);
         check(fieldFloat(table("touchCar"), &machine, "events", 0) == 2,
               "masked vehicle ground contacts cannot trigger retail hazard callbacks");
+        if (!script(R"(
+            global kickedBody=jointPhysics.getBody(jointPhysics.createBody());
+            jd.reset(); jd.addBox(0.85,0.85,0,0,0); jd.addCircle(0.49,0,0); jd.setMass(1);
+            kickedBody.appendShapes(jd); kickedBody.setRestitution(0.023);
+            kickedBody.setPos(-1.5,0.24); kickedBody.setVel(0.009,0);
+            global kickedBox={_hostProc="Platformer_EntityPacks_CraigCompKicked",
+                PhysicsData=jointPhysics,mainpb=kickedBody};
+            global __ss_all={kickedBox,touchGround};
+        )")) return 1;
+        for (int i = 0; i < 20; ++i) {
+            if (!script("kickedBody.setVel(kickedBody.vx,kickedBody.vy-0.000867);")) return 1;
+            stepHostMotion(machine, 16);
+        }
+        check(fieldFloat(table("kickedBody"), &machine, "vx", 0) < 0.0085f &&
+              std::fabs(fieldFloat(table("kickedBody"), &machine, "rotateVel", 0)) > 0.0001f &&
+              fieldFloat(table("kickedBody"), &machine, "y", 0) > 0.2f,
+              "script-velocity kicked boxes slide on terrain with Box2D friction and rolling, not frictionless carry");
         if (!script(R"(
             jointPhysics.removeBody(-1);
             global __ss_all=__ss_jointSavedEntities;
