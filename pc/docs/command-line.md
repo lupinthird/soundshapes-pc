@@ -29,6 +29,23 @@ not change layout or gameplay.
 | `--save-dir PATH` | Keep saves in another directory (default `pc/saves`). |
 | `--community-levels DIR` | See [community-levels.md](community-levels.md). |
 
+## Asset tools
+
+Build `ss_assets` with `make -C pc ss_assets`. Its specs and authoring guide are
+in [formats/README.md](formats/README.md). For example:
+
+```sh
+pc/build/ss_assets fsa info Platformer/EntityPacks/Asteroid1/Asteroid01.fsa
+pc/build/ss_assets fsa export Platformer/EntityPacks/Asteroid1/Asteroid01.fsa /tmp/asteroid
+pc/build/ss_assets audio normalize input.wav output.wav --mono --peak -1
+pc/build/ss_assets level unpack Platformer/levels/campaignTutorial.json.z /tmp/tutorial.json
+```
+
+Retail archive paths are accepted when the file is not present on disk.
+`--psarc`, `--patch`, and repeatable `--assets` select alternate archives or
+asset overlays. `ss_assets --help` and `ss_assets <command> --help` list all
+actions and options.
+
 ## Host keys
 
 These keys are handled by the PC host and never reach the game:

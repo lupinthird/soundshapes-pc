@@ -14,7 +14,7 @@ GM_CXXFLAGS := -std=c++14 -fpermissive -O2 -I$(GM_ROOT)/platform/linux64 -I$(GM_
 SRCS = src/main.cpp src/vfs.cpp src/gm.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/host.cpp
 OBJS = $(SRCS:.cpp=.o)
 
-.PHONY: all clean gm_run libgm psarc_extract audio_contract_test entity_audio_contract_test physics_contract_test sequencer_contract_test alarm_contract_test string_contract_test animation_contract_test draw_contract_test colour_contract_test math_contract_test tick_contract_test entity_manager_contract_test community_levels_contract_test resolution_contract_test
+.PHONY: all clean gm_run libgm psarc_extract ss_assets audio_contract_test entity_audio_contract_test physics_contract_test sequencer_contract_test alarm_contract_test string_contract_test animation_contract_test draw_contract_test colour_contract_test math_contract_test tick_contract_test entity_manager_contract_test community_levels_contract_test resolution_contract_test
 
 all: soundshapes
 
@@ -28,7 +28,7 @@ $(OBJS): src/host.hpp src/draw.hpp src/gm.hpp src/vfs.hpp src/audio.hpp src/fsa.
 
 clean:
 	rm -f $(OBJS) soundshapes
-	rm -rf build/gm build/libgm.a build/gm_run build/psarc_extract
+	rm -rf build/gm build/libgm.a build/gm_run build/psarc_extract build/ss_assets
 
 libgm: build/libgm.a
 
@@ -58,6 +58,14 @@ psarc_extract: build/psarc_extract
 build/psarc_extract: src/psarc_extract.cpp src/vfs.cpp src/vfs.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -Isrc -o $@ src/psarc_extract.cpp src/vfs.cpp -lz
+
+# Asset format tool (pc/docs/formats); audio.cpp brings in the SDL3 headers.
+SS_ASSETS_SRCS := $(wildcard tools/ss_assets/*.cpp) src/vfs.cpp src/fsa.cpp src/audio.cpp
+ss_assets: build/ss_assets
+
+build/ss_assets: $(SS_ASSETS_SRCS) $(wildcard tools/ss_assets/*.hpp tools/ss_assets/*.inc) src/vfs.hpp src/fsa.hpp src/audio.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(PKG_CFLAGS) -Isrc -Itools/ss_assets -o $@ $(SS_ASSETS_SRCS) $(SYS_LIB_DIRS) $(PKG_LIBS) -lz -lm -pthread
 
 community_levels_contract_test: build/community_levels_contract_test
 	./build/community_levels_contract_test
