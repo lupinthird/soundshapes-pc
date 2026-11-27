@@ -222,6 +222,16 @@ Observed by the user; outstanding confirmations are noted below:
   their semantics are unknown. With the spawn moved beside the notes, 200 frames
   went from 1,143 exceptions to none. The `processes` self-test covers the
   fallback.
+- On craig3 screen (8,-2), red boxes from both `CraigCompKicker`s slid across
+  the corridor and pooled in the opposite side's recess. `CraigCompKicked` is a
+  dynamic Box2D body (mass 1, box plus circle, restitution 0.023) that the
+  script steers only with `setVel` and its own gravity. It never calls
+  `applyForce`, so the host moved it on the frictionless kinematic carrier
+  path: vx stayed constant and it never rolled. Fixed: while its body is solid,
+  the host marks it force-driven, so the rigid solver applies mixed contact
+  friction, restitution and angular response. Sensor-cached boxes are
+  excluded. Traced runs now show both kickers' boxes slowing on the shelf and
+  falling down the corridor. A `motion` self-test covers the case.
 
 ## Verified engine parameters
 
