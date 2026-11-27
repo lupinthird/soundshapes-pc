@@ -610,6 +610,11 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      The host's substepped joint iterations still differ from the native
      solver; no global solver/timestep change was made, and exact PS3
      trajectories are not claimed.
+   - `ANIMATION.getSourcePixelWidth`/`getSourcePixelHeight` push truncated
+     pixel sizes as GM floats (type 2), not ints. SlimeEyes computes its
+     touched-body scale as touch/walk size; integer division made vic3's first
+     slime body vanish (zero height) when landed on. The `vic3-slime` fixture
+     lands on UID 12088 and requires both scales to be at least 0.5.
    - `Physics.setNumFramesToIgnoreCollisions`/`getNumFramesToIgnoreCollisions`
      access the signed counter at physics+92 (0x8b860/0x8b8bc,
      0x36f34/0x36f3c). The unchecked setter copies the argument's raw 32-bit

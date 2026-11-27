@@ -34,6 +34,8 @@ int cannonCount = 0, cannonBulletsCreated = 0, cannonMaxLive = 0, cannonReclaims
 int launcherLaunches = 0, launcherReclaims = 0;
 float launcherTravel = 0, launcherDrift = 0;
 std::map<int, std::pair<int, float>> vic4CannonReclaims;
+int slimeExcitedFrames = 0;
+float slimeMinScaleX = 1e9f, slimeMinScaleY = 1e9f;
 int cannonLiveAway = -1, cannonLiveAfterReturn = 0;
 int bassPatrols = -1;
 float peopleTopMin = 1e9f, peopleUnderMin = 1e9f;
@@ -1173,6 +1175,31 @@ void stepFixture() {
                 global __ss_bassOK=ok;)", nullptr, true, "bass.gm");
             dumpLog(machine);
             bassPatrols = (int)fieldFloat(machine.GetGlobals(), &machine, "__ss_bassOK", 0);
+        }
+        return;
+    }
+    if (fixture == "vic3-slime") {
+        // vic3's first SlimeEyes (UID 12088) draws its touched/excited body scaled by
+        // touch/walk source-pixel ratios; integer pixel sizes truncated that width to zero.
+        static bool placed = false;
+        if (!placed) {
+            const gmVariable pos[] = {gmVariable(-317.3f), gmVariable(7.0f)};
+            const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+            callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+            callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+            placed = true;
+        }
+        auto* all = committedEntityTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            auto* entity = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref));
+            auto* data = tableField(machine, entity, "configureData");
+            if (!data || (int)fieldFloat(data, &machine, "uid", 0) != 12088) continue;
+            if (fieldFloat(entity, &machine, "excited", 0) == 0 &&
+                fieldFloat(entity, &machine, "beingTouched", 0) <= 0) break;
+            ++slimeExcitedFrames;
+            slimeMinScaleX = std::min(slimeMinScaleX, fieldFloat(entity, &machine, "squishedscalex", 0));
+            slimeMinScaleY = std::min(slimeMinScaleY, fieldFloat(entity, &machine, "squishedscaley", 0));
+            break;
         }
         return;
     }
@@ -2606,12 +2633,12 @@ int main(int argc, char** argv) {
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
         fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames" &&
-        fixture != "pixeljam-cannons" && fixture != "vic4-launcher" && fixture != "vic4-cannons" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results") return 1;
+        fixture != "pixeljam-cannons" && fixture != "vic4-launcher" && fixture != "vic4-cannons" && fixture != "vic3-slime" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : (fixture == "vic4-launcher" || fixture == "vic4-cannons") ? "vic4_master" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : (fixture == "vic4-launcher" || fixture == "vic4-cannons") ? "vic4_master" : fixture == "vic3-slime" ? "vic3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2619,7 +2646,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "vic4-launcher" ? "500" : fixture == "vic4-cannons" ? "1000" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "vic4-launcher" ? "500" : fixture == "vic4-cannons" ? "1000" : fixture == "vic3-slime" ? "600" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : "1000",
                                      "--save-dir", directory};
     if (fixture == "title") {
         // Boot the real PS3 startup/menu path with a profile that has completed the tutorial.
@@ -2747,6 +2774,12 @@ int main(int argc, char** argv) {
     if (fixture == "beck-chasebass") {
         std::fprintf(stderr, "beckCities chase bass: patrolling=%d of 2\n", bassPatrols);
         return result || g_scriptExceptions || bassPatrols != 2;
+    }
+    if (fixture == "vic3-slime") {
+        std::fprintf(stderr, "vic3 SlimeEyes: excitedFrames=%d minSquishedScale=%.3f,%.3f\n",
+                     slimeExcitedFrames, slimeMinScaleX, slimeMinScaleY);
+        return result || g_scriptExceptions || slimeExcitedFrames < 1 ||
+            slimeMinScaleX < 0.5f || slimeMinScaleY < 0.5f;
     }
     if (fixture == "vic4-cannons") {
         bool ok = vic4CannonReclaims.size() == 4;
