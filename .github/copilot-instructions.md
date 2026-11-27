@@ -298,6 +298,8 @@ uses a zero-duration idle and a timed pulse; preserve its original pulse trigger
 Animation `getSourcePixelWidth`/`Height` return whole-pixel GM floats, as in the
 ELF, not ints: SlimeEyes divides touch by walk sizes, and integer division gives
 a zero-height touched body on vic3 (`vic3-slime` fixture).
+Text `{NAME}` icons use the ELF FontSpecialChars name list, including digit names
+such as `L1`/`R1`; other braced text such as `{TM}` must remain literal.
 Textured shapes must preserve triangle/strip/fan/quad topology, UVs and vertex
 depth. Retail explicit UVs are bottom-origin (v=0 is the image's bottom row), so
 every textured shape flips V into the host's top-down textures: animation meshes,

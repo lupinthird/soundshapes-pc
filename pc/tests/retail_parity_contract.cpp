@@ -160,6 +160,7 @@ bool snarePlaced = false;
 bool manipulationDone = false;
 std::vector<float> gestureStart;
 bool titleShopVisible = false;
+bool titleIconTokens = false;
 int titleTabPixels = -1;
 
 bool guidedEditor() {
@@ -963,6 +964,12 @@ void stepFixture() {
                 titleTabPixels = tabPixels;
                 std::fprintf(stderr, "title screen: shop=%d tabPixels=%d\n", titleShopVisible, tabPixels);
             }
+            // Track selection and edit prompts use digit-bearing FontSpecialChars names.
+            std::string name;
+            size_t end = 0;
+            titleIconTokens = iconTokenAt("{L1}", 0, name, end) && iconTokenAt("{R1}", 0, name, end) &&
+                iconTokenAt("{L2}", 0, name, end) && !iconTokenAt("{TM}", 0, name, end);
+            std::fprintf(stderr, "title icon tokens: %d\n", titleIconTokens);
             if (std::getenv("SS_PARITY_CAPTURE")) captureParityFrame();
         }
         return;
@@ -2662,7 +2669,7 @@ int main(int argc, char** argv) {
                  fixture.c_str(), entered, sustained, moved, returned, selected, placed, edited, played, saved, reloaded, g_scriptExceptions);
     std::filesystem::remove_all(directory);
     if (fixture == "results") return result || g_scriptExceptions;
-    if (fixture == "title") return result || g_scriptExceptions || !titleShopVisible || titleTabPixels != 0;
+    if (fixture == "title") return result || g_scriptExceptions || !titleShopVisible || titleTabPixels != 0 || !titleIconTokens;
     if (fixture == "editor-note") {
         std::fprintf(stderr, "editor note preview: ready=%d limitPopup=%d previewsDormant=%d\n",
                      noteReady, limitPopupSeen, notePreviewsDormant);
