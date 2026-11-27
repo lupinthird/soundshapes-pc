@@ -8432,13 +8432,15 @@ void emitTexturedShape(gmMachine* machine, gmTableObject* list, gmTableObject* s
     }
 }
 
+int subImgTexture(gmMachine* machine, gmTableObject* list, int handle);
+
 int GM_CDECL gm_dlSetTexture(gmThread* thread) {
     auto* self = thisTable(thread);
     if (!self) return GM_OK;
     auto& state = listOf(self);
     const int handle = thread->ParamType(0) == GM_TABLE ?
         (int)fieldFloat(thread->ParamTable(0), thread->GetMachine(), "handle", 0) : (int)thread->ParamFloatOrInt(0, 0);
-    state.texture = handle == state.paletteSource && state.paletteTexture > 0 ? state.paletteTexture : handle;
+    state.texture = subImgTexture(thread->GetMachine(), self, handle);
     return GM_OK;
 }
 
@@ -8490,8 +8492,7 @@ int GM_CDECL gm_dlDrawShapeWithTexture(gmThread* a_thread) {
     int handle = (int)a_thread->ParamFloatOrInt(1, 0);
     if (a_thread->ParamType(1) == GM_TABLE)
         handle = (int)fieldFloat(a_thread->ParamTable(1), machine, "handle", 0);
-    const auto& state = listOf(self);
-    if (handle == state.paletteSource && state.paletteTexture > 0) handle = state.paletteTexture;
+    handle = subImgTexture(machine, self, handle);
     emitTexturedShape(machine, self, shape, handle);
     return GM_OK;
 }
@@ -16900,16 +16901,159 @@ int generatedPaletteTexture(gmMachine* machine, gmTableObject* texture, gmTableO
     return cached->second;
 }
 
+// Video.createPalette (0x4bbc4) allocates a zeroed 256-entry RGBA "PaletteImg".
+// setPaletteColour (0x31b254) stores byte channels; setGeneratedPalette (0x31b320 ->
+// 0x47498) writes the 16-entry fill/outline ramp into the same entries.
+gmTableObject* paletteEntries(gmMachine* machine, gmTableObject* palette) {
+    const gmVariable existing = palette->Get(machine, "_hostPaletteEntries");
+    if (existing.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(machine, existing.m_value.m_ref);
+    gmTableObject* entries = machine->AllocTableObject();
+    palette->Set(machine, "_hostPaletteEntries", gmVariable(entries));
+    return entries;
+}
+
+uint8_t paletteChannel(float value) { return (uint8_t)((int64_t)(value * 255.0f) & 0xff); }
+
+int GM_CDECL gm_paletteSetColour(gmThread* a_thread) {
+    auto* self = thisTable(a_thread);
+    if (!self || a_thread->GetNumParams() < 5) return GM_OK;
+    const int index = (int)a_thread->ParamFloatOrInt(0, -1);
+    if (index < 0 || index > 255) return GM_OK;
+    const uint32_t rgba = paletteChannel(a_thread->ParamFloatOrInt(1, 0)) |
+        (uint32_t)paletteChannel(a_thread->ParamFloatOrInt(2, 0)) << 8 |
+        (uint32_t)paletteChannel(a_thread->ParamFloatOrInt(3, 0)) << 16 |
+        (uint32_t)paletteChannel(a_thread->ParamFloatOrInt(4, 0)) << 24;
+    self->Set(a_thread->GetMachine(), "_hostPaletteFill", gmVariable::s_null);
+    self->Set(a_thread->GetMachine(), "_hostPaletteOutline", gmVariable::s_null);
+    paletteEntries(a_thread->GetMachine(), self)->Set(a_thread->GetMachine(), index, gmVariable((int)rgba));
+    return GM_OK;
+}
+
+int GM_CDECL gm_paletteSetGenerated(gmThread* a_thread) {
+    auto* self = thisTable(a_thread);
+    if (!self || a_thread->GetNumParams() < 2) return GM_OK;
+    const Colour fill = colourOf(a_thread, 0), outline = colourOf(a_thread, 1);
+    uint8_t ramp[16][4];
+    schemePalette(ramp, fill.r, fill.g, fill.b, outline.r, outline.g, outline.b);
+    self->Set(a_thread->GetMachine(), "_hostPaletteFill", gmVariable::s_null);
+    self->Set(a_thread->GetMachine(), "_hostPaletteOutline", gmVariable::s_null);
+    auto* entries = paletteEntries(a_thread->GetMachine(), self);
+    for (int i = 0; i < 16; ++i)
+        entries->Set(a_thread->GetMachine(), i, gmVariable((int)(ramp[i][0] | (uint32_t)ramp[i][1] << 8 |
+            (uint32_t)ramp[i][2] << 16 | (uint32_t)ramp[i][3] << 24)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_videoCreatePalette(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* palette = machine->AllocTableObject();
+    bindMethod(machine, palette, "setPaletteColour", gm_paletteSetColour);
+    bindMethod(machine, palette, "setGeneratedPalette", gm_paletteSetGenerated);
+    a_thread->PushTable(palette);
+    return GM_OK;
+}
+
+bool loadPngIndices(const uint8_t* data, size_t size, std::vector<uint8_t>& indices, int& w, int& h) {
+    if (size < 26 || data[25] != 3) return false;
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!info) {
+        png_destroy_read_struct(&png, nullptr, nullptr);
+        return false;
+    }
+    struct Reader { const uint8_t* data; size_t size, offset; } reader{data, size, 0};
+    std::vector<png_bytep> rows;
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        return false;
+    }
+    png_set_read_fn(png, &reader, [](png_structp p, png_bytep out, png_size_t count) {
+        auto* r = (Reader*)png_get_io_ptr(p);
+        if (count > r->size - r->offset) png_error(p, "truncated");
+        std::memcpy(out, r->data + r->offset, count);
+        r->offset += count;
+    });
+    png_read_info(png, info);
+    w = (int)png_get_image_width(png, info);
+    h = (int)png_get_image_height(png, info);
+    png_set_packing(png);
+    png_set_interlace_handling(png);
+    png_read_update_info(png, info);
+    indices.assign((size_t)w * h, 0);
+    rows.resize((size_t)h);
+    for (int y = 0; y < h; ++y) rows[(size_t)y] = indices.data() + (size_t)y * w;
+    png_read_image(png, rows.data());
+    png_read_end(png, nullptr);
+    png_destroy_read_struct(&png, &info, nullptr);
+    return w > 0 && h > 0;
+}
+
+// Applies an explicit palette's CLUT to an indexed PNG's own pixel indices.
+int clutPaletteTexture(gmMachine* machine, gmTableObject* texture, gmTableObject* palette) {
+    if (!texture || !palette || !g_vfs || !g_draw || !g_draw->ready()) return 0;
+    const gmVariable entriesVar = palette->Get(machine, "_hostPaletteEntries");
+    const gmVariable path = texture->Get(machine, "path");
+    if (entriesVar.m_type != GM_TABLE || path.m_type != GM_STRING) return 0;
+    struct Indexed { int w = 0, h = 0; std::vector<uint8_t> indices; };
+    static std::unordered_map<std::string, Indexed> images;
+    static std::map<std::pair<std::string, std::array<uint32_t, 256>>, int> textures;
+    const std::string resolved = resolveTextureAssetPath(((gmStringObject*)GM_MOBJECT(machine, path.m_value.m_ref))->GetString());
+    auto image = images.find(resolved);
+    if (image == images.end()) {
+        Indexed decoded;
+        const auto bytes = g_vfs->read(resolved);
+        if (!bytes || !loadPngIndices(bytes->data(), bytes->size(), decoded.indices, decoded.w, decoded.h)) decoded = {};
+        image = images.emplace(resolved, std::move(decoded)).first;
+    }
+    if (image->second.indices.empty()) return 0;
+    std::array<uint32_t, 256> clut{};
+    auto* entries = (gmTableObject*)GM_MOBJECT(machine, entriesVar.m_value.m_ref);
+    for (int i = 0; i < 256; ++i) {
+        const gmVariable entry = entries->Get(i);
+        if (entry.m_type == GM_INT) clut[(size_t)i] = (uint32_t)entry.m_value.m_int;
+    }
+    const auto key = std::make_pair(resolved, clut);
+    auto cached = textures.find(key);
+    if (cached == textures.end()) {
+        std::vector<uint8_t> rgba(image->second.indices.size() * 4);
+        for (size_t i = 0; i < image->second.indices.size(); ++i) {
+            const uint32_t colour = clut[image->second.indices[i]];
+            for (int c = 0; c < 4; ++c) rgba[i * 4 + c] = (uint8_t)(colour >> (8 * c));
+        }
+        const int handle = g_draw->upload(rgba.data(), image->second.w, image->second.h);
+        if (handle <= 0) return 0;
+        cached = textures.emplace(key, handle).first;
+    }
+    return cached->second;
+}
+
+// Palette entries are commonly filled after setTextureSubImg, so resolve them per draw.
+int subImgTexture(gmMachine* machine, gmTableObject* list, int handle) {
+    const auto& state = listOf(list);
+    if (handle <= 0 || handle != state.paletteSource) return handle;
+    const gmVariable texture = list->Get(machine, "_hostSubImgTexture");
+    const gmVariable palette = list->Get(machine, "_hostSubImgPalette");
+    if (texture.m_type == GM_TABLE && palette.m_type == GM_TABLE) {
+        const int clut = clutPaletteTexture(machine, (gmTableObject*)GM_MOBJECT(machine, texture.m_value.m_ref),
+                                            (gmTableObject*)GM_MOBJECT(machine, palette.m_value.m_ref));
+        if (clut > 0) return clut;
+    }
+    return state.paletteTexture > 0 ? state.paletteTexture : handle;
+}
+
 int GM_CDECL gm_dlSetTextureSubImg(gmThread* a_thread) {
     auto* self = thisTable(a_thread);
     if (!self) return GM_OK;
+    gmMachine* machine = a_thread->GetMachine();
     auto& state = listOf(self);
     state.paletteSource = state.paletteTexture = 0;
     auto* texture = a_thread->ParamTable(0);
-    const int handle = generatedPaletteTexture(a_thread->GetMachine(), texture, a_thread->ParamTable(1));
-    if (handle <= 0) return GM_OK;
-    state.paletteSource = (int)fieldFloat(texture, a_thread->GetMachine(), "handle", 0);
-    state.paletteTexture = handle;
+    auto* palette = a_thread->ParamTable(1);
+    self->Set(machine, "_hostSubImgTexture", texture ? gmVariable(texture) : gmVariable::s_null);
+    self->Set(machine, "_hostSubImgPalette", palette ? gmVariable(palette) : gmVariable::s_null);
+    if (!texture || !palette) return GM_OK;
+    state.paletteSource = (int)fieldFloat(texture, machine, "handle", 0);
+    state.paletteTexture = std::max(0, generatedPaletteTexture(machine, texture, palette));
     return GM_OK;
 }
 
@@ -17060,8 +17204,7 @@ int GM_CDECL gm_dlDrawTexture(gmThread* a_thread) {
         }
     }
     if (wantedTex && handle <= 0) return GM_OK;
-    const auto& state = listOf(self);
-    if (handle == state.paletteSource && state.paletteTexture > 0) handle = state.paletteTexture;
+    handle = subImgTexture(machine, self, handle);
     float xy[8];
     if (nums.size() >= 8) {
         for (int i = 0; i < 8; ++i) xy[i] = nums[(size_t)i];
@@ -17648,6 +17791,7 @@ int GM_CDECL gm_setGeneratedPaletteColour(gmThread* a_thread) {
         auto* table = a_thread->ParamTable(0);
         if (hostAnimFromTable(table, a_thread->GetMachine())) applyAnimationScheme(a_thread, 0, 1, 2);
         else {
+            table->Set(a_thread->GetMachine(), "_hostPaletteEntries", gmVariable::s_null);
             table->Set(a_thread->GetMachine(), "_hostPaletteFill", a_thread->Param(1));
             table->Set(a_thread->GetMachine(), "_hostPaletteOutline", a_thread->Param(2));
         }
@@ -17829,7 +17973,7 @@ void ensureVideoLibrary(gmMachine& machine) {
     bindVideoFn("createDynamicDrawList", gm_createDrawList);
     bindVideoFn("loadAnimation", gm_loadAnimation);
     bindVideoFn("beginShape", gm_videoBeginShape);
-    bindVideoFn("createPalette", gm_stubTable);
+    bindVideoFn("createPalette", gm_videoCreatePalette);
     bindVideoFn("getScreenViewScale", gm_getScreenViewScale);
     bindVideoFn("setScreenViewScale", gm_setScreenViewScale);
     bindVideoFn("flushStaticSurface", gm_flushStaticSurface);
@@ -22744,7 +22888,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         std::vector<gmVariable> out;
         for (const gmVariable value : enabled) {
             auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-            const gmVariable primary = activeSet.contains(entity) ? gmVariable() : entity->Get(&machine, "mainpb");
+            const gmVariable primary = activeSet.contains(entity) ? gmVariable::s_null : entity->Get(&machine, "mainpb");
             if (activeSet.contains(entity) ||
                 (primary.m_type == GM_TABLE && bodies.contains((gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref))))
                 out.push_back(value);
@@ -28098,7 +28242,7 @@ int runHostSelfTests(const char* only) {
             const gmVariable seenVar = mainTable->Get(&machine, "seen");
             auto* seen = seenVar.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, seenVar.m_value.m_ref) : nullptr;
             auto seenCount = [&](const char* name) {
-                const gmVariable count = seen ? seen->Get(gmVariable(keyOf(&machine, name))) : gmVariable();
+                const gmVariable count = seen ? seen->Get(gmVariable(keyOf(&machine, name))) : gmVariable::s_null;
                 return count.m_type == GM_INT ? count.m_value.m_int : 0;
             };
             check(fieldFloat(mainTable, &machine, "keys", -1) == 4 && seenCount("JOYSTICK0_CROSS") == 2 &&
@@ -33344,7 +33488,7 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("unloadAnimation", gm_moduleUnloadAnimation, "AnimationModule");
     machine.RegisterLibraryFunction("unloadAll", gm_moduleUnloadAllAnimations, "AnimationModule");
     machine.RegisterLibraryFunction("beginShape", gm_videoBeginShape, "Video");
-    machine.RegisterLibraryFunction("createPalette", gm_stubTable, "Video");
+    machine.RegisterLibraryFunction("createPalette", gm_videoCreatePalette, "Video");
     registerInputKeys(machine);
     machine.RegisterLibraryFunction("COLOURSCHEME_SetColour", gm_schemeSetColour);
     machine.RegisterLibraryFunction("COLOURSCHEME_GetColour", gm_schemeGetColour);

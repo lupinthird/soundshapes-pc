@@ -615,6 +615,19 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      touched-body scale as touch/walk size; integer division made vic3's first
      slime body vanish (zero height) when landed on. The `vic3-slime` fixture
      lands on UID 12088 and requires both scales to be at least 0.5.
+   - `Video.createPalette` (0x4bbc4) is a zeroed 256-entry RGBA `PaletteImg`.
+     `setPaletteColour` (0x31b254) writes byte channels and `setGeneratedPalette`
+     (0x31b320 -> 0x47498) writes the 16-entry fill/outline ramp. Draw-list
+     `setTextureSubImg` resolves these explicit entries against the indexed
+     PNG's own pixel indices at draw time, because scripts fill the palette after
+     selecting it. The former empty-table stub made every editor colour-scheme
+     thumbnail show raw `schemeTest.png`. Palettes filled only by
+     `COLOURSCHEME_SetGeneratedPaletteColour` keep the generated-PNG path; the
+     most recent write kind wins. The `editor-palette` fixture draws three real
+     scheme cells and requires three distinct non-raw textures. It also requires
+     CLUT entries 0..8 (all indices `schemeTest.png` uses) to equal each
+     scheme's own `colours.dat` values. Every scheme defines all 13 cell colour
+     names; near-black `ground_noClimb_fill` values are authored, not missing.
    - Text icon tokens resolve against the ELF's FontSpecialChars names
      (U+2510..U+2523, table 0x41f81c via 0x44540): CROSS..TRIANGLE, L1/R1/L2/R2,
      LS/RS/RSX/RSY, START, SELECT, LSX/LSY, DPAD, CASSETTE, SKULL/SKULL_EMPTY.
