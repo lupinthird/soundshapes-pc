@@ -304,6 +304,8 @@ entries apply to indexed PNG pixel indices when the texture is drawn, not when
 name-based `COLOURSCHEME_SetGeneratedPaletteColour` palettes (vines, flowers) still work.
 Text `{NAME}` icons use the ELF FontSpecialChars name list, including digit names
 such as `L1`/`R1`; other braced text such as `{TM}` must remain literal.
+`FILE_IsExists` tries `"PS3_" + path` before the literal path, like the ELF and
+texture loading; DLC toolbox icons exist only under `PS3_Platformer/`.
 Textured shapes must preserve triangle/strip/fan/quad topology, UVs and vertex
 depth. Retail explicit UVs are bottom-origin (v=0 is the image's bottom row), so
 every textured shape flips V into the host's top-down textures: animation meshes,
