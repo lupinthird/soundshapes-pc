@@ -4,9 +4,11 @@
 #include <string>
 #include <vector>
 
-// One decoded frame from a .fsa / .bci pair. Pixels are RGBA8.
-// `index` is one byte per pixel for palette art: each nibble is a 0–15
-// palette entry (they match on solid pixels and differ on antialiased edges).
+// One decoded frame from a .fsa container (see docs/formats/fsa-bci.md).
+// For BCI art, `index` holds the stored row-major bytes, width × height. Each
+// byte packs two horizontal pixels (low nibble left), each a 0–15 palette role,
+// so the drawn image is 2·width pixels wide. `rgba` is a width × height CPU
+// preview that averages each nibble pair; PNG frames have no `index`.
 struct FsaFrame {
     std::string name;
     int width = 0;
@@ -28,12 +30,10 @@ void indexedDefaultPalette(uint8_t pal[16][4]);
 
 void indexedColourPalette(uint8_t pal[16][4], const uint8_t fill[3], const uint8_t outline[3]);
 
-// Expands nibble pairs in `index` through `pal` into RGBA8.
+// Previews nibble pairs in `index` through `pal` as one averaged RGBA8 pixel.
 void applyIndexedPalette(std::vector<uint8_t>& rgba, const std::vector<uint8_t>& index, int w, int h,
                          const uint8_t pal[16][4]);
 
-// Parses the animation container. Compressed BCI frames are run-length
-// encoded indexed images, stored down each column and a quarter turn
-// counter-clockwise from the art. They are turned clockwise and mirrored
-// across X into row-major RGBA.
+// Parses the animation container. BCI frames are raw or run-length encoded
+// 4-bit indexed images; embedded PNG frames are decoded to RGBA.
 FsaFile parseFsa(const uint8_t* data, size_t size);

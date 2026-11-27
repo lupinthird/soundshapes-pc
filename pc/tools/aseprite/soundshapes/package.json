@@ -1,0 +1,16 @@
+{
+  "name": "soundshapes-assets",
+  "displayName": "Sound Shapes Assets",
+  "description": "Import and edit Sound Shapes BCI/FSA animation frames in Aseprite",
+  "version": "0.2.0",
+  "author": {
+    "name": "Sound Shapes PC Host contributors"
+  },
+  "publisher": "soundshapes",
+  "categories": ["Scripts"],
+  "contributes": {
+    "scripts": [
+      { "path": "./plugin.lua" }
+    ]
+  }
+}

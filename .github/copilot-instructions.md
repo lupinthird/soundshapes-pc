@@ -323,6 +323,10 @@ Inflate that remaining stream in `Vfs::readText`, preserving already-decoded
 text and binary `read` behavior. The menu checks all 30 affected archive
 payloads and parses actual Beck/Colin entity tables; native `saves` tests cover
 compressed JSON/XML, large expansion, plain text, corruption and missing loads.
+GM XML loading must type keys and values like retail TinyXML `sscanf`: `%d`
+keys are ints (advancing the auto-index), values are int when `%d` equals `%lf`,
+else float, else string. `Mixer.gm` skips non-int channel keys, so string keys
+silently drop all `mixer.dat` volume/pan/gate data.
 The installed archive has no `carDLC_tutorial` data; decompression cannot supply
 absent DLC. Its original error popup now opens. The reported attachment/progress
 table errors are gone, but failed-load
@@ -554,7 +558,11 @@ against PS3 behavior and address them on the PC side without changing scripts.
   not the editor JSON or XML alone. `TutorialMessage.noteText`, localization,
   and platform-token expansion provide in-level copy; loading tooltips and
   baked `TutorialGraphics` art are distinct paths and must not replace it.
-- Animation format notes are in `pc/docs/fsa-bci.md`; consult `fsa.cpp` for
-  current decoding behavior, since the notes describe an earlier fallback
-  for compressed frames. Preserve palette indices as well as decoded RGBA
-  so runtime colour schemes can recolour animation frames.
+- Asset format specs and modding tools are indexed in
+  `pc/docs/formats/README.md`. Build `ss_assets` with `make -C pc ss_assets`;
+  its CLI handles FSA/BCI, palettes, WAV/VAG, levels, PSARC, and PC-only
+  instrument overlays. The Aseprite extension is in
+  `pc/tools/aseprite/soundshapes/`; its square-pixel indexed sprites unpack
+  each BCI byte into separate low/high nibble palette-role pixels and repack
+  them on export. Preserve palette indices as well as decoded RGBA so runtime
+  schemes can recolour animation frames.

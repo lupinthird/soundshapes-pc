@@ -3361,16 +3361,15 @@ bool readTag(XmlP& p, std::string& name, std::unordered_map<std::string, std::st
     return !name.empty();
 }
 
+// Retail typing follows TinyXML's sscanf-based QueryIntAttribute/QueryDoubleAttribute:
+// an int when "%d" parses and agrees with the float value, otherwise a float, otherwise a string.
 gmVariable xmlToken(gmMachine* machine, const std::string& text) {
-    if (text.empty()) return gmVariable(machine->AllocStringObject(""));
-    char* end = nullptr;
-    if (text.find('.') != std::string::npos || text.find('e') != std::string::npos || text.find('E') != std::string::npos) {
-        const float number = std::strtof(text.c_str(), &end);
-        if (end && *end == 0) return gmVariable(number);
-    } else {
-        const long number = std::strtol(text.c_str(), &end, 10);
-        if (end && *end == 0 && end != text.c_str()) return gmVariable((int)number);
-    }
+    int integer = 0;
+    double real = 0;
+    const bool isInt = std::sscanf(text.c_str(), "%d", &integer) == 1;
+    const bool isReal = std::sscanf(text.c_str(), "%lf", &real) == 1;
+    if (isInt && (!isReal || (double)integer == (double)(float)real)) return gmVariable(integer);
+    if (isReal) return gmVariable((float)real);
     return gmVariable(machine->AllocStringObject(text.c_str()));
 }
 
@@ -3412,8 +3411,17 @@ gmTableObject* parseXmlChildren(gmMachine* machine, XmlP& p) {
             bool close = false, alone = false;
             readTag(p, endName, ignored, close, alone);
         }
-        if (attr.count("key")) table->Set(machine, attr["key"].c_str(), child);
-        else table->Set(machine, next++, child);
+        const auto key = attr.find("key");
+        int index = 0;
+        if (key == attr.end()) {
+            table->Set(machine, next++, child);
+        } else if (std::sscanf(key->second.c_str(), "%d", &index) == 1) {
+            // Numeric keys are integers (mixer channels rely on this) and advance the implicit index.
+            table->Set(machine, index, child);
+            if (next <= index) next = index + 1;
+        } else {
+            table->Set(machine, key->second.c_str(), child);
+        }
     }
     return table;
 }
@@ -24650,6 +24658,13 @@ int runHostSelfTests(const char* only) {
         writeFixture("level.json.z", compressedJson);
         writeFixture("decoded.json.z", levelJson);
         writeFixture("level.xml.z", compressed(levelXml));
+        writeFixture("mixer.xml", std::string(
+            "<tableElement key=\"Platformer_EntityPacks_Fixture\">\n"
+            "    <tableElement key=\"99\"><element key=\"minVol\" value=\"0.325000\"/></tableElement>\n"
+            "    <tableElement key=\"0\"><element key=\"gateSteps\" value=\"3.133333\"/>"
+            "<element key=\"maxVol\" value=\"1.000000\"/><element key=\"name\" value=\"bass\"/></tableElement>\n"
+            "</tableElement>\n"
+            "<tableElement key=\"list\"><element key=\"4\" value=\"a\"/><element value=\"b\"/></tableElement>\n"));
         writeFixture("corrupt.json.z", std::vector<uint8_t>{0x78, 0x9c, 1, 2});
         writeFixture("invalid.json", std::string("not json"));
         check(fixtureVfs.readText("level.json.z") == levelJson &&
@@ -24805,6 +24820,13 @@ int runHostSelfTests(const char* only) {
             assert(level.bpm==120 && level.entities[0].uid==17);
             local xml=GameMonkeyScript.loadTableFromCompressedXMLFile("level.xml.z");
             assert(xml.bpm==120);
+            local mixer=GameMonkeyScript.loadTableFromCompressedXMLFile("mixer.xml");
+            local channels=mixer.Platformer_EntityPacks_Fixture;
+            assert(typeName(channels[0])=="table" && typeName(channels[99])=="table" && !?channels["0"]);
+            assert(typeName(channels[0].gateSteps)=="float" && channels[0].gateSteps>3.13 && channels[0].gateSteps<3.14);
+            assert(typeName(channels[0].maxVol)=="int" && channels[0].maxVol==1 && channels[0].name=="bass");
+            assert(channels[99].minVol>0.32 && channels[99].minVol<0.33);
+            assert(mixer.list[4]=="a" && mixer.list[5]=="b");
         )")) return 1;
         const int loadErrors = machine.ExecuteString(R"(
             global missingJson=GameMonkeyScript.loadTableFromCompressedJsonFile("missing.json.z");
@@ -24819,7 +24841,7 @@ int runHostSelfTests(const char* only) {
               machine.GetGlobals()->Get(&machine, "invalidJson").m_type == GM_NULL,
               "failed JSON/XML loads return null so retail loading can fall back or show its error popup");
         g_vfs = previousVfs;
-        for (const char* name : {"level.json", "level.json.z", "decoded.json.z", "level.xml.z",
+        for (const char* name : {"level.json", "level.json.z", "decoded.json.z", "level.xml.z", "mixer.xml",
                                  "corrupt.json.z", "invalid.json"})
             std::filesystem::remove(std::filesystem::path(directory) / name);
         std::filesystem::remove(g_saveDirectory / "save.json");
