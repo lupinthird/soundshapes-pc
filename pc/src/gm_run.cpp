@@ -16018,10 +16018,11 @@ bool iconTokenAt(const std::string& text, size_t i, std::string& name, size_t& e
     const size_t close = text.find('}', i + 1);
     if (close == std::string::npos || close - i > 16) return false;
     name = text.substr(i + 1, close - i - 1);
-    if (name.empty()) return false;
-    for (char c : name)
-        if (c < 'A' || (c > 'Z' && c < 'a') || c > 'z') return false;
-    if (iconTexture(name) <= 0) return false;
+    // FontSpecialChars names for U+2510..U+2523 (ELF 0x44540, table 0x41f81c).
+    static const std::unordered_set<std::string> names = {
+        "CROSS", "CIRCLE", "SQUARE", "TRIANGLE", "L1", "R1", "L2", "R2", "LS", "RS",
+        "RSX", "RSY", "START", "SELECT", "LSX", "LSY", "DPAD", "CASSETTE", "SKULL", "SKULL_EMPTY"};
+    if (!names.contains(name) || iconTexture(name) <= 0) return false;
     end = close + 1;
     return true;
 }

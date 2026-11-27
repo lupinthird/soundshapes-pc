@@ -615,6 +615,12 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      touched-body scale as touch/walk size; integer division made vic3's first
      slime body vanish (zero height) when landed on. The `vic3-slime` fixture
      lands on UID 12088 and requires both scales to be at least 0.5.
+   - Text icon tokens resolve against the ELF's FontSpecialChars names
+     (U+2510..U+2523, table 0x41f81c via 0x44540): CROSS..TRIANGLE, L1/R1/L2/R2,
+     LS/RS/RSX/RSY, START, SELECT, LSX/LSY, DPAD, CASSETTE, SKULL/SKULL_EMPTY.
+     The former letters-only filter printed `{L1}`/`{R1}` literally on track
+     selection and edit prompts. Non-icon braces such as `{TM}` stay text; the
+     `title` fixture checks both.
    - `Physics.setNumFramesToIgnoreCollisions`/`getNumFramesToIgnoreCollisions`
      access the signed counter at physics+92 (0x8b860/0x8b8bc,
      0x36f34/0x36f3c). The unchecked setter copies the argument's raw 32-bit
