@@ -11940,6 +11940,42 @@ int GM_CDECL gm_physicsSetCollidable(gmThread* thread) { return setPhysicsBodyFi
 
 int GM_CDECL gm_entityNop(gmThread*) { return GM_OK; }
 
+// Some retail test notes (BeckTouchPeople/HillsKick, DrumSquarePercussion) call an
+// obsolete createCircleNoteGraphic that no shipped script or engine build defines.
+// Fall back to BaseNotePlant's default explosion graphic so their draw/update work.
+int GM_CDECL gm_noteCreateCircleGraphic(gmThread* thread) {
+    auto* machine = thread->GetMachine();
+    const gmVariable self = *thread->GetThis();
+    if (self.m_type != GM_TABLE) {
+        thread->PushNull();
+        return GM_OK;
+    }
+    const float cell = fieldFloat(machine->GetGlobals(), machine, "SW", 0.61f) * 2.0f * 2.0f;
+    const float rows[][5] = {
+        {70.0f, 100.0f, 100.0f, 0.0f, 0.0f},
+        {70.0f, 100.0f, 70.0f, cell * 3.0f, 0.3f},
+        {110.0f, 100.0f, 100.0f, cell * 4.0f, 0.0f},
+        {110.0f, 100.0f, 100.0f, cell * 4.0f, 0.0f},
+        {70.0f, 130.0f, 80.0f, cell * 6.0f, 0.8f},
+        {70.0f, 130.0f, 80.0f, cell * 6.0f, 0.8f},
+    };
+    const int counts[] = {3, 5, 4, 4, 5, 5};
+    auto* asd = machine->AllocTableObject();
+    gmVariable args[2];
+    args[0].Nullify();
+    args[1] = gmVariable(asd);
+    for (int row = 0; row < 6; ++row) {
+        auto* entry = machine->AllocTableObject();
+        for (int column = 0; column < counts[row]; ++column) entry->Set(machine, column, gmVariable(rows[row][column]));
+        asd->Set(machine, row, gmVariable(entry));
+    }
+    gmVariable result;
+    result.Nullify();
+    if (failed(callMethod(*machine, self, "createCoryExplosionGraphic", args, 2, &result))) return GM_EXCEPTION;
+    thread->Push(result);
+    return GM_OK;
+}
+
 // Callback dispatch resolves the current table entry on every invocation.
 int GM_CDECL gm_refreshFunctionCache(gmThread*) { return GM_OK; }
 
@@ -14287,6 +14323,7 @@ void installEntityBehaviorMethods(gmMachine* machine, gmTableObject* behavior) {
     installMethod(machine, behavior, "set_getAudibilityPerc_neverOnScreen", gm_audibilityNeverOnScreen);
     installMethod(machine, behavior, "forceAudibilityRecalc", gm_entityNop);
     installMethod(machine, behavior, "isGetting", gm_noteIsGetting);
+    installMethod(machine, behavior, "createCircleNoteGraphic", gm_noteCreateCircleGraphic);
     installMethod(machine, behavior, "recordScreenExtents", gm_recordScreenExtents);
     installMethod(machine, behavior, "initializeScreenExtents", gm_initScreenExtents);
     installMethod(machine, behavior, "getTypeName", gm_entityInstanceGetTypeName);
@@ -28028,6 +28065,20 @@ int runHostSelfTests(const char* only) {
             aliasShell.fakeConfigure();
             assert(aliasBehavior.configured==1);
         )")) return 1;
+        installEntityBehaviorMethods(&machine, root("circleNote"));
+        check(script(R"(
+            global SW = 0.5;
+            circleNote.createCoryExplosionGraphic=function(fn,asdTable) {
+                return { parent=this, fn=fn, asdTable=asdTable, draw=function(drawList) {} };
+            };
+            circleNote.createNoteGraphic=function() {
+                return this.createCircleNoteGraphic(SW*2, 1, SW, 0.3, 1.01, 931.0, 0, 1, 2, 1);
+            };
+            local graphic=circleNote.createNoteGraphic();
+            assert(?graphic && graphic.parent==circleNote && !?graphic.fn && ?graphic.draw);
+            assert(tableCount(graphic.asdTable)==6 && tableCount(graphic.asdTable[0])==3);
+            assert(graphic.asdTable[1][3]==6.0 && graphic.asdTable[1][4]==0.3 && graphic.asdTable[5][3]==12.0);
+        )"), "obsolete createCircleNoteGraphic notes receive BaseNotePlant's default graphic");
         machine.RegisterLibraryFunction("startNewProcessList", gm_startNewProcessList, "GameSystem");
         machine.RegisterLibraryFunction("getProcess", gm_getProcess, "GameSystem");
         machine.RegisterLibraryFunction("setAsPauseProcess", gm_setAsPauseProcess, "GameSystem");

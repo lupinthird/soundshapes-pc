@@ -208,6 +208,20 @@ Observed by the user; outstanding confirmations are noted below:
   `onEntityCollide`. They now dispatch once on overlap entry to both entities.
   The `doorsensor` fixture drops spawned crate 9819 into sensor 9812 and
   requires the claim and SensoredDoor 9811 opening, with no exceptions.
+- `touchPeopleTest` threw `getdot failed` every frame at
+  `BaseNotePlant.gm:822` (`update`) and `:921` (`draw`) once its
+  `BeckTouchPeople_HillsKick` notes (x 1-31 and 274-377, away from the spawn
+  at x 196) became active. `HillsKick` and `DrumSquarePercussion` call
+  `this.createCircleNoteGraphic(...)`, which no script in the base or patch
+  archive defines and the EBOOT does not name, so `graphic` stayed null. The
+  retail `Deadmau5Test` variants comment that call out in favour of
+  `createCoryExplosionGraphic`. Fixed: the host installs a native
+  `createCircleNoteGraphic` fallback on entity behaviors, unless a script
+  defines one. It returns the plant's own `createCoryExplosionGraphic` with
+  `BaseNotePlant`'s default ADSR table. Its circle parameters are ignored because
+  their semantics are unknown. With the spawn moved beside the notes, 200 frames
+  went from 1,143 exceptions to none. The `processes` self-test covers the
+  fallback.
 
 ## Verified engine parameters
 
