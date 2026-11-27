@@ -108,6 +108,18 @@ idle survival, sticky movement out of a checkpoint and a subsequent screen chang
 Craig plants and elevators additionally need their own persistent `onEntityTouch`
 callbacks: contact can move from an edit/door sensor onto another solid shape
 without ending the entity overlap. Preserve the plant script's pulse debounce.
+Scripted carrier contacts follow Box2D begin/persist semantics: dispatch Collide
+when an overlap begins (even if PreSolve disabled it) and Touch while it persists.
+Replaying Collide makes vic4_master's launcher bullets explode on their own mount
+once the no-collide tolerance expires. Grounds with no `mainpb` must still expose
+their `PhysicsData` body's real fixture so PreSolve/`disableContact` apply. Remove
+approach overlap fully; correct pre-existing overlap only at the Box2D position
+solver rate (ELF 0x15c2a8). The `vic4-launcher` contract fixture covers this.
+`disableContact` sets the native contact's sensor bit, which persists across
+steps (no further PreSolve) until the fixtures' fat AABBs separate, a fixture is
+removed or its sensor state changes. Do not re-enable disabled pairs every step:
+cannon 2910 on vic4_master screen (2,11) then explodes on its mount circles
+(`vic4-cannons` fixture).
 Exact shape queries must respect both bodies' collision category/mask filters:
 the guitar enemy's ground-only feelers must never deliver player touches.
 An empty physical query must stay empty, not regain a hit through coarse anchor

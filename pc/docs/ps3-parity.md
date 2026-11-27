@@ -220,6 +220,7 @@ Observed by the user; outstanding confirmations are noted below:
 | Physics tick | 0x36d00 → `b2World::Step(0.01 s, velIters 2, posIters 2)` once per 16.667 ms tick | — | record only |
 | Gravity | `b2World` built at 0x35848 with gravity (0,0), doSleep = 1; scripts apply gravity | no blanket host gravity | match |
 | Box2D tolerances | linearSlop 0.005, angularSlop 2° (0.0349), Baumgarte 0.2 | — | record only |
+| Contact position solver | 0x15c2a8: `C = clamp(0.2 × (separation + 0.005), -20, 0)`; maxLinearCorrection is effectively 20 in this build | scripted carriers remove approach overlap fully and correct pre-existing overlap by `(pen − 0.005)(1 − 0.8²)` once per tick | partial |
 | Joint enum | REVOLUTE = 1, DISTANCE = 3 | same | match |
 | GM debug mode | host calls `SetDebugMode(true)` | | performance candidate (see tier 2) |
 
@@ -646,8 +647,15 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      `EntityBase.gm` passes a shape ID; retain this native quirk.
      Host solvers dispatch both entities' `onEntityCollidePreSolve` callbacks
      before response, following the callback registration/dispatch at
-     0x5d0f8–0x5d108/0x5d4f0. Fixture-pair flags reset each physics step;
-     internal substeps do not repeat an already processed pair. Disabling one
+     0x5d0f8–0x5d108/0x5d4f0. The bit `disableContact` sets is Box2D
+     2.1.0's contact sensor flag: `b2Contact::Update` (0x15af88) clears only
+     the per-step flag and skips PreSolve while bit 0 is set, and only
+     `b2Fixture::SetSensor` (0x1572e8) recomputes it. A disabled pair
+     therefore stays non-solid, without further PreSolve calls, until its
+     fixtures' fat AABBs (0.1 extension) stop overlapping, either fixture is
+     removed or changes sensor state; Begin/End events still fire. Pre-solve
+     flags reset each physics step, and internal substeps do not repeat an
+     already processed pair. Disabling one
      compound contact leaves the other contacts active, and live geometry
      queries remain independent of solver suppression. Player support,
      platform carry, jointed and force-driven response honor these flags;
@@ -658,6 +666,20 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      Focused physics contracts exercise pass-through versus solid response,
      reverse callbacks, compound selection, the ID/index distinction, repeated
      and stationary contact, sensor/mask exclusion and body removal plus GC.
+     Scripted carriers (bodies whose scripts set velocity each tick, such as
+     vic4_master's FlareBuddyBullet) dispatch `onEntityCollide` only when an
+     overlap begins and `onEntityTouch` while it persists, so a contact disabled
+     during `ENTITYBASE_InstallNoCollideUntilPassOwner`'s tolerance is not
+     replayed as a new impact afterwards. Grounds that keep their only body in
+     `PhysicsData` (no `mainpb`, e.g. GroundResizeNoRotate) still expose that
+     body's fixture, so PreSolve and `disableContact` apply to them. The
+     `vic4-launcher` fixture requires launched bullets to pass their mount and
+     travel along their line before a real impact reclaims them. Persistent
+     disabling matters on screen (2,11): cannon 2910's bullets spawn across
+     three mount circles, and per-step re-enabling let position correction push
+     them out of one circle and back into another after the tolerance expired.
+     The `vic4-cannons` fixture requires all four cannons' bullets to travel
+     at least ten units before reclaim.
      Native persistent-contact ordering and lifecycle are still not reproduced:
      stationary pairs absent from a motion solver are checked during the final
      contact/island pass, rather than Box2D's pre-solve phase.
