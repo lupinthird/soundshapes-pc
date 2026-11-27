@@ -12490,6 +12490,17 @@ void setContactPairFlag(gmMachine* machine, const char* key, int a, int b) {
     contactPairRow(machine, key, std::min(a, b), true)->Set(machine, std::max(a, b), gmVariable(1));
 }
 
+void clearContactPairsFor(gmMachine* machine, const char* key, int id) {
+    const gmVariable value = machine->GetGlobals()->Get(machine, key);
+    if (id < 0 || value.m_type != GM_TABLE) return;
+    auto* pairs = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+    pairs->Set(machine, id, gmVariable(GM_NULL, 0));
+    gmTableIterator iterator;
+    for (gmTableNode* node = pairs->GetFirst(iterator); node; node = pairs->GetNext(iterator))
+        if (node->m_value.m_type == GM_TABLE)
+            ((gmTableObject*)GM_MOBJECT(machine, node->m_value.m_value.m_ref))->Set(machine, id, gmVariable(GM_NULL, 0));
+}
+
 int physicsIgnoreFrames(gmMachine& machine) {
     const gmVariable value = machine.GetGlobals()->Get(&machine, "__ss_physicsIgnoreFrames");
     return value.m_type == GM_INT ? value.m_value.m_int : 0;
@@ -14851,6 +14862,10 @@ int GM_CDECL gm_shapeAddEdges(gmThread* a_thread) {
 }
 
 void setShapeSensor(gmMachine* machine, gmTableObject* self, int flag) {
+    // Native b2Fixture::SetSensor recomputes each contact's sensor bit, which
+    // is also the bit SHAPECOLLISIONINFO.disableContact sets (ELF 0x1572e8).
+    if ((fieldFloat(self, machine, "sensor", 0) != 0) != (flag != 0))
+        clearContactPairsFor(machine, "__ss_disabledContacts", fieldShapeID(self, machine, "_hostShapeID"));
     self->Set(machine, "sensor", gmVariable(flag));
     const gmVariable owner = self->Get(machine, "_hostBody");
     if (owner.m_type == GM_TABLE) {
@@ -20359,6 +20374,21 @@ bool groundGeometryUncached(gmMachine& machine, gmTableObject* entity, HostGroun
         const gmVariable primary = entity->Get(&machine, surfaceBodyKey(entity, &machine));
         if (primary.m_type == GM_TABLE)
             ground.polygonBody = (gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref);
+        // Grounds without `mainpb` (e.g. GroundBase bodies kept only in PhysicsData)
+        // still own a real fixture; contact identity, filters and PreSolve need it.
+        const gmVariable physics = ground.polygonBody ? gmVariable(GM_NULL, 0) : entity->Get(&machine, "PhysicsData");
+        if (physics.m_type == GM_TABLE) {
+            auto* bodies = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
+            for (int i = 0; i < bodies->Count() && !ground.polygonBody; ++i) {
+                const gmVariable value = bodies->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* body = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                if (fieldFloat(body, &machine, "_hostRetired", 0) != 0) continue;
+                const auto shapes = bodyFilterShapes(&machine, body);
+                if (std::any_of(shapes.begin(), shapes.end(), [](const HostShape& s) { return s.fixture && !s.sensor; }))
+                    ground.polygonBody = body;
+            }
+        }
         setHangability(true);
         return finish();
     }
@@ -21226,6 +21256,67 @@ bool playerHasScriptedWalk(gmMachine& machine, gmTableObject* player) {
 
 enum class HostContactEvent { Touch, Collide, Separate, CheckDeath };
 
+bool registeredShapeFatBounds(gmMachine& machine, gmTableObject* registry, int id,
+                              float& minX, float& minY, float& maxX, float& maxY) {
+    const gmVariable fixture = registry->Get(id);
+    if (fixture.m_type != GM_TABLE) return false;
+    const gmVariable owner = ((gmTableObject*)GM_MOBJECT(&machine, fixture.m_value.m_ref))->Get(&machine, "_hostBody");
+    if (owner.m_type != GM_TABLE) return false;
+    std::vector<HostShape> shapes;
+    bodyShapes(&machine, (gmTableObject*)GM_MOBJECT(&machine, owner.m_value.m_ref), shapes, true);
+    for (const auto& shape : shapes) {
+        if (shape.id != id || shape.fixture != GM_MOBJECT(&machine, fixture.m_value.m_ref)) continue;
+        if (shape.polygon.empty()) {
+            minX = shape.x - shape.radius; maxX = shape.x + shape.radius;
+            minY = shape.y - shape.radius; maxY = shape.y + shape.radius;
+        } else {
+            minX = maxX = shape.polygon.front().first;
+            minY = maxY = shape.polygon.front().second;
+            for (const auto& [x, y] : shape.polygon) {
+                minX = std::min(minX, x); maxX = std::max(maxX, x);
+                minY = std::min(minY, y); maxY = std::max(maxY, y);
+            }
+        }
+        // b2_aabbExtension: the broad-phase proxy keeps the contact alive.
+        constexpr float extension = 0.1f;
+        minX -= extension; minY -= extension; maxX += extension; maxY += extension;
+        return true;
+    }
+    return false;
+}
+
+// SHAPECOLLISIONINFO.disableContact sets Box2D 2.1.0's contact sensor bit
+// (ELF 0x2d7fc). b2Contact::Update (0x15af88) clears only the per-step flag,
+// so the pair stays non-solid until the contact is destroyed: when the fixtures'
+// fat AABBs stop overlapping, a fixture is removed or its sensor state changes.
+void pruneDisabledContacts(gmMachine& machine) {
+    const gmVariable value = machine.GetGlobals()->Get(&machine, "__ss_disabledContacts");
+    if (value.m_type != GM_TABLE) return;
+    const gmVariable registered = machine.GetGlobals()->Get(&machine, "__ss_shapesByID");
+    auto* pairs = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+    std::vector<std::pair<int, int>> live;
+    gmTableIterator rows;
+    for (gmTableNode* row = pairs->GetFirst(rows); row; row = pairs->GetNext(rows)) {
+        if (row->m_key.m_type != GM_INT || row->m_value.m_type != GM_TABLE) continue;
+        auto* others = (gmTableObject*)GM_MOBJECT(&machine, row->m_value.m_value.m_ref);
+        gmTableIterator columns;
+        for (gmTableNode* column = others->GetFirst(columns); column; column = others->GetNext(columns))
+            if (column->m_key.m_type == GM_INT && column->m_value.m_type == GM_INT && column->m_value.m_value.m_int)
+                live.emplace_back(row->m_key.m_value.m_int, column->m_key.m_value.m_int);
+    }
+    std::erase_if(live, [&](const std::pair<int, int>& pair) {
+        if (registered.m_type != GM_TABLE) return true;
+        auto* registry = (gmTableObject*)GM_MOBJECT(&machine, registered.m_value.m_ref);
+        float aMinX, aMinY, aMaxX, aMaxY, bMinX, bMinY, bMaxX, bMaxY;
+        if (!registeredShapeFatBounds(machine, registry, pair.first, aMinX, aMinY, aMaxX, aMaxY) ||
+            !registeredShapeFatBounds(machine, registry, pair.second, bMinX, bMinY, bMaxX, bMaxY))
+            return true;
+        return aMaxX < bMinX || bMaxX < aMinX || aMaxY < bMinY || bMaxY < aMinY;
+    });
+    machine.GetGlobals()->Set(&machine, "__ss_disabledContacts", gmVariable(GM_NULL, 0));
+    for (const auto& [a, b] : live) setContactPairFlag(&machine, "__ss_disabledContacts", a, b);
+}
+
 class HostContactEvents {
 public:
     explicit HostContactEvents(gmMachine& machine) : machine(machine), roots(machine.AllocTableObject()) {
@@ -21241,7 +21332,7 @@ public:
     void beginStep() {
         callbackPhysicsHeld = false;
         machine.GetGlobals()->Set(&machine, "__ss_ignoreContactsThisStep", gmVariable(0));
-        machine.GetGlobals()->Set(&machine, "__ss_disabledContacts", gmVariable(GM_NULL, 0));
+        pruneDisabledContacts(machine);
         machine.GetGlobals()->Set(&machine, "__ss_preSolvedContacts", gmVariable(GM_NULL, 0));
     }
 
@@ -21257,6 +21348,8 @@ public:
     bool preSolve(gmTableObject* receiver, gmTableObject* other, const PolySep& contact) {
         const int a = fieldShapeID(contact.movingFixture, &machine, "_hostShapeID");
         const int b = fieldShapeID(contact.surfaceFixture, &machine, "_hostShapeID");
+        // Native Update skips PreSolve for contacts carrying the sensor bit.
+        if (contactPairFlag(&machine, "__ss_disabledContacts", a, b)) return false;
         if (contactPairFlag(&machine, "__ss_preSolvedContacts", a, b))
             return !contactPairFlag(&machine, "__ss_disabledContacts", a, b);
         setContactPairFlag(&machine, "__ss_preSolvedContacts", a, b);
@@ -21442,7 +21535,8 @@ PolySep solveBodyGround(gmMachine& machine, gmTableObject* entity, gmTableObject
         }
     }
     for (const auto [a, b] : pairs) {
-        if (a < 0 || b < 0 || contactPairFlag(&machine, "__ss_preSolvedContacts", a, b)) continue;
+        if (a < 0 || b < 0 || contactPairFlag(&machine, "__ss_preSolvedContacts", a, b) ||
+            contactPairFlag(&machine, "__ss_disabledContacts", a, b)) continue;
         if (invalid()) return {};
         moving.clear();
         bodyShapes(&machine, body, moving);
@@ -22732,6 +22826,10 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 constrainedBodies.insert((gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref));
         }
     }
+    // Scripted carriers report Box2D begin contacts once; persisting overlap is a touch.
+    static std::set<std::pair<int, int>> previousCarrierContacts;
+    std::set<std::pair<int, int>> carrierContacts;
+    std::unordered_set<int> steppedCarriers;
     for (const gmVariable value : activeOrPrimaryIn(previousCarriers)) {
         auto* platform = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         if (fieldFloat(platform, &machine, "_hostEnabled", 1) == 0 ||
@@ -22749,6 +22847,8 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         if (vx == 0 && vy == 0 && !previousCarriers.contains(body)) continue;
         HostGround previous;
         groundGeometry(machine, platform, previous, false);
+        const int platformID = ensureObjectID(&machine, platform).m_value.m_int;
+        steppedCarriers.insert(platformID);
         const float oldX = fieldFloat(body, &machine, "x", 0), oldY = fieldFloat(body, &machine, "y", 0);
         const auto carried = carriedVelocity.find(body);
         const auto previousCarry = previousCarryVelocity.find(body);
@@ -22820,9 +22920,18 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 obstacles.push_back({wallEntity, std::move(boundary), bounds});
             }
         }
+        // Box2D's velocity constraints stop approach, so overlap introduced by this
+        // substep's motion is removed fully. Pre-existing overlap (e.g. a body placed
+        // inside terrain) goes through the position solver only: two iterations of
+        // C = 0.2 * (separation + 0.005), clamped at -20 (ELF 0x15c2a8), once per tick.
+        constexpr float positionCorrection = 1.0f - (1.0f - 0.2f) * (1.0f - 0.2f);
+        constexpr float linearSlop = 0.005f;
+        std::unordered_set<const Obstacle*> positionSolved;
         for (int step = 0; step < steps; ++step) {
-            body->Set(&machine, "x", gmVariable(fieldFloat(body, &machine, "x", 0) + fieldFloat(body, &machine, "vx", 0) * dtMs / steps));
-            body->Set(&machine, "y", gmVariable(fieldFloat(body, &machine, "y", 0) + fieldFloat(body, &machine, "vy", 0) * dtMs / steps));
+            const float stepDX = fieldFloat(body, &machine, "vx", 0) * dtMs / steps;
+            const float stepDY = fieldFloat(body, &machine, "vy", 0) * dtMs / steps;
+            body->Set(&machine, "x", gmVariable(fieldFloat(body, &machine, "x", 0) + stepDX));
+            body->Set(&machine, "y", gmVariable(fieldFloat(body, &machine, "y", 0) + stepDY));
             std::vector<HostShape> moving;
             bodyShapes(&machine, body, moving);
             HostBounds movingBounds = geometryBounds({}, moving);
@@ -22845,17 +22954,24 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 if (!sep.hit) continue;
                 if (obstacle.entity.m_type == GM_TABLE) {
                     auto* other = (gmTableObject*)GM_MOBJECT(&machine, obstacle.entity.m_value.m_ref);
-                    events.add(HostContactEvent::Collide, platform, other, body, hitBody,
-                        !obstacle.ground.polygon.empty());
-                    events.add(HostContactEvent::Collide, other, platform, hitBody, body);
+                    const std::pair<int, int> key{platformID, ensureObjectID(&machine, other).m_value.m_int};
+                    carrierContacts.insert(key);
+                    const HostContactEvent kind = previousCarrierContacts.contains(key) ?
+                        HostContactEvent::Touch : HostContactEvent::Collide;
+                    events.add(kind, platform, other, body, hitBody, !obstacle.ground.polygon.empty());
+                    events.add(kind, other, platform, hitBody, body);
                 }
                 if (obstacle.entity.m_type == GM_TABLE) {
                     sep = solveBodyGround(machine, platform, body, obstacle.ground, events, &hitBody);
                     if (!sep.hit) continue;
                 }
                 if (sep.pen > 0) {
-                    body->Set(&machine, "x", gmVariable(fieldFloat(body, &machine, "x", 0) + sep.nx * sep.pen));
-                    body->Set(&machine, "y", gmVariable(fieldFloat(body, &machine, "y", 0) + sep.ny * sep.pen));
+                    const float approach = std::clamp(-(stepDX * sep.nx + stepDY * sep.ny), 0.0f, sep.pen);
+                    float push = approach;
+                    if (sep.pen - approach > linearSlop && positionSolved.insert(&obstacle).second)
+                        push += (sep.pen - approach - linearSlop) * positionCorrection;
+                    body->Set(&machine, "x", gmVariable(fieldFloat(body, &machine, "x", 0) + sep.nx * push));
+                    body->Set(&machine, "y", gmVariable(fieldFloat(body, &machine, "y", 0) + sep.ny * push));
                     moving.clear();
                     bodyShapes(&machine, body, moving);
                     movingBounds = geometryBounds({}, moving);
@@ -22955,6 +23071,9 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
             riderBody->Set(&machine, "y", gmVariable(y + dy));
         }
     }
+    for (const auto& key : previousCarrierContacts)
+        if (!steppedCarriers.contains(key.first)) carrierContacts.insert(key);
+    previousCarrierContacts = std::move(carrierContacts);
     const auto jointedBodies = stepJointedMotion(machine, all, dtMs, events);
     for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);

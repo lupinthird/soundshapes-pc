@@ -31,6 +31,9 @@ int flamesArrived = 0;
 int smokestackChecks = 0;
 float smokestackDrift = -1;
 int cannonCount = 0, cannonBulletsCreated = 0, cannonMaxLive = 0, cannonReclaims = 0, cannonFrames = 0, cannonExplosions = 0;
+int launcherLaunches = 0, launcherReclaims = 0;
+float launcherTravel = 0, launcherDrift = 0;
+std::map<int, std::pair<int, float>> vic4CannonReclaims;
 int cannonLiveAway = -1, cannonLiveAfterReturn = 0;
 int bassPatrols = -1;
 float peopleTopMin = 1e9f, peopleUnderMin = 1e9f;
@@ -1170,6 +1173,90 @@ void stepFixture() {
                 global __ss_bassOK=ok;)", nullptr, true, "bass.gm");
             dumpLog(machine);
             bassPatrols = (int)fieldFloat(machine.GetGlobals(), &machine, "__ss_bassOK", 0);
+        }
+        return;
+    }
+    if (fixture == "vic4-cannons") {
+        // vic4_master screen (2,11): four FlareBuddyCannons whose bullets spawn overlapping
+        // the cannon's mount circles. Their tolerance-time disableContact must keep those
+        // pairs non-solid until the contacts end, so every bullet reaches the far ground.
+        const gmVariable pos[] = {gmVariable(80.0f), gmVariable(255.0f)};
+        const gmVariable vel[] = {gmVariable(0.0f), gmVariable(0.0f)};
+        callMethod(machine, gmVariable(playerBody), "setPos", pos, 2, nullptr);
+        callMethod(machine, gmVariable(playerBody), "setVel", vel, 2, nullptr);
+        static std::map<gmTableObject*, std::pair<float, float>> start;
+        static std::map<gmTableObject*, float> travel;
+        auto* all = entityAllTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            const gmVariable entry = all->Get(i);
+            if (entry.m_type != GM_TABLE) continue;
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+            const gmVariable type = entity->Get(&machine, "_hostProc");
+            auto* data = tableField(machine, entity, "configureData");
+            const int uid = data ? (int)fieldFloat(data, &machine, "uid", 0) : 0;
+            if (type.m_type != GM_STRING || uid < 2909 || uid > 2912 ||
+                std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                            "Platformer_EntityPacks_FlareBuddyCannon")) continue;
+            auto* cache = tableField(machine, entity, "bulletCache");
+            auto* list = cache ? tableField(machine, cache, "elist") : nullptr;
+            for (int b = 0; list && b < 4096; ++b) {
+                const gmVariable bullet = list->Get(b);
+                if (bullet.m_type != GM_TABLE) break;
+                auto* bt = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, bullet.m_value.m_ref));
+                auto* body = bt ? tableField(machine, bt, "mainpb") : nullptr;
+                if (!body) continue;
+                const auto found = start.find(bt);
+                if (fieldFloat(bt, &machine, "bulletCache_used", 0) == 0) {
+                    if (found == start.end()) continue;
+                    auto& [reclaims, shortest] = vic4CannonReclaims.try_emplace(uid, 0, 1e9f).first->second;
+                    ++reclaims;
+                    shortest = std::min(shortest, travel[bt]);
+                    start.erase(found);
+                    travel.erase(bt);
+                    continue;
+                }
+                const float x = fieldFloat(body, &machine, "x", 0), y = fieldFloat(body, &machine, "y", 0);
+                if (found == start.end()) { start[bt] = {x, y}; travel[bt] = 0; continue; }
+                if (fieldFloat(bt, &machine, "exploding", 0) == 0)
+                    travel[bt] = std::max(travel[bt], std::hypot(x - found->second.first, y - found->second.second));
+            }
+        }
+        return;
+    }
+    if (fixture == "vic4-launcher") {
+        // vic4_master's first screen: a FlareBuddyCannon launches rideable bullets that
+        // spawn embedded in its mount and must pass through it along their launch line.
+        static std::map<gmTableObject*, float> startX;
+        auto* all = entityAllTable(&machine);
+        for (int i = 0; all && i < all->Count(); ++i) {
+            const gmVariable entry = all->Get(i);
+            if (entry.m_type != GM_TABLE) continue;
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entry.m_value.m_ref);
+            const gmVariable type = entity->Get(&machine, "_hostProc");
+            if (type.m_type != GM_STRING ||
+                std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, type.m_value.m_ref))->GetString(),
+                            "Platformer_EntityPacks_FlareBuddyCannon")) continue;
+            auto* cache = tableField(machine, entity, "bulletCache");
+            auto* list = cache ? tableField(machine, cache, "elist") : nullptr;
+            for (int b = 0; list && b < 4096; ++b) {
+                const gmVariable bullet = list->Get(b);
+                if (bullet.m_type != GM_TABLE) break;
+                auto* bt = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, bullet.m_value.m_ref));
+                auto* body = bt ? tableField(machine, bt, "mainpb") : nullptr;
+                if (!body) continue;
+                const bool used = fieldFloat(bt, &machine, "bulletCache_used", 0) != 0;
+                const bool exploding = fieldFloat(bt, &machine, "exploding", 0) != 0;
+                const auto start = startX.find(bt);
+                if (!used) {
+                    if (start != startX.end()) { ++launcherReclaims; startX.erase(start); }
+                    continue;
+                }
+                const float x = fieldFloat(body, &machine, "x", 0), y = fieldFloat(body, &machine, "y", 0);
+                if (start == startX.end()) { startX[bt] = x; ++launcherLaunches; continue; }
+                if (exploding) continue;
+                launcherTravel = std::max(launcherTravel, x - start->second);
+                if (x - start->second < 20) launcherDrift = std::max(launcherDrift, std::fabs(y - 223.2f));
+            }
         }
         return;
     }
@@ -2519,12 +2606,12 @@ int main(int argc, char** argv) {
         fixture != "bubbles" && fixture != "gears" && fixture != "water" && fixture != "doorsensor" && fixture != "browser" &&
         fixture != "invader" && fixture != "cardlc" && fixture != "transpose" && fixture != "beck-expander" &&
         fixture != "craig-bottle" && fixture != "rolling" && fixture != "beck-flames" &&
-        fixture != "pixeljam-cannons" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results") return 1;
+        fixture != "pixeljam-cannons" && fixture != "vic4-launcher" && fixture != "vic4-cannons" && fixture != "beck-chasebass" && fixture != "beck-people" && fixture != "title" && fixture != "results") return 1;
     char directory[] = "/tmp/soundshapes-retail-parity-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     const char* level = fixture == "car" ? "carTutorial" :
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
-        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
+        (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : (fixture == "vic4-launcher" || fixture == "vic4-cannons") ? "vic4_master" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
@@ -2532,7 +2619,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> args = {argv[0], "--level", level, "--mode", mode,
                                      "--frames", fixture == "editor-manipulation" ? "14000" :
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
-                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : "1000",
+                                         fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "vic4-launcher" ? "500" : fixture == "vic4-cannons" ? "1000" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : "1000",
                                      "--save-dir", directory};
     if (fixture == "title") {
         // Boot the real PS3 startup/menu path with a profile that has completed the tutorial.
@@ -2660,6 +2747,22 @@ int main(int argc, char** argv) {
     if (fixture == "beck-chasebass") {
         std::fprintf(stderr, "beckCities chase bass: patrolling=%d of 2\n", bassPatrols);
         return result || g_scriptExceptions || bassPatrols != 2;
+    }
+    if (fixture == "vic4-cannons") {
+        bool ok = vic4CannonReclaims.size() == 4;
+        for (const auto& [uid, stats] : vic4CannonReclaims) {
+            std::fprintf(stderr, "vic4_master cannon %d: reclaims=%d shortestTravel=%.3f\n", uid, stats.first, stats.second);
+            // Cannon 2910's bullets used to explode against its mount within a unit.
+            ok = ok && stats.first >= 1 && stats.second >= 10;
+        }
+        return result || g_scriptExceptions || !ok;
+    }
+    if (fixture == "vic4-launcher") {
+        std::fprintf(stderr, "vic4_master launcher: launches=%d reclaims=%d travel=%.3f drift=%.3f\n",
+                     launcherLaunches, launcherReclaims, launcherTravel, launcherDrift);
+        // Bullets used to explode on their own mount after under one unit of travel.
+        return result || g_scriptExceptions || launcherLaunches < 2 || launcherReclaims < 1 ||
+            launcherTravel < 15 || launcherDrift > 0.25f;
     }
     if (fixture == "pixeljam-cannons") {
         std::fprintf(stderr, "pixeljam3 cannons: cannons=%d created=%d maxLive=%d reclaims=%d explosions=%d "
