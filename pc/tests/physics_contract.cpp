@@ -1961,15 +1961,52 @@ bool restitutionContract(gmMachine& machine) {
         resolveBodyContact(machine, moving, contact, 0, 0, 0, fixed);
         return std::fabs(fieldFloat(moving, &machine, "vx", 9) - expected) < 1e-7f;
     };
-    moving->Set(&machine, "friction", gmVariable(2.0f));
-    if (!slide(0.001f - 0.0004f * std::sqrt(0.4f))) return false;
-    fixed->Set(&machine, "friction", gmVariable(2.0f));
-    if (!slide(0.0002f)) return false;
-    fixed->Set(&machine, "friction", gmVariable(GM_NULL, 0));
+    if (!slide(0.00092f) ||
+        !invoke(body, "setFriction", {gmVariable(2.0f)}) ||
+        !slide(0.001f - 0.0004f * std::sqrt(0.4f)) ||
+        !invoke(surface, "setFriction", {gmVariable(2.0f)}) ||
+        !slide(0.0002f) ||
+        !invoke(def, "reset") ||
+        !invoke(def, "addCircle", {gmVariable(0.5f), gmVariable(20.0f)}) ||
+        !invoke(body, "appendShapes", {def})) return false;
+    std::vector<HostShape> extendedShapes;
+    bodyShapes(&machine, moving, extendedShapes);
+    if (extendedShapes.size() != 3 ||
+        fieldFloat(extendedShapes[0].fixture, &machine, "friction", 0) != 2.0f ||
+        fieldFloat(extendedShapes[1].fixture, &machine, "friction", 0) != 2.0f ||
+        fieldFloat(extendedShapes[2].fixture, &machine, "friction", 0) != 0.2f ||
+        !slide(0.0002f)) return false;
+    contact.movingFixture = extendedShapes[2].fixture;
+    if (!slide(0.001f - 0.0004f * std::sqrt(0.4f)) ||
+        !invoke(body, "setFriction", {gmVariable(0.0f)}) ||
+        !slide(0.001f) ||
+        fieldFloat(extendedShapes[0].fixture, &machine, "friction", -1) != 0 ||
+        fieldFloat(extendedShapes[1].fixture, &machine, "friction", -1) != 0 ||
+        fieldFloat(extendedShapes[2].fixture, &machine, "friction", -1) != 0) return false;
+    contact.movingFixture = shapes[0].fixture;
     auto* player = machine.AllocTableObject();
     roots->Set(&machine, "player", gmVariable(player));
     player->Set(&machine, "radius", gmVariable(0.5f));
     player->Set(&machine, "stickyOn", gmVariable(0));
+    entity->Set(&machine, "mainpb", surface);
+    if (!invoke(body, "setFriction", {gmVariable(2.0f)}) ||
+        !invoke(def, "reset") ||
+        !invoke(def, "addBox", {gmVariable(2), gmVariable(1), gmVariable(20), gmVariable(0)}) ||
+        !invoke(surface, "appendShapes", {def})) return false;
+    ground.shapes.clear();
+    bodyShapes(&machine, fixed, ground.shapes);
+    moving->Set(&machine, "rotationResponse", gmVariable(0));
+    auto playerSlide = [&](float x, float expected) {
+        moving->Set(&machine, "x", gmVariable(x));
+        moving->Set(&machine, "y", gmVariable(0.49f));
+        moving->Set(&machine, "vx", gmVariable(0.001f));
+        moving->Set(&machine, "vy", gmVariable(-0.0004f));
+        applyPlayerContactFriction(machine, {ground}, player, moving, 0, 0);
+        return std::fabs(fieldFloat(moving, &machine, "vx", 9) - expected) < 1e-7f;
+    };
+    if (!playerSlide(0, 0.0002f) ||
+        !playerSlide(20, 0.001f - 0.0004f * std::sqrt(0.4f))) return false;
+    moving->Set(&machine, "rotationResponse", gmVariable(1));
     HostContactEvents events(machine);
     auto playerBounce = [&](float speed, float expected) {
         moving->Set(&machine, "x", gmVariable(0.0f));
@@ -2132,7 +2169,15 @@ bool telescopeContract(gmMachine& machine) {
         vecXY(&machine, vertices->Get(0), originalX, originalY) && originalX == 0 && originalY == 0;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "friction") {
+        gmMachine machine;
+        if (!restitutionContract(machine)) {
+            std::fputs("fixture friction contract failed\n", stderr);
+            return 1;
+        }
+        return 0;
+    }
     if (!finiteContactMassContract()) {
         std::fprintf(stderr, "finite contact mass contract failed\n");
         return 1;

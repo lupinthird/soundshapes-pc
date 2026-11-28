@@ -107,6 +107,16 @@ void main() {
 }
 )";
 
+const char* kOutputGammaFrag = R"(#version 330 core
+uniform sampler2D uFrame;
+uniform float uGamma;
+out vec4 frag;
+void main() {
+    vec4 colour = texelFetch(uFrame, ivec2(gl_FragCoord.xy), 0);
+    frag = vec4(pow(clamp(colour.rgb, 0.0, 1.0), vec3(uGamma)), colour.a);
+}
+)";
+
 // PlayerGet_v (EBOOT 0x419e88), transcribed from its RSX microcode. aPosition is the
 // attribute pair (aPos, aZ) and aDetail is aUV. The program writes object z = 0, so the
 // list depth arrives as uZ. vColor is the constant aColor (the list colour) per vertex.
@@ -319,6 +329,17 @@ bool Draw::init(void* sdlWindow) {
     pGetProgramiv(clearScreen_, GL_LINK_STATUS, &ok);
     if (!ok) return false;
     locClearColour_ = pGetUniform(clearScreen_, "aColor");
+    unsigned gfs = compile(GL_FRAGMENT_SHADER, kOutputGammaFrag);
+    gammaProgram_ = pCreateProgram();
+    pAttach(gammaProgram_, cvs);
+    pAttach(gammaProgram_, gfs);
+    pLink(gammaProgram_);
+    pGetProgramiv(gammaProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    locGamma_ = pGetUniform(gammaProgram_, "uGamma");
+    pUseProgram(gammaProgram_);
+    pUniform1i(pGetUniform(gammaProgram_, "uFrame"), 0);
+    pDeleteShader(gfs);
     pDeleteShader(vs);
     pDeleteShader(pvs);
     pDeleteShader(fs);
@@ -376,6 +397,9 @@ void Draw::shutdown() {
     if (gl_) SDL_GL_DestroyContext(static_cast<SDL_GLContext>(gl_));
     gl_ = nullptr;
     ready_ = false;
+    gammaTexture_ = 0;
+    gammaWidth_ = gammaHeight_ = 0;
+    framebufferGammaApplied_ = false;
 }
 
 namespace {
@@ -512,13 +536,25 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         cmds_.clear();
         return;
     }
+    const bool colourChanged = std::any_of(cmds_.begin(), cmds_.end(), [](const DrawCmd& cmd) {
+        return (cmd.type == DrawCmd::Clear && (cmd.clearFlags & ColourSurface)) ||
+               (cmd.type == DrawCmd::Triangles && !cmd.verts.empty());
+    });
     const bool letterboxed = outX_ > 0 || outY_ > 0;
-    if (letterboxed) {
-        glDisable(GL_SCISSOR_TEST);
+    if (letterboxed && colourChanged) {
         glViewport(0, 0, fbW_, fbH_);
         glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
         glEnable(GL_SCISSOR_TEST);
+        const int right = outX_ + width, top = outY_ + height;
+        const int borders[][4] = {
+            {0, 0, outX_, fbH_}, {right, 0, std::max(0, fbW_ - right), fbH_},
+            {outX_, 0, width, outY_}, {outX_, top, width, std::max(0, fbH_ - top)}
+        };
+        for (const auto& border : borders) {
+            if (border[2] <= 0 || border[3] <= 0) continue;
+            glScissor(border[0], border[1], border[2], border[3]);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
         glScissor(outX_, outY_, width, height);
     }
     glViewport(outX_, outY_, width, height);
@@ -725,6 +761,37 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
+    if (colourChanged) framebufferGammaApplied_ = false;
+    const bool applyGamma = outputGamma_ != 1 && (present || capture) && !framebufferGammaApplied_;
+    if (applyGamma) {
+        // Display gamma follows all blending, without changing the MSAA/depth/stencil target.
+        const int framebufferWidth = fbW_ > 0 ? fbW_ : width;
+        const int framebufferHeight = fbH_ > 0 ? fbH_ : height;
+        glActiveTexture(GL_TEXTURE0);
+        if (!gammaTexture_) glGenTextures(1, &gammaTexture_);
+        glBindTexture(GL_TEXTURE_2D, gammaTexture_);
+        if (gammaWidth_ != framebufferWidth || gammaHeight_ != framebufferHeight) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, framebufferWidth, framebufferHeight,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            gammaWidth_ = framebufferWidth;
+            gammaHeight_ = framebufferHeight;
+        }
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, framebufferWidth, framebufferHeight);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glViewport(0, 0, framebufferWidth, framebufferHeight);
+        pUseProgram(gammaProgram_);
+        pUniform1f(locGamma_, outputGamma_);
+        const DrawVert triangle[] = {{-1, -1}, {3, -1}, {-1, 3}};
+        pBindBuf(GL_ARRAY_BUFFER, vbo_);
+        pBufferData(GL_ARRAY_BUFFER, sizeof triangle, triangle, GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glEnable(GL_BLEND);
+        glViewport(outX_, outY_, width, height);
+        framebufferGammaApplied_ = true;
+    }
     if (capture) {
         capture->resize((size_t)width * height * 4);
         glReadPixels(outX_, outY_, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
@@ -744,6 +811,17 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             for (int y = height - 1; y >= 0; --y)
                 out.write(reinterpret_cast<char*>(buf.data() + (size_t)y * width * 3), (std::streamsize)width * 3);
         }
+    }
+    if (applyGamma && !present) {
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glViewport(0, 0, gammaWidth_, gammaHeight_);
+        pUseProgram(gammaProgram_);
+        pUniform1f(locGamma_, 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glEnable(GL_BLEND);
+        glViewport(outX_, outY_, width, height);
+        framebufferGammaApplied_ = false;
     }
     if (letterboxed) glDisable(GL_SCISSOR_TEST);
     if (present) SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));

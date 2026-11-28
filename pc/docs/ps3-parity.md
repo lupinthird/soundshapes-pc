@@ -25,9 +25,11 @@ unless an item below says they conflict.
 
 ## Method
 
-Ghidra could not be used: downloading JDK 25 and Ghidra 12.2 was not
-permitted. The audit therefore uses `llvm-objdump` with small Python analyses,
-which is enough for this binary's simple registration pattern.
+The initial registration audit could not use Ghidra: downloading JDK 25 and
+Ghidra 12.2 was not permitted. It therefore uses `llvm-objdump` with small
+Python analyses for the binary's registration pattern. Subsequent targeted
+native-behaviour investigations use the Cell-aware Ghidra project in read-only
+mode without rerunning analysis.
 
 Two other steps were not permitted during the initial audit:
 - **Adding a temporary event-count probe** to diagnose the native selftest
@@ -91,6 +93,163 @@ Largest script-used gaps by owner:
 - Watermelon (44) and Network (25): online/community.
 - Video (26 missing), Audio (12), and Input (11).
 - SAVEDATA, Input, VMDRAWLIST, STRINGHELPER, KEYBOARD, GameSystem and COLOUR.
+
+## Car/player colour and motion comparison
+
+Native player drawing (`0x1a17a4`/`0x1a2100`) selects `ground_fill` for the
+sticky aura/eye and `ground_noClimb_fill` while rolling. The obsolete
+`Player.testDraw` requests `player_out` instead. The host corrects only the
+actual player's aura/eye handles, preserving caller alpha/colour, particles,
+the `player_fill` centre and vehicle layering. The audited rolling radius is
+`1.33 * radius`, rather than `1.3`.
+
+The player remains visible in the native death car, including while airborne.
+The host no longer treats vehicle control itself as invisibility; explicit
+script visibility requests still apply. Square boosts the car and also
+switches the player to rolling mode. The comparison fixture now uses that
+same controller button; keyboard `H` boosts without switching player mode.
+
+Renderer initialization (`0x566a8`, float at `0x56698`) explicitly calls
+`cellVideoOutSetGamma(CELL_VIDEO_OUT_PRIMARY, 1.1f)`. The host now applies that
+display gamma after framebuffer blending and multisample resolution, not to
+palette entries. This explains the remaining centre/background tint difference.
+With the same base and patch archives, corrected PC and RPCS3 `carTutorial`
+captures have matching background `(205,178,66)`, ground `(42,33,15)`, boat
+fill `(210,190,153)` and checkpoint outline `(239,224,218)` RGB values.
+Empty screenshot flushes must neither apply gamma twice nor clear a
+letterboxed image. Intermediate captures retain the uncorrected framebuffer
+for subsequent blending and apply gamma only to their captured output.
+
+Timed RPCS3 gameplay captures at approximately 59.94 FPS put the regular car's
+flat-ground plateau near `0.0183` world units/ms without boost and `0.0368`
+with boost; PC traces are approximately `0.0183` and `0.0367`. These are
+coarse travel measurements, not frame-synchronized proof of acceleration or
+all-terrain parity. Script thresholds are soft: do not replace their damping
+and one-tick overshoot with invented hard caps or solver tuning.
+
+For a less obstructed comparison, `pc/tests/car_parity_tracks.py DIR` generates
+flat and single-ramp `.ZSN` levels for both cars. Each pair differs only in
+checkpoint type. The same files were loaded through the native editor's local
+save list and the host's `--community-levels` option. On the flat track,
+timed RPCS3 death-car captures give approximately `0.0181` unboosted and
+`0.0381` boosted world units/ms; PC displacement traces give `0.0182` and
+`0.0382`. The boost capture starts after unboosted travel, so these numbers
+compare plateaus, not acceleration from rest.
+
+For the unboosted death car, the first eight native flat-track captures cover
+acceleration from rest through the plateau. Aligning the screenshot skull
+centroid against the PC chassis trace with a constant horizontal offset and a
+21.5 ms time shift gives a maximum residual of about `0.03` world units over
+these samples. The shift accounts for unsynchronized input and capture; sprite
+movement and 100 ms sampling limit precision. Boosted acceleration, braking,
+coasting and reverse remain unverified.
+
+Both cars' boosted ramp jumps were also captured on RPCS3 and PC. The regular
+car looks close on this ramp, but the death car shows a possible remaining
+difference: fitting the same-coloured skull artwork's screenshot centroid
+gives an approximate visual apex of `9.04` world units on PC versus `8.69`
+on RPCS3. The native images are sampled at 100 ms intervals, and the centroid
+also changes with rotation; these are not synchronized body telemetry. This
+observation does not establish whether takeoff, contact resolution, mass,
+rotation, or another cause differs, nor prove parity on other ramps. The PC
+chassis itself peaks around `8.2` world units for the regular car and `9.3`
+for the death car. No vehicle physics was changed on the basis of these
+comparisons. The retail script repositions the controlled player and assigns
+the chassis velocity without creating a player-car joint. On takeover it sets
+all car bodies to `PLAYER_COLLISION_CATEGORY`; that category's retail mask
+excludes `PLAYER_COLLISION_CATEGORY`, which is also the normal player's
+category. Thus ordinary player-car fixture contacts are filtered out during
+control rather than coupling the player's mass to the car.
+
+The native body mass rebuild (`0x156078`) accumulates every fixture's stored
+mass and inertia without excluding sensors, then recomputes the centre of mass
+and adjusts velocity for its shift. The host also includes sensors in its
+density-based rebuild. This rules out simply omitting sensor mass as a
+justified fix, but does not establish matching fixture densities or inertia.
+
+The native body friction setter (`0x90f40`/`0x33fd4`) updates existing
+fixtures, not future ones. Car construction sets roof friction before adding
+the other chassis fixtures; the host now preserves each fixture's friction
+and mixes the actual contact pair. This fixes roof contacts, but leaves the
+measured death-car ramp trajectory unchanged and is not its explanation.
+
+On the death-car ramp, a rough fit to the visible wheel discs also puts both
+PC wheels about `0.4` world units higher near the top of the jump at matched
+horizontal positions. The skull's image orientation is similar there, so
+rotation alone does not appear to explain the entire difference. These wheel
+estimates are still based on partially obscured screenshots. Repeating the PC
+probe with Square instead of keyboard boost changes the player artwork but
+produces the same chassis trajectory.
+
+The skull centroids are much closer near takeoff: at `x` around `56.6`, PC
+interpolation and RPCS3 images differ by roughly `0.05` world units, while
+near `x=67` the PC image is roughly `0.4` units higher. This is consistent
+with a difference accumulating after takeoff, but sparse captures and
+changing sprite frames do not distinguish takeoff velocity from the timing
+of the script's airborne-gravity transition.
+
+In that PC probe, the death car's rear wheel is still on the ramp at frame
+105, and the script reports 66.7 ms airborne by frame 110. Its chassis rises
+from `y=7.18` to `y=8.21` across those samples. The host resolves joints and
+terrain repeatedly in motion substeps. These PC-only timings do not establish
+which solver or contact difference causes the measured image difference.
+
+Subsequent native body telemetry narrows the screenshot concern. The native
+car had moved before the earlier boosted capture: its settled chassis was at
+`x=13.584`, while the PC fixture started at `x=10`. A temporary PC copy of
+the same ramp with only the checkpoint moved to `x=13.584` starts both cars
+approximately at rest at the same position, with right and Square held.
+The native chassis mass is `3.348900` and each wheel mass is `2.869213`,
+matching the PC values. A quadratic fit to four native chassis samples near
+the apex gives `y=9.153`, versus the PC's per-frame peak of `y=9.151`.
+The original PC start instead peaks at `y=9.294`. Thus the screenshot apex
+does not demonstrate a higher PC jump under matched starting conditions.
+
+The debugger pauses and resumes RPCS3 between samples, so this is not a
+frame-synchronized proof of full parity. Native rear-wheel contact is present
+at chassis `x=55.861` and absent at `x=57.651`; the PC script still reports
+grounded around `x=55.9` and approximately 49 ms airborne at `x=57.651`.
+The native contact flag was checked against the narrow-phase contact update,
+not inferred from a broad-phase contact alone. Later in the descent, chassis
+horizontal speeds still differ by approximately `0.001` world units/ms and
+the vertical positions diverge at matched `x`. Contact timing, solver behavior,
+braking, reverse and other terrain remain unresolved; these measurements do
+not justify a physics change on their own.
+
+The normal native frame loop calls the physics manager's virtual update at
+0x18aab8–0x18aad8 with the fixed 16.666666 ms interval when the game is not
+paused or in the excluded update modes. The manager constructed at 0x35894
+uses the vtable at 0x3a0c24; its slot at +0x18 resolves through descriptor
+0x413760 to 0x35d28. That wrapper passes the same interval and two velocity
+and two position iterations to Box2D at 0x15a140. `Physics.flush` instead
+calls the same wrapper with 0.01 in the same units via 0x36d00. The host uses
+a fixed 16.667 ms normal tick but advances 10 ms on an explicit flush. Its
+ordinary joint solver uses at least four substeps with twelve velocity and
+twelve position passes per substep. Neither discrepancy is proof of the
+jump's cause. Do not tune the solver from the screenshot apex alone; compare
+chassis/wheel states around contact and takeoff first.
+
+Direct ELF-to-host comparison confirms broader solver differences. The
+retail physics manager constructs a Box2D world at `0x355a0`; body creation,
+contacts and the car's revolute joints use that world. The car scripts still
+apply gravity and driving velocities themselves. The PC host instead has a
+custom solver: its jointed-body path solves joints before each substep, then
+integrates and resolves contacts, rather than the native island's combined
+joint/contact velocity iterations followed by integration and position
+iterations (`0x157bd8`). Native static contacts receive slop-aware partial
+position correction (`0x15c350`); the host's jointed-body/static-ground path
+immediately removes the full detected penetration. Native contact solving
+also supports warm-started impulses (`0x15bad0`); the host's
+`resolveBodyContact` initializes its impulses to zero on each call.
+These are real implementation differences, not proof that any one causes
+the reported car behavior. The retail car's `getVel` and `setVel` bindings
+read and write the Box2D linear velocity directly (`0x8eff4`/`0x8f118`);
+the host does likewise for car bodies.
+
+On the original tutorial, the first usable death-car probe is checkpoint UID
+1161 on screen `(5,1)`, on its solid platform. UID 507 on `(6,0)` hangs above
+an absent introductory floor; its falling trace is not a terminal-speed
+comparison.
 
 ## Reported regressions
 
@@ -241,16 +400,53 @@ Observed by the user; outstanding confirmations are noted below:
 | Sequencer step | 0x16c8b8: `msPerStep = 1000/(bpm/60) × 0.125`; bpm int at +76, steps per pattern at +84 | both sequencers use native float32 operation order; service uses simulation rather than native elapsed time | partial |
 | Mixer rate | 48000 Hz (0x27a40); 44100/22050 appear in sample decoding | `audio.hpp` `outRate_ = 48000` | match |
 | Physics engine | Box2D (`Box2d BlockAllocator`, code about 0x150000–0x166000) | custom native physics | different engine; motion parity accepted |
-| Physics tick | 0x36d00 → `b2World::Step(0.01 s, velIters 2, posIters 2)` once per 16.667 ms tick | — | record only |
+| Box2D version | Modified **2.1.0**; see the version note below | — | record only |
+| Physics tick | frame loop 0x18aab8 → manager virtual slot +0x18 → 0x35d28 → `b2World::Step(16.666666 ms, velIters 2, posIters 2)` | fixed 16.667 ms; custom joint solver uses substeps and more iterations | timestep matches; solver differs |
+| Physics flush | `GM_PHYSICS_flush` → 0x36d00 → `b2World::Step(0.01, velIters 2, posIters 2)` in the same units as the frame interval | explicit 10 ms host flush | mismatch: native interval is 0.01 ms |
 | Gravity | `b2World` built at 0x35848 with gravity (0,0), doSleep = 1; scripts apply gravity | no blanket host gravity | match |
 | Box2D tolerances | linearSlop 0.005, angularSlop 2° (0.0349), Baumgarte 0.2 | — | record only |
 | Contact position solver | 0x15c2a8: `C = clamp(0.2 × (separation + 0.005), -20, 0)`; maxLinearCorrection is effectively 20 in this build | scripted carriers remove approach overlap fully and correct pre-existing overlap by `(pen − 0.005)(1 − 0.8²)` once per tick | partial |
 | Joint enum | REVOLUTE = 1, DISTANCE = 3 | same | match |
 | GM debug mode | host calls `SetDebugMode(true)` | | performance candidate (see tier 2) |
 
-Box2D runs 0.01 s per 16.667 ms tick, so physics time is 0.6 × wall time. Scripts
-that tune velocities in Box2D units already include this scale. Any future
-Box2D-backed host physics has to use the same step.
+The native 0.01 step is specific to `Physics.flush`; the normal step passes
+the 16.666666 ms frame interval directly to the same wrapper. The earlier
+interpretation of the flush constant as 0.01 seconds was incorrect.
+
+**Box2D version.** The executable is stripped, so it has no Box2D class names
+or version string. The version was identified from the code instead, by
+comparison with the 2.1.0 (`b2_version = {2, 1, 0}`), 2.1.1 and 2.1.2 sources:
+
+- **Shape types:** the contact factory (`0x15acd8`) indexes a 2×2 register
+  table at `0xf68020`. Its initializer registers only circle–circle,
+  polygon–circle and polygon–polygon. Box2D 2.2 would register a 4×4 table
+  including edge and chain shapes.
+- **Contact constructor (`0x15aea0`):** it sets `e_sensorFlag` (0x01) and
+  `e_continuousFlag` (0x02, when either body is static or a bullet). Touching
+  is 0x10. This matches 2.1.0 exactly. 2.1.1 and later use island 0x01,
+  touching 0x02 and enabled 0x04, and have no contact sensor/continuous flags.
+- **Body:** a `uint16` flags field followed by `int16` type, with
+  `e_staticType == 0`, bullet 0x08, and contact destruction clearing
+  `e_sleepFlag` (0x02), all as in 2.1.0.
+- **Transforms:** a 6-float form with a `b2Mat22` rotation; 2.2 uses `b2Rot`.
+- **Polygon collision:** uses the stock relative/absolute tolerances
+  0.98/0.001.
+
+The game uses a modified build, not stock 2.1.0:
+
+- **Fixtures** (`b2Fixture::Create`, `0x157460`) have extra fields: a value at
+  `+0x34` from the definition, a 32-bit field at `+0x40` after the filter
+  shorts, flags at `+0x45`/`+0x46`, and `m_isSensor`/`m_userData` at
+  `+0x44`/`+0x48`. They also store a fixture back-pointer at `shape+0x14`.
+- **Polygons** are 0x30 bytes. Their centroid is at `+0x18`, and they hold
+  heap pointers to vertex and normal arrays (`+0x24`, `+0x28`) with the count
+  at `+0x2c`. Stock polygons have fixed arrays limited to
+  `b2_maxPolygonVertices` (8).
+- **Position correction:** the maximum is effectively 20 (see the contact
+  position solver row), whereas stock `b2_maxLinearCorrection` is 0.2.
+
+A host port should therefore start from 2.1.0 and reapply these differences.
+2.1.2's TOI solver and contact flags must not be substituted.
 
 ## Value mismatches
 
@@ -575,12 +771,16 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      three newly registered APIs have no static retail-script uses, so the
      script-used summary is unchanged.
    - `Physics.flush` performs a physics update, not object cleanup:
-     wrapper 0x89d40 calls 0x36d00, which supplies 0.01 seconds to
-     0x35d28 and the Box2D step at 0x15a140. The host explicitly advances its
-     physics backend by 10 milliseconds, including pending controls/forces and
-     collision dispatch, even during loading. It does not advance the game
-     tick or change the accepted normal host timestep. Reentrant flushes during
-     a physics step are safely ignored rather than attempting a nested solve.
+     wrapper 0x89d40 calls 0x36d00, which supplies 0.01 to 0x35d28 and the
+     Box2D step at 0x15a140. The normal frame loop passes 16.666666 to the
+     same wrapper for a 16.666666 ms frame, so the flush interval is 0.01 ms,
+     not 10 ms. The host currently advances 10 ms, including pending
+     controls/forces and collision dispatch, even during loading; this remains
+     a mismatch to investigate independently. It does not advance the game
+     tick or change the normal host timestep. Reentrant flushes during a
+     physics step are safely ignored rather than attempting a nested solve.
+     These addresses match the current extracted `EBOOT.elf`; `EBOOT.elf.old`
+     is a different build and has unrelated code at 0x35d28.
    - Spiral light-bulb physics have now been traced through the original
      type-9 pin joint, not inferred from the chain/claw behavior.
      `PHYSICSJOINT.setupPinJoint` (0x95e48/0x34aec) supplies the bulb body,
