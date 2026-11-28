@@ -2062,6 +2062,12 @@ These should exist and return benign values so debug branches do not throw.
 - The frame pacer, lock-free audio and cached draw lists all agree with the
   PS3's structure: a fixed 16.667 ms step with ≤3 catch-up steps, and per-list
   recorded commands.
+- Draw commands recorded only while an entity constructor runs are setup-time
+  cache data, not a draw pass. Do not submit those lists unless a later draw
+  calls or queues them. Likewise, `Video.beginShape` results are cached geometry:
+  `endShape` must not also paint them into the immediate Video list. This avoids
+  construction-time text and shape geometry leaking onto loading screens while
+  preserving their later cached draws.
 - Native support-geometry caching and the shell/behavior bridge do not conflict
   with any ELF API. The new PHYSICSBODY setters must invalidate the per-step
   support cache the same way existing reconfiguration does.
@@ -2073,6 +2079,29 @@ These should exist and return benign values so debug branches do not throw.
   dispatch suspends GC for its lifetime instead of rooting physics tables.
 - Entity update flags (`constructorSetNo*`) must apply to the corresponding
   update phases, not indiscriminately to drawing or collision geometry.
+- Large levels (for example, `carDLC_metal`: 5,215 entities, ~3,400 enabled)
+  exceeded the 16.7 ms frame budget, which made the pacer drop about half of
+  the presented frames. Retail Main enables most entities, as on PS3. The cost
+  came from host passes that rediscovered static facts about every `__ss_all`
+  entry with string-keyed table lookups each step or frame. These caches remove
+  that cost; all of them are invalidated by table writes:
+  - A per-slot motion partition (quiet-disabled / quiet-inert / other) sits on
+    the watched geometry entries. Sleeping islands, pre-physics, carrier
+    clearing, and the step/draw passes skip the quiet classes.
+  - Per-slot step/draw facts (`EntityStepFacts`) are validated against the
+    `gmTableObject` stamps of the behavior, its link, flag owner and voice
+    owner. Stamps change on every real mutation and are unique per
+    allocation.
+  - Player ground support skips grounds whose cached bounds miss the player,
+    unless a PreSolve callback ran.
+  - Ground drawing queries the geometry index for the view.
+  - Spawn reveal and music registration skip their registry scans while
+    nothing is pending.
+
+  The frame cost fell from ~16.7 ms (p95 21.8) to ~7.8 ms (p95 9.4). Rendered
+  output is pixel-identical. A higher `tris` total only means fewer frames
+  were dropped. Any new whole-registry pass should use these caches rather
+  than per-entity `Get` calls.
 
 ## Resolved regressions
 Two native vehicle-contact selftests ("jointed vehicles dispatch exact
