@@ -6020,6 +6020,8 @@ int GM_CDECL gm_sequenceToTable(gmThread* a_thread) {
 bool failed(gmThread::State state);
 bool dumpLog(gmMachine& machine);
 void placeConfiguredBodies(gmMachine& machine);
+// Set whenever an entity is flagged _hostMusicRegistrationDirty.
+bool g_musicRegistrationPending = false;
 
 // Native GroundProcessNEW fire pulse (ELF 0x1ceec0/0x1ceb88/0x1d0314): a 600ms triangle LFO,
 // advanced while unpaused and reset to 1 on every eighth sequencer step.
@@ -6945,9 +6947,25 @@ struct DlState {
     // Frame submission order; entity-queued lists form the retail key-sorted block.
     uint64_t seq = 0;
     bool entityQueued = false;
+    // Pending commands began recording inside an entity constructor.
+    bool constructorOnly = false;
 };
 
 uint64_t g_drawSeq = 0;
+// Entity constructors are not a draw pass: retail scripts record caches or measure
+// text there (ENTITYBASE_CreateTutorialMessageIfNeeded prints at the origin to read
+// PRINTINFO bounds). Such lists render only once something calls or queues them.
+int g_entityConstructorDepth = 0;
+
+void markDrawListRecorded(DlState& list, uint64_t seq) {
+    if (!list.dirty) {
+        list.seq = seq;
+        list.constructorOnly = g_entityConstructorDepth > 0;
+    } else if (g_entityConstructorDepth == 0) {
+        list.constructorOnly = false;
+    }
+    list.dirty = true;
+}
 
 std::vector<DlState> g_drawLists;
 int g_recordAnimation = -1;
@@ -7099,9 +7117,8 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     rec.inheritStencil = !L.stencilSet;
     rec.seq = ++g_drawSeq;
     DlState& target = dlist(li);
-    if (!target.dirty) target.seq = rec.seq;
     target.tris.push_back(rec);
-    target.dirty = true;
+    markDrawListRecorded(target, rec.seq);
 }
 
 // Applies a call or live-matrix transform to a triangle's resolved list-space geometry.
@@ -7328,6 +7345,7 @@ void flushDeferredDrawLists() {
         auto& list = g_drawLists[i];
         // Static lists render only via drawStaticSurface (retail capture path).
         if (list.staticCapture || list.childOnly || !list.dirty || list.consumed) continue;
+        if (i != 0 && list.constructorOnly && !list.entityQueued) continue;
         std::vector<int> stack;
         std::vector<RecTri> listTriangles;
         appendDrawListTriangles((int)i, listTriangles, stack, true);
@@ -7351,6 +7369,7 @@ void flushDeferredDrawLists() {
         list.dirty = false;
         list.consumed = false;
         list.entityQueued = false;
+        list.constructorOnly = false;
     }
     std::stable_sort(units.begin(), units.end(), [](const Unit& a, const Unit& b) { return a.seq < b.seq; });
     for (size_t begin = 0; begin < units.size();) {
@@ -7776,9 +7795,8 @@ int GM_CDECL gm_dlClear(gmThread* a_thread) {
     rec.processLayer = g_processDrawLayer;
     rec.inheritColour = list.colourSet.empty() || !list.colourSet.back();
     rec.seq = ++g_drawSeq;
-    if (!list.dirty) list.seq = rec.seq;
     list.tris.push_back(rec);
-    list.dirty = true;
+    markDrawListRecorded(list, rec.seq);
     // Clears finish by reapplying the attribute block (ELF 0x44d4c, command 4).
     restoreStencilBlock(list);
     return GM_OK;
@@ -7813,8 +7831,7 @@ int GM_CDECL gm_dlDrawStatic(gmThread* a_thread) {
                 t.seq = seq;
                 dst.tris.push_back(t);
             }
-            if (!dst.dirty) dst.seq = seq;
-            dst.dirty = true;
+            markDrawListRecorded(dst, seq);
         }
         src.consumed = true;
     }
@@ -7847,8 +7864,7 @@ int GM_CDECL gm_dlCallDrawList(gmThread* a_thread) {
     call.seq = ++g_drawSeq;
     viewRect(call.left, call.right, call.bottom, call.top);
     dst.calls.push_back(call);
-    if (!dst.dirty) dst.seq = call.seq;
-    dst.dirty = true;
+    markDrawListRecorded(dst, call.seq);
     return GM_OK;
 }
 
@@ -8525,7 +8541,11 @@ int GM_CDECL gm_dlBeginShape(gmThread* a_thread) {
     g_buildXY.clear();
     g_buildZ.clear();
     g_buildList = thisTable(a_thread);
-    g_shapeList[shape] = g_buildList;
+    // A shape returned by Video.beginShape is a cache for later drawShape calls, as
+    // with SafeVine thorns built during configure; its endShape must not paint into
+    // the immediate list. Immediate Video drawing goes through Video.endShape.
+    if (g_buildList && g_buildList == videoList(machine)) shape->Set(machine, "_hostDefer", gmVariable(1));
+    else g_shapeList[shape] = g_buildList;
     a_thread->PushTable(shape);
     return GM_OK;
 }
@@ -9255,6 +9275,7 @@ int GM_CDECL gm_setNumOffScreensAudible(gmThread* a_thread) {
     if (behavior) {
         behavior->Set(machine, "numOffScreensAudible", range);
         behavior->Set(machine, "_hostMusicRegistrationDirty", gmVariable(1));
+        g_musicRegistrationPending = true;
     }
     return GM_OK;
 }
@@ -13433,7 +13454,9 @@ int createEntity(gmThread* a_thread, bool isPlayer) {
             }
         }
         installProcessMethods(*machine, behavior);
+        ++g_entityConstructorDepth;
         callMethod(*machine, behavior, "constructor", nullptr, 0, nullptr);
+        --g_entityConstructorDepth;
         bt->Set(machine, "_hostCtorRan", gmVariable(1));
         ensureEntityHostDrawMethods(*machine, bt);
         bt->Set(machine, "_hostEntityReady", gmVariable(1));
@@ -18934,8 +18957,11 @@ void reconfigureEntityFromData(gmMachine& machine, gmTableObject* behavior) {
 }
 
 void placeConfiguredBodies(gmMachine& machine) {
+    if (!g_musicRegistrationPending) return;
     gmTableObject* all = entityAllTable(&machine);
     if (!all) return;
+    g_musicRegistrationPending = false;
+    bool remaining = false;
     const int count = all->Count();
     for (int index = 0; index < count; ++index) {
         gmVariable value = all->Get(index);
@@ -18945,6 +18971,7 @@ void placeConfiguredBodies(gmMachine& machine) {
         // ground (whose UID GroundBase nulled) consumes EntityBase_nextUID and steals a
         // later saved UID, so Main reuses that ground instead of creating the real entity.
         if (fieldFloat(entity, &machine, "_hostMusicRegistrationDirty", 0) != 0) {
+            remaining = true;
             const gmVariable main = levelMain(&machine);
             if (main.m_type != GM_TABLE) continue;
             auto* owner = (gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref);
@@ -18955,6 +18982,7 @@ void placeConfiguredBodies(gmMachine& machine) {
                 entity->Set(&machine, "_hostMusicRegistrationDirty", gmVariable(0));
         }
     }
+    if (remaining) g_musicRegistrationPending = true;
 }
 
 void ensureEntityConfigured(gmMachine& machine, gmTableObject* behavior) {
@@ -18984,8 +19012,11 @@ void ensureEntityInited(gmMachine& machine, gmTableObject* behavior) {
     if (behavior->Get(&machine, "drawList").m_type != GM_TABLE) {
         const gmVariable ran = behavior->Get(&machine, "_hostCtorRan");
         if (ran.m_type != GM_INT || !ran.m_value.m_int) {
-            if (behavior->Get(&machine, "constructor").m_type == GM_FUNCTION)
+            if (behavior->Get(&machine, "constructor").m_type == GM_FUNCTION) {
+                ++g_entityConstructorDepth;
                 callMethod(machine, gmVariable(behavior), "constructor", nullptr, 0, nullptr);
+                --g_entityConstructorDepth;
+            }
             behavior->Set(&machine, "_hostCtorRan", gmVariable(1));
         }
     }
@@ -19056,11 +19087,17 @@ void revealPlayerWhenSpawned(gmMachine& machine) {
     const gmVariable rooted = machine.GetGlobals()->Get(&machine, "__ss_all");
     if (rooted.m_type != GM_TABLE) return;
     auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
+    // Entities are named before registration and a reveal is never undone, so once
+    // the last player is revealed nothing changes until the registry is modified.
+    static const gmTableObject* revealedAll = nullptr;
+    static unsigned long long revealedStamp = 0;
+    if (all == revealedAll && all->GetStamp() == revealedStamp) return;
     gmVariable spawn;
     spawn.Nullify();
     gmTableObject* player = nullptr;
-    const int count = all->Count();
-    for (int index = 0; index < count; ++index) {
+    // The last spawn point and player win; scan backwards and stop once both are
+    // known, or as soon as the last player is already revealed.
+    for (int index = all->Count() - 1; index >= 0; --index) {
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
@@ -19068,8 +19105,17 @@ void revealPlayerWhenSpawned(gmMachine& machine) {
         if (name.m_type != GM_STRING) continue;
         const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
         if (!text) continue;
-        if (std::strstr(text, "SpawnPoint")) spawn = value;
-        else if (std::strstr(text, "Platformer_Player")) player = table;
+        if (std::strstr(text, "SpawnPoint")) {
+            if (spawn.m_type != GM_TABLE) spawn = value;
+        } else if (!player && std::strstr(text, "Platformer_Player")) {
+            player = table;
+            if (fieldFloat(player, &machine, "_hostSpawnRevealed", 0) != 0) {
+                revealedAll = all;
+                revealedStamp = all->GetStamp();
+                return;
+            }
+        }
+        if (player && spawn.m_type == GM_TABLE) break;
     }
     if (!player || spawn.m_type != GM_TABLE || fieldFloat(player, &machine, "_hostSpawnRevealed", 0) != 0) return;
     auto* spawnTable = (gmTableObject*)GM_MOBJECT(&machine, spawn.m_value.m_ref);
@@ -20100,6 +20146,8 @@ struct EntityGeometryEntry {
     HostGround ground;
     // Motion-inert: no native physics pass changes this entity's bodies.
     bool inertKnown = false, inert = false;
+    // Classified disabled-and-quiet by the motion partition (see ensureMotionPartition).
+    bool quietDisabled = false;
     // Spatial-index membership, meaningful only for the current index generation.
     unsigned generation = 0;
     int slot = -1;
@@ -20121,8 +20169,11 @@ struct EntityGeometryIndex {
     std::unordered_map<const gmTableObject*, int> slotOf;
     std::unordered_map<long long, std::vector<int>> cells;
     std::vector<int> large, pending;
-    // Advances whenever an entry cached as motion-inert is invalidated.
+    // Advances whenever an entry cached as motion-inert or quiet-disabled is invalidated.
     unsigned inertEpoch = 1;
+    // Per-slot MotionClass values, valid for this epoch and generation.
+    unsigned partitionEpoch = 0, partitionGeneration = 0;
+    std::vector<unsigned char> partition;
 };
 
 EntityGeometryIndex& geometryIndex() {
@@ -20234,7 +20285,7 @@ void processGeometryDirty() {
             auto entry = index.entries.find(key);
             if (entry == index.entries.end()) continue;
             unindexGeometry(entry->second);
-            if (entry->second.inertKnown && entry->second.inert) ++index.inertEpoch;
+            if ((entry->second.inertKnown && entry->second.inert) || entry->second.quietDisabled) ++index.inertEpoch;
             if (entry->second.generation == index.generation && entry->second.slot >= 0)
                 index.pending.push_back(entry->second.slot);
             index.entries.erase(entry);
@@ -20335,6 +20386,9 @@ EntityGeometryEntry& entityGeometryEntry(gmMachine* machine, gmTableObject* enti
             extend(poly.minX, poly.minY, 0);
             extend(poly.maxX, poly.maxY, 0);
         }
+        // Drawing uses the authored outline, which may extend past the collision corners.
+        if (poly.result)
+            for (const auto& [x, y] : poly.outline) extend(x, y, 0);
     }
     return entry;
 }
@@ -20539,6 +20593,54 @@ bool entityMotionInert(gmMachine& machine, gmTableObject* entity) {
     }
     entry.inert = true;
     return true;
+}
+
+// Per-slot classes of __ss_all shared by the host's whole-registry passes, so
+// static entities are not rediscovered every pass with string-keyed lookups.
+// kQuietDisabled: disabled with no primary-body carry; kQuietInert: enabled and
+// motion-inert. Both facts are cached on watched geometry entries, so any write
+// that could change them advances inertEpoch and invalidates the partition.
+enum MotionClass : unsigned char { kQuietDisabled, kQuietInert, kMotionOther };
+
+bool motionPartitionValid(const EntityGeometryIndex& index) {
+    return !index.stale && index.partitionEpoch == index.inertEpoch && index.partitionGeneration == index.generation;
+}
+
+void ensureMotionPartition(gmMachine& machine) {
+    EntityGeometryIndex& index = geometryIndex();
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (!refreshGeometryIndex(&machine) || motionPartitionValid(index)) return;
+        const unsigned epoch = index.inertEpoch, generation = index.generation;
+        std::vector<unsigned char> partition(index.slots.size(), kMotionOther);
+        for (size_t slot = 0; slot < index.slots.size(); ++slot) {
+            gmTableObject* entity = index.slots[slot];
+            if (!entity) continue;
+            if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) {
+                const gmVariable primary = entity->Get(&machine, "mainpb");
+                if (primary.m_type == GM_TABLE && ((gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref))
+                        ->Get(&machine, "_hostCarrierBody").m_type == GM_TABLE) continue;
+                entityGeometryEntry(&machine, entity).quietDisabled = true;
+                partition[slot] = kQuietDisabled;
+            } else if (entityMotionInert(machine, entity)) {
+                partition[slot] = kQuietInert;
+            }
+        }
+        processGeometryDirty();
+        if (index.stale || index.inertEpoch != epoch || index.generation != generation) continue;
+        index.partition = std::move(partition);
+        index.partitionEpoch = epoch;
+        index.partitionGeneration = generation;
+        return;
+    }
+}
+
+// The cached class of `entity` at registry `slot`, or kMotionOther when unknown.
+MotionClass motionClass(int slot, const gmTableObject* entity) {
+    processGeometryDirty();
+    const EntityGeometryIndex& index = geometryIndex();
+    if (!motionPartitionValid(index) || slot < 0 || slot >= (int)index.partition.size() ||
+        index.slots[slot] != entity) return kMotionOther;
+    return (MotionClass)index.partition[slot];
 }
 
 bool groundGeometry(gmMachine& machine, gmTableObject* entity, HostGround& ground, bool queryHangability = true) {
@@ -21537,6 +21639,8 @@ public:
         return entity && callbackEntities.contains(entity);
     }
 
+    unsigned callbacksRun() const { return callbackSerial; }
+
     void retainCurrentPhysics() {
         callbackPhysicsHeld = false;
         holdCallbackPhysics();
@@ -21569,6 +21673,7 @@ public:
                 pair.first->Get(&machine, "onEntityCollidePreSolve").m_type != GM_FUNCTION ||
                 fieldFloat(pair.first, &machine, "_hostEnabled", 1) == 0 ||
                 entityTaggedForDeletion(pair.first, &machine)) continue;
+            ++callbackSerial;
             holdCallbackPhysics();
             holdEntityPhysics(pair.first);
             holdEntityPhysics(pair.second);
@@ -21683,6 +21788,8 @@ private:
     bool callbackPhysicsHeld = false;
     bool collectionSuspended = false, collectionWasEnabled = true;
     std::unordered_set<gmTableObject*> callbackEntities;
+    // Advances before each inline PreSolve callback, which may change any body.
+    unsigned callbackSerial = 0;
     std::vector<Event> events;
 };
 
@@ -21754,8 +21861,26 @@ PolySep solveBodyGround(gmMachine& machine, gmTableObject* entity, gmTableObject
 void keepPlayerOnGroundStep(gmMachine& machine, const std::vector<HostGround>& cachedGrounds, gmTableObject* player,
                             gmTableObject* body, float dtMs, float carryVX, HostContactEvents& events,
                             float carryVY = 0) {
-    for (const auto& ground : cachedGrounds)
-        if (ground.entity != player) solveBodyGround(machine, player, body, ground, events);
+    // solveBodyGround only reports contacts here. A ground whose unchanged bounds miss
+    // the player's current shapes yields no hit, so skip its per-call shape rebuild.
+    std::vector<HostShape> moving;
+    HostBounds movingBounds{};
+    bool movingKnown = false;
+    unsigned movingSerial = 0;
+    for (const auto& ground : cachedGrounds) {
+        if (ground.entity == player) continue;
+        if (ground.boundsValid && !events.callbackMayHaveChanged(ground.entity)) {
+            if (!movingKnown || movingSerial != events.callbacksRun()) {
+                moving.clear();
+                bodyShapes(&machine, body, moving);
+                movingBounds = geometryBounds({}, moving);
+                movingKnown = true;
+                movingSerial = events.callbacksRun();
+            }
+            if (!boundsOverlap(movingBounds, ground.bounds)) continue;
+        }
+        solveBodyGround(machine, player, body, ground, events);
+    }
     if (fieldFloat(body, &machine, "_hostRetired", 0) != 0 ||
         fieldFloat(player, &machine, "_hostEnabled", 1) == 0) return;
     std::unordered_map<gmTableObject*, HostGround> refreshed;
@@ -22706,7 +22831,8 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
     std::vector<size_t> parents;
     // Inert entities hold only static, thrust-free bodies; they are gathered
     // on demand when a dynamic body's broadphase query reaches them.
-    std::unordered_set<const gmTableObject*> deferred;
+    ensureMotionPartition(machine);
+    std::vector<char> deferred(std::max(0, all->Count()), 0);
     auto addEntity = [&](gmTableObject* entity) {
         const gmVariable physics = entity->Get(&machine, "PhysicsData");
         if (physics.m_type != GM_TABLE) return;
@@ -22727,12 +22853,18 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
             shaped.push_back(false);
         }
     };
-    for (int i = 0; i < all->Count(); ++i) {
+    for (int i = 0; i < (int)deferred.size(); ++i) {
         const gmVariable entityValue = all->Get(i);
         if (entityValue.m_type != GM_TABLE) continue;
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, entityValue.m_value.m_ref);
+        const MotionClass known = motionClass(i, entity);
+        if (known == kQuietDisabled) continue;
+        if (known == kQuietInert) {
+            deferred[i] = 1;
+            continue;
+        }
         if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
-        if (entityMotionInert(machine, entity)) deferred.insert(entity);
+        if (entityMotionInert(machine, entity)) deferred[i] = 1;
         else addEntity(entity);
     }
     auto root = [&](size_t index) {
@@ -22763,14 +22895,20 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
                 const gmVariable value = all->Get(slot);
                 if (value.m_type != GM_TABLE) continue;
                 auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-                if (deferred.erase(entity)) addEntity(entity);
+                if (slot < (int)deferred.size() && deferred[slot]) {
+                    deferred[slot] = 0;
+                    addEntity(entity);
+                }
                 const auto found = entityBodies.find(entity);
                 if (found != entityBodies.end()) nearby.insert(nearby.end(), found->second.begin(), found->second.end());
             }
         } else {
-            for (auto* entity : std::vector<const gmTableObject*>(deferred.begin(), deferred.end()))
-                addEntity(const_cast<gmTableObject*>(entity));
-            deferred.clear();
+            for (int slot = 0; slot < (int)deferred.size(); ++slot) {
+                if (!deferred[slot]) continue;
+                deferred[slot] = 0;
+                const gmVariable value = all->Get(slot);
+                if (value.m_type == GM_TABLE) addEntity((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref));
+            }
             nearby.resize(bodies.size());
             std::iota(nearby.begin(), nearby.end(), 0);
         }
@@ -22902,23 +23040,35 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     updateSleepingIslands(machine, all, 0);
     const int count = all->Count();
     std::vector<gmVariable> enabled;
+    std::vector<int> enabledSlots;
     for (int i = 0; i < count; ++i) {
         const gmVariable value = all->Get(i);
-        if (value.m_type == GM_TABLE &&
-            fieldFloat((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref), &machine, "_hostEnabled", 1) != 0)
-            enabled.push_back(value);
-    }
-    for (const gmVariable value : enabled) {
+        if (value.m_type != GM_TABLE) continue;
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (!entityMotionInert(machine, entity)) stepEntityPrePhysics(machine, entity);
+        const MotionClass known = motionClass(i, entity);
+        if (known == kQuietDisabled ||
+            (known != kQuietInert && fieldFloat(entity, &machine, "_hostEnabled", 1) == 0)) continue;
+        enabled.push_back(value);
+        enabledSlots.push_back(i);
+    }
+    auto inert = [&](size_t k) {
+        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, enabled[k].m_value.m_ref);
+        return motionClass(enabledSlots[k], entity) == kQuietInert || entityMotionInert(machine, entity);
+    };
+    for (size_t k = 0; k < enabled.size(); ++k) {
+        if (inert(k)) continue;
+        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, enabled[k].m_value.m_ref);
+        stepEntityPrePhysics(machine, entity);
         // Kicked Craig boxes are free Box2D bodies steered only through setVel: they need
         // contact friction and rolling, not the frictionless kinematic carrier path.
+        // Every reader also requires mass > 0, which makes an entity non-inert.
         if (entityInstanceTypeName(entity, &machine) == "Platformer_EntityPacks_CraigCompKicked") {
             const gmVariable pb = entity->Get(&machine, "mainpb");
             if (pb.m_type == GM_TABLE) {
                 auto* body = (gmTableObject*)GM_MOBJECT(&machine, pb.m_value.m_ref);
                 const bool rigid = fieldFloat(body, &machine, "mass", 0) > 0 && !bodySensorOnly(&machine, body);
-                body->Set(&machine, "_hostForceDriven", gmVariable(rigid ? 1 : 0));
+                if ((fieldFloat(body, &machine, "_hostForceDriven", 0) != 0) != rigid)
+                    body->Set(&machine, "_hostForceDriven", gmVariable(rigid ? 1 : 0));
             }
         }
     }
@@ -22930,11 +23080,11 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     auto motionActive = [&]() -> const std::vector<gmVariable>& {
         processGeometryDirty();
         while (activeEpoch != geometryIndex().inertEpoch) {
+            ensureMotionPartition(machine);
             activeEpoch = geometryIndex().inertEpoch;
             active.clear();
-            for (const gmVariable value : enabled)
-                if (!entityMotionInert(machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref)))
-                    active.push_back(value);
+            for (size_t k = 0; k < enabled.size(); ++k)
+                if (!inert(k)) active.push_back(enabled[k]);
             processGeometryDirty();
         }
         return active;
@@ -23593,7 +23743,10 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     for (int index = 0; index < count; ++index) {
         const gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
-        const gmVariable primary = ((gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref))->Get(&machine, "mainpb");
+        auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+        // Both quiet classes guarantee the primary body carries nothing.
+        if (motionClass(index, entity) != kMotionOther) continue;
+        const gmVariable primary = entity->Get(&machine, "mainpb");
         if (primary.m_type != GM_TABLE) continue;
         auto* body = (gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref);
         if (carriedVelocity.contains(body) || body->Get(&machine, "_hostCarrierBody").m_type != GM_TABLE) continue;
@@ -23860,6 +24013,88 @@ int GM_CDECL gm_physicsFlush(gmThread* thread) {
     return GM_OK;
 }
 
+// Per-slot facts that the whole-registry step and draw passes would otherwise
+// rediscover with a dozen string-keyed lookups per entity every frame. Each fact
+// is derived only from the tables whose stamps are recorded here; a table's stamp
+// advances on every real mutation and is unique per allocation, so an unchanged
+// stamp proves the derived fact is still current.
+struct EntityStepFacts {
+    const gmTableObject* table = nullptr;
+    const gmTableObject* stamped[4] = {};
+    unsigned long long stamps[4] = {};
+    gmTableObject* physics = nullptr;
+    unsigned long long physicsStamp = 0;
+    const char* procText = nullptr;
+    gmVariable mainpb{GM_NULL, 0};
+    bool step = false, configured = false, noUpdate = false, sauce = false, hasVoices = false;
+    bool hasUpdate = false, hasPostUpdate = false, hasDraw = false, hasDrawStatic = false, hasIdleAnim = false;
+    bool tutorialMsg = false, tutorialGfx = false, invader = false;
+};
+
+std::vector<EntityStepFacts>& entityStepFactCache() {
+    static std::vector<EntityStepFacts> cache;
+    return cache;
+}
+
+bool entityStepFactsCurrent(const EntityStepFacts& facts, const gmTableObject* table) {
+    if (facts.table != table) return false;
+    for (int i = 0; i < 4; ++i)
+        if (facts.stamped[i] && facts.stamped[i]->GetStamp() != facts.stamps[i]) return false;
+    return true;
+}
+
+EntityStepFacts entityStepFacts(gmMachine& machine, int slot, gmTableObject* table) {
+    auto& cache = entityStepFactCache();
+    if (slot >= 0 && slot < (int)cache.size() && entityStepFactsCurrent(cache[slot], table)) return cache[slot];
+    EntityStepFacts facts;
+    facts.table = table;
+    gmTableObject* link = behaviorForEntityShell(&machine, table);
+    gmTableObject* flagOwner = entityFlagOwner(&machine, table);
+    gmTableObject* voiceOwner = entityVoiceOwner(&machine, table);
+    const gmTableObject* tables[4] = {table, link, flagOwner, voiceOwner};
+    for (int i = 0; i < 4; ++i) {
+        facts.stamped[i] = tables[i];
+        facts.stamps[i] = tables[i] ? tables[i]->GetStamp() : 0;
+    }
+    const gmVariable proc = table->Get(&machine, "_hostProc");
+    if (proc.m_type == GM_STRING) facts.procText = ((gmStringObject*)GM_MOBJECT(&machine, proc.m_value.m_ref))->GetString();
+    // Both passes require a string _hostProc, which is also what procShouldStep inspects first.
+    facts.step = facts.procText && procShouldStep(machine, table);
+    facts.mainpb = table->Get(&machine, "mainpb");
+    facts.configured = fieldFloat(table, &machine, "_hostCtorRan", 0) != 0 || facts.mainpb.m_type != GM_NULL ||
+        table->Get(&machine, "_hostConfigureTried").m_type == GM_INT;
+    facts.noUpdate = fieldFloat(flagOwner, &machine, "_hostNoUpdate", 0) != 0;
+    facts.sauce = fieldFloat(flagOwner, &machine, "_hostSauceBase", 0) != 0;
+    facts.hasVoices = entityVoices(&machine, voiceOwner, false) != nullptr;
+    facts.hasUpdate = table->Get(&machine, "update").m_type == GM_FUNCTION;
+    facts.hasPostUpdate = table->Get(&machine, "postUpdate").m_type == GM_FUNCTION;
+    facts.hasDraw = table->Get(&machine, "draw").m_type == GM_FUNCTION;
+    facts.hasDrawStatic = table->Get(&machine, "drawStatic").m_type == GM_FUNCTION;
+    facts.hasIdleAnim = table->Get(&machine, "idleAnimData").m_type == GM_TABLE;
+    const gmVariable physics = table->Get(&machine, "PhysicsData");
+    if (physics.m_type == GM_TABLE) facts.physics = (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref);
+    facts.tutorialMsg = procIsTutorialMessage(facts.procText);
+    facts.tutorialGfx = facts.procText && std::strstr(facts.procText, "TutorialGraphics");
+    facts.invader = facts.procText && !std::strcmp(facts.procText, "Platformer_EntityPacks_InvaderPlatform");
+    if (slot >= 0) {
+        if (slot >= (int)cache.size()) cache.resize(slot + 1);
+        cache[slot] = facts;
+    }
+    return facts;
+}
+
+// Mirrors an entity's owner and primary body onto its PhysicsData before a script step.
+void syncEntityPhysicsLink(gmMachine& machine, int slot, gmTableObject* table, const EntityStepFacts& facts) {
+    if (!facts.physics) return;
+    if (facts.physicsStamp && facts.physics->GetStamp() == facts.physicsStamp) return;
+    facts.physics->Set(&machine, "_hostOwner", gmVariable(table));
+    if (facts.mainpb.m_type == GM_TABLE) facts.physics->Set(&machine, "body", facts.mainpb);
+    auto& cache = entityStepFactCache();
+    if (slot >= 0 && slot < (int)cache.size() && entityStepFactsCurrent(cache[slot], table) &&
+        cache[slot].physics == facts.physics)
+        cache[slot].physicsStamp = facts.physics->GetStamp();
+}
+
 void stepGameplayBehaviors(gmMachine& machine, const gmVariable& active, const char* method, const gmVariable* arg, int argc) {
     if (pauseProcessIndex(&machine) >= 0) return;
     if (!levelStarted(machine, active)) return;
@@ -23868,35 +24103,39 @@ void stepGameplayBehaviors(gmMachine& machine, const gmVariable& active, const c
     if (rooted.m_type != GM_TABLE) return;
     auto* all = (gmTableObject*)GM_MOBJECT(&machine, rooted.m_value.m_ref);
     const int count = all->Count();
+    ensureMotionPartition(machine);
+    const bool update = std::strcmp(method, "update") == 0;
+    const bool postUpdate = std::strcmp(method, "postUpdate") == 0;
+    auto hasMethod = [&](const EntityStepFacts& facts, gmTableObject* table) {
+        if (update) return facts.hasUpdate;
+        if (postUpdate) return facts.hasPostUpdate;
+        return table->Get(&machine, method).m_type == GM_FUNCTION;
+    };
     for (int index = 0; index < count; ++index) {
-        if (std::strcmp(method, "update") == 0 && !g_shouldUpdateEntities) break;
+        if (update && !g_shouldUpdateEntities) break;
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        const gmVariable proc = table->Get(&machine, "_hostProc");
-        if (proc.m_type != GM_STRING) continue;
+        // Disabled entities never pass procShouldStep.
+        if (motionClass(index, table) == kQuietDisabled) continue;
+        EntityStepFacts facts = entityStepFacts(machine, index, table);
+        if (!facts.procText) continue;
         // Outside update, the gates below are side-effect free except tutorial-message
         // initialization, so an entity lacking the method can be skipped up front.
-        if (std::strcmp(method, "update") != 0 && table->Get(&machine, method).m_type != GM_FUNCTION &&
-            !procIsTutorialMessage(((gmStringObject*)GM_MOBJECT(&machine, proc.m_value.m_ref))->GetString())) continue;
-        if (!procShouldStep(machine, table)) continue;
-        if (std::strcmp(method, "update") == 0) ensureEntityConfigured(machine, table);
-        if (fieldFloat(entityFlagOwner(&machine, table), &machine, "_hostNoUpdate", 0) != 0) continue;
-        if (std::strcmp(method, "update") == 0) updateEntityVoices(&machine, table);
-        const char* text = nullptr;
-        gmVariable name = table->Get(&machine, "_hostProc");
-        if (name.m_type == GM_STRING) {
-            text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
-            if (text && procIsTutorialMessage(text)) ensureEntityInited(machine, table);
+        if (!update && !hasMethod(facts, table) && !facts.tutorialMsg) continue;
+        if (!facts.step) continue;
+        if (update && !facts.configured) {
+            ensureEntityConfigured(machine, table);
+            facts = entityStepFacts(machine, index, table);
         }
-        if (table->Get(&machine, method).m_type != GM_FUNCTION) continue;
-        gmVariable physLink = table->Get(&machine, "PhysicsData");
-        if (physLink.m_type == GM_TABLE) {
-            auto* physics = (gmTableObject*)GM_MOBJECT(&machine, physLink.m_value.m_ref);
-            physics->Set(&machine, "_hostOwner", gmVariable(table));
-            gmVariable mainpb = table->Get(&machine, "mainpb");
-            if (mainpb.m_type == GM_TABLE) physics->Set(&machine, "body", mainpb);
+        if (facts.noUpdate) continue;
+        if (update && facts.hasVoices) updateEntityVoices(&machine, table);
+        if (facts.tutorialMsg) {
+            ensureEntityInited(machine, table);
+            facts = entityStepFacts(machine, index, table);
         }
+        if (!hasMethod(facts, table)) continue;
+        syncEntityPhysicsLink(machine, index, table, facts);
         if (failed(callMethod(machine, value, method, arg, argc, nullptr))) dumpLog(machine);
     }
 }
@@ -24059,60 +24298,61 @@ void stepScriptedEntityDraw(gmMachine& machine, const gmVariable& active) {
     const bool tutorial = levelName.m_type == GM_STRING &&
         std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, levelName.m_value.m_ref))->GetString(), "campaignTutorial") == 0;
     const int count = all->Count();
+    ensureMotionPartition(machine);
+    int sx = 0, sy = 0;
+    // Scripts run below may change screens, so the view is re-read after each one.
+    auto readScreen = [&] {
+        sx = sy = 0;
+        const gmVariable mainVar = levelMain(&machine);
+        if (mainVar.m_type != GM_TABLE) return;
+        auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
+        sx = screenField(main, &machine, "currentScreenX");
+        sy = screenField(main, &machine, "currentScreenY");
+    };
+    readScreen();
     for (int index = 0; index < count; ++index) {
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (!procShouldStep(machine, table)) continue;
-        ensureEntityConfigured(machine, table);
-        gmVariable name = table->Get(&machine, "_hostProc");
-        if (name.m_type != GM_STRING) continue;
-        const char* text = ((gmStringObject*)GM_MOBJECT(&machine, name.m_value.m_ref))->GetString();
-        if (!text) continue;
-        const bool tutorialMsg = procIsTutorialMessage(text);
-        const bool tutorialGfx = std::strstr(text, "TutorialGraphics") != nullptr;
-        if (tutorialGfx && tutorial && g_tutorialMessageCount > 0) continue;
-        if (table->Get(&machine, "mainpb").m_type == GM_TABLE) {
-            gmVariable mainVar = levelMain(&machine);
-            int sx = 0, sy = 0;
-            if (mainVar.m_type == GM_TABLE) {
-                auto* main = (gmTableObject*)GM_MOBJECT(&machine, mainVar.m_value.m_ref);
-                sx = screenField(main, &machine, "currentScreenX");
-                sy = screenField(main, &machine, "currentScreenY");
-            }
-            if (!entityOccupiesScreen(&machine, table, sx, sy)) continue;
+        if (motionClass(index, table) == kQuietDisabled) continue;
+        EntityStepFacts facts = entityStepFacts(machine, index, table);
+        if (!facts.step) continue;
+        if (!facts.configured) {
+            ensureEntityConfigured(machine, table);
+            readScreen();
+            facts = entityStepFacts(machine, index, table);
+            if (!facts.procText) continue;
         }
-        if (tutorialMsg) ensureEntityInited(machine, table);
+        if (facts.tutorialGfx && tutorial && g_tutorialMessageCount > 0) continue;
+        if (facts.mainpb.m_type == GM_TABLE && !entityOccupiesScreen(&machine, table, sx, sy)) continue;
+        if (facts.tutorialMsg) {
+            ensureEntityInited(machine, table);
+            readScreen();
+            facts = entityStepFacts(machine, index, table);
+        }
         const char* method = "draw";
         // The retail entity draw (ELF 0x1c25a0) only calls the script draw when the SauceBase flag
         // (+0xda) is clear; SauceBase entities always draw their idle/pulse layers natively.
-        const bool sauce = fieldFloat(entityFlagOwner(&machine, table), &machine, "_hostSauceBase", 0) != 0;
-        if (sauce || table->Get(&machine, method).m_type != GM_FUNCTION) {
-            if (sauce) {
-                if (table->Get(&machine, "idleAnimData").m_type == GM_TABLE) {
+        if (facts.sauce || !facts.hasDraw) {
+            if (facts.sauce || !facts.hasDrawStatic) {
+                if (facts.hasIdleAnim) {
                     drawSauceEntity(machine, table);
                     queueEntityDrawLists(machine, table);
                 }
                 continue;
             }
-            if (table->Get(&machine, "drawStatic").m_type == GM_FUNCTION) method = "drawStatic";
-            else {
-                if (table->Get(&machine, "idleAnimData").m_type == GM_TABLE) {
-                    drawSauceEntity(machine, table);
-                    queueEntityDrawLists(machine, table);
-                }
-                continue;
-            }
+            method = "drawStatic";
         }
-        const gmVariable list = table->Get(&machine, "drawList");
-        if (!std::strcmp(method, "drawStatic") && list.m_type == GM_TABLE)
-            listOf((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref)).staticCapture = false;
+        if (!std::strcmp(method, "drawStatic")) {
+            const gmVariable list = table->Get(&machine, "drawList");
+            if (list.m_type == GM_TABLE) listOf((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref)).staticCapture = false;
+        }
         // This cache bakes mutable matrices and animation frames into its triangles.
-        if (!std::strcmp(text, "Platformer_EntityPacks_InvaderPlatform"))
-            table->Set(&machine, "entitybase_drawListIsDirty", gmVariable(1));
+        if (facts.invader) table->Set(&machine, "entitybase_drawListIsDirty", gmVariable(1));
         if (failed(callMethod(machine, value, method, nullptr, 0, nullptr))) dumpLog(machine);
         finishGrowingCircleDraw(machine, table);
         queueEntityDrawLists(machine, table);
+        readScreen();
     }
     g_aspectView = savedAspect;
 }
@@ -24339,7 +24579,16 @@ void drawLevelGrounds(gmMachine& machine) {
     const int count = all->Count();
     float left, right, bottom, top;
     viewRect(left, right, bottom, top);
-    for (int index = 0; index < count; ++index) {
+    // Indexed bounds cover every drawn corner, so entities they place entirely
+    // outside the view would be culled below; skip them before any script call.
+    std::vector<int> slots;
+    const HostBounds view{std::min(left, right), std::min(bottom, top), std::max(left, right), std::max(bottom, top)};
+    if (!geometryCandidates(&machine, view, slots)) {
+        slots.resize(std::max(0, count));
+        std::iota(slots.begin(), slots.end(), 0);
+    }
+    for (const int index : slots) {
+        if (index >= count) continue;
         gmVariable value = all->Get(index);
         if (value.m_type != GM_TABLE) continue;
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
@@ -25276,6 +25525,29 @@ int runHostSelfTests(const char* only) {
               near(resetRing.back().z, 2) && table("albumRingFromNull") != nullptr,
               "reset or resized cached rings rebuild a closed strip and null caches create drawable rings");
         if (!script("albumRingList.reset();")) return 1;
+        {
+            const gmVariable savedVideo = machine.GetGlobals()->Get(&machine, "Video");
+            const gmVariable videoSurfaceValue = makeDrawList(&machine, false);
+            auto* videoSurface =
+                (gmTableObject*)GM_MOBJECT(&machine, videoSurfaceValue.m_value.m_ref);
+            machine.GetGlobals()->Set(&machine, "Video", videoSurfaceValue);
+            bindDrawSurface(&machine, videoSurface);
+            check(script(R"(
+                global videoCachedShape=Video.beginShape(4);
+                videoCachedShape.plotVertex(0,0,0);
+                videoCachedShape.plotVertex(1,0,0);
+                videoCachedShape.plotVertex(0,1,0);
+                videoCachedShape.endShape();
+            )"), "Video shapes can be compiled during setup");
+            check(listOf(videoSurface).tris.empty(),
+                  "compiling a Video shape cache does not submit its vertices as immediate drawing");
+            check(script("Video.drawShape(videoCachedShape);"),
+                  "Video shape caches remain drawable after compilation");
+            check(listOf(videoSurface).tris.size() == 1,
+                  "drawing a compiled Video shape submits its cached triangle");
+            if (!script("Video.reset();")) return 1;
+            machine.GetGlobals()->Set(&machine, "Video", savedVideo);
+        }
         g_draw = previousRingRenderer;
         machine.GetGlobals()->Set(&machine, "matrixDraw", makeDrawList(&machine, false));
         check(script(R"(
@@ -32927,7 +33199,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> assetDirectories;
     bool discoverPatch = true;
     int requestedW = 1280, requestedH = 720;
-    bool fullscreen = false, listDisplays = false;
+    bool fullscreen = false, listDisplays = false, noVsync = false;
     int displayNumber = 0;
     std::string scriptPath = "Main.gm";
     std::string level;
@@ -32987,6 +33259,7 @@ int main(int argc, char** argv) {
         else if (arg == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
         else if (arg == "--save-dir" && i + 1 < argc) g_saveDirectory = argv[++i];
         else if (arg == "--fullscreen") fullscreen = true;
+        else if (arg == "--no-vsync") noVsync = true;
         else if (arg == "--list-displays") listDisplays = true;
         else if (arg == "--display") {
             int value = 0;
@@ -33800,6 +34073,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_draw = &draw;
+    // Simulation and music are paced by the wall clock, so this only affects presentation.
+    if (noVsync && !SDL_GL_SetSwapInterval(0))
+        std::fprintf(stderr, "--no-vsync: could not disable vsync: %s\n", SDL_GetError());
     // The pixel density is only known once the window exists on its display.
     if (fullscreen) SDL_SyncWindow(window);
     else {
