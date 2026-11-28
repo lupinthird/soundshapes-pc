@@ -91,10 +91,15 @@ public:
     bool ready() const { return ready_; }
     // Place the flushed width x height image at (x, y) in a larger framebuffer, black elsewhere.
     void setOutputRect(int x, int y, int framebufferW, int framebufferH);
+    void setOutputGamma(float gamma) { outputGamma_ = gamma; }
 
 private:
     bool ready_ = false;
     int outX_ = 0, outY_ = 0, fbW_ = 0, fbH_ = 0;
+    float outputGamma_ = 1;
+    bool framebufferGammaApplied_ = false;
+    unsigned gammaProgram_ = 0, gammaTexture_ = 0;
+    int gammaWidth_ = 0, gammaHeight_ = 0, locGamma_ = -1;
     void* window_ = nullptr;
     void* gl_ = nullptr;
     unsigned vao_ = 0, vbo_ = 0, program_ = 0, playerGet_ = 0, paletteOverlay_ = 0, palette4bTrans_ = 0,

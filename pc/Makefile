@@ -166,6 +166,17 @@ build/math_contract_test: libgm tests/math_contract.cpp src/gm_run.cpp src/vfs.c
 	  -o $@ tests/math_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
 	  $(SYS_LIB_DIRS) $(LDFLAGS)
 
+build/display_gamma_contract_test: tests/display_gamma_contract.cpp src/draw.cpp src/draw.hpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -Isrc -o $@ tests/display_gamma_contract.cpp src/draw.cpp \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
+build/player_visual_contract_test: libgm tests/player_visual_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
+	  -o $@ tests/player_visual_contract.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS)
+
 build/draw_contract_test: libgm tests/draw_contract.cpp src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \

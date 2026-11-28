@@ -54,6 +54,9 @@ bool sustained = true;
 bool moved = false;
 bool returned = false;
 bool placed = false;
+bool carPlayerDrawn = false;
+bool carBoostDown = false;
+bool carBoostRolling = false;
 float startX = 0;
 int bubbleTouchFrames = 0;
 bool selected = false;
@@ -2555,7 +2558,8 @@ void stepFixture() {
             auto* shell = (gmTableObject*)GM_MOBJECT(&machine, all->Get(i).m_value.m_ref);
             auto* entity = behaviorForEntityShell(&machine, shell);
             auto* data = tableField(machine, entity, "configureData");
-            const int wantedUID = fixture == "car" ? 815 : 14063;
+            const int wantedUID = fixture == "car" ?
+                (std::getenv("SS_CAR_CHECKPOINT") ? std::atoi(std::getenv("SS_CAR_CHECKPOINT")) : 815) : 14063;
             if (data && ((fixture == "fireflies" &&
                           entityBehaviorMatchesType(entity, &machine, "Platformer_EntityPacks_GameStuff_FireflyCheckpoint")) ||
                          (fixture == "bubbles" &&
@@ -2634,12 +2638,76 @@ void stepFixture() {
         placed = boolMethod(machine, target, "isEnabled") && tableField(machine, target, "mainpb");
         return;
     }
-    const int elapsed = fixtureFrame - controlFrame;
-    if (elapsed < 120) {
-        sustained = sustained && boolMethod(machine, player, "isEntityControlled") &&
+    const int settleFrames = fixture == "car" && std::getenv("SS_CAR_SETTLE_FRAMES") ?
+        std::max(0, std::atoi(std::getenv("SS_CAR_SETTLE_FRAMES"))) : 0;
+    const int elapsed = fixtureFrame - controlFrame - settleFrames;
+    if (elapsed < 0) return;
+    const int driveEnd = fixture == "car" && std::getenv("SS_CAR_DRIVE_END") ?
+        std::max(21, std::atoi(std::getenv("SS_CAR_DRIVE_END"))) : 100;
+    if (fixture == "car" && elapsed == 10) {
+        const int errors = machine.ExecuteString(R"GM(
+            global __ss_parityCarPlayerDraw=Video.createDrawList();
+            GameSystem.getProcess("Platformer_Main").player.testDraw(__ss_parityCarPlayerDraw);
+        )GM", nullptr, true, "car-player-parity.gm");
+        const gmVariable list = machine.GetGlobals()->Get(&machine, "__ss_parityCarPlayerDraw");
+        carPlayerDrawn = errors == 0 && list.m_type == GM_TABLE &&
+            !drawListTriangles(drawListIndex((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref))).empty();
+    }
+    if (fixture == "car") {
+        carBoostDown = std::getenv("SS_CAR_THRUST") && elapsed >= 20 && elapsed < driveEnd;
+        hostPadButton(SDL_GAMEPAD_BUTTON_WEST, carBoostDown);
+        if (carBoostDown && elapsed >= 25)
+            carBoostRolling = carBoostRolling || fieldFloat(player, &machine, "stickyOn", 1) == 0;
+    }
+    const int carTraceEvery = std::getenv("SS_CAR_TRACE_EVERY") ?
+        std::max(1, std::atoi(std::getenv("SS_CAR_TRACE_EVERY"))) : 5;
+    if (fixture == "car" && std::getenv("SS_CAR_TRACE") &&
+        elapsed % carTraceEvery == 0 && elapsed < driveEnd + 120) {
+        auto* chassis = tableField(machine, controller, "mainpb");
+        auto* left = tableField(machine, controller, "leftpb");
+        auto* right = tableField(machine, controller, "rightpb");
+        std::fprintf(stderr,
+            "car motion frame=%d pos=(%.6f,%.6f) vel=(%.9f,%.9f) angle=%.9f angular=%.9f airborne=%.3f wheels=((%.6f,%.6f,%.9f,%.9f),(%.6f,%.6f,%.9f,%.9f)) mass=(%.6f,%.6f,%.6f) sticky=%.0f run=%.6f limits=(%.9f,%.9f)\n",
+            elapsed, fieldFloat(chassis, &machine, "x", 0), fieldFloat(chassis, &machine, "y", 0),
+            fieldFloat(chassis, &machine, "vx", 0), fieldFloat(chassis, &machine, "vy", 0),
+            fieldFloat(chassis, &machine, "ang", 0), fieldFloat(chassis, &machine, "rotateVel", 0),
+            fieldFloat(controller, &machine, "timeSinceGrounded", 0),
+            fieldFloat(left, &machine, "x", 0), fieldFloat(left, &machine, "y", 0),
+            fieldFloat(left, &machine, "vx", 0), fieldFloat(left, &machine, "vy", 0),
+            fieldFloat(right, &machine, "x", 0), fieldFloat(right, &machine, "y", 0),
+            fieldFloat(right, &machine, "vx", 0), fieldFloat(right, &machine, "vy", 0),
+            fieldFloat(chassis, &machine, "mass", 0), fieldFloat(left, &machine, "mass", 0),
+            fieldFloat(right, &machine, "mass", 0), fieldFloat(player, &machine, "stickyOn", 0),
+            fieldFloat(player, &machine, "runPerc", 0), fieldFloat(controller, &machine, "fMaxWheelSpeed", 0),
+            fieldFloat(controller, &machine, "fMaxThrustSpeed", 0));
+    }
+    if (fixture == "car" && std::getenv("SS_PARITY_CAPTURE")) {
+        const char* every = std::getenv("SS_CAR_CAPTURE_EVERY");
+        if (every) {
+            const int interval = std::max(1, std::atoi(every));
+            const int first = std::getenv("SS_CAR_CAPTURE_START") ?
+                std::atoi(std::getenv("SS_CAR_CAPTURE_START")) : 0;
+            const int last = std::getenv("SS_CAR_CAPTURE_END") ?
+                std::atoi(std::getenv("SS_CAR_CAPTURE_END")) : driveEnd;
+            if (elapsed >= first && elapsed <= last && (elapsed - first) % interval == 0) {
+                const std::string path = std::string(std::getenv("SS_PARITY_CAPTURE")) +
+                    "-" + std::to_string(elapsed) + ".png";
+                captureParityFrame(path.c_str());
+            }
+        } else if (elapsed == std::atoi(std::getenv("SS_CAR_CAPTURE_FRAME") ?
+                                         std::getenv("SS_CAR_CAPTURE_FRAME") : "100")) {
+            captureParityFrame();
+        }
+    }
+    if (elapsed < driveEnd + 20) {
+        const bool stillControlled = boolMethod(machine, player, "isEntityControlled") &&
             (int)fieldFloat(player, &machine, "entityControllerEntityID", 0) == controllerID;
-        hostKey(SDL_SCANCODE_RIGHT, elapsed >= 20 && elapsed < 100);
-        if (elapsed == 100)
+        if (sustained && !stillControlled && fixture == "car" && std::getenv("SS_CAR_TRACE"))
+            std::fprintf(stderr, "car control lost frame=%d playerController=%d expected=%d\n", elapsed,
+                         (int)fieldFloat(player, &machine, "entityControllerEntityID", 0), controllerID);
+        sustained = sustained && stillControlled;
+        hostKey(SDL_SCANCODE_RIGHT, elapsed >= 20 && elapsed < driveEnd);
+        if (elapsed == driveEnd)
             moved = fieldFloat(tableField(machine, controller, "mainpb"), &machine, "x", 0) > startX + 0.2f;
     } else {
         hostKey(SDL_SCANCODE_RIGHT, false);
@@ -2674,7 +2742,8 @@ Sint16 parityGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
 }
 bool parityGamepadButton(SDL_Gamepad*, SDL_GamepadButton button) {
     return (button == SDL_GAMEPAD_BUTTON_NORTH && triangleDown) ||
-        (button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER && shoulderDown);
+        (button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER && shoulderDown) ||
+        (button == SDL_GAMEPAD_BUTTON_WEST && carBoostDown);
 }
 SDL_Joystick* parityGamepadJoystick(SDL_Gamepad* pad) {
     return testingMappedNeutral ? reinterpret_cast<SDL_Joystick*>(&testingMappedNeutral) : SDL_GetGamepadJoystick(pad);
@@ -2707,6 +2776,7 @@ int main(int argc, char** argv) {
         fixture == "ufo" ? "colinUFO" : (fixture == "fireflies" || fixture == "spiral-art" || fixture == "spiral-fountain" || fixture == "spiral-bulb" || fixture == "spiral-bulb-contact" || fixture == "spiral-browser") ? "beckSpiralStaircase" :
         (fixture == "bubbles" || fixture == "water") ? "colinUnderwater" : fixture == "gears" ? "colinFactory" : fixture == "invader" ? "pixeljam4" : fixture == "pixeljam-cannons" ? "pixeljam3" : (fixture == "vic4-launcher" || fixture == "vic4-cannons") ? "vic4_master" : fixture == "vic3-slime" ? "vic3" : fixture == "cardlc" ? "carDLC" : (fixture == "transpose" || fixture == "beck-expander" || fixture == "beck-flames" || fixture == "beck-chasebass") ? "beckCities" : fixture == "beck-people" ? "beckThePeople" : fixture == "craig-bottle" ? "craig1" : (fixture == "rolling" || fixture == "results" || fixture == "editor-palette") ? "campaignTutorial" :         (fixture == "crate" || fixture == "lift" || fixture == "doorsensor" || fixture == "browser") ? "craig2" :
         (fixture == "editing" || fixture == "selection") ? "default_new_level" : "editorTutorialPS3";
+    if (fixture == "car" && std::getenv("SS_CAR_LEVEL")) level = std::getenv("SS_CAR_LEVEL");
     const char* mode = fixture == "editor" || fixture == "editor-stick" ||
         fixture == "editor-note" || guidedEditor() ? "editPlay" :
         (fixture == "editing" || fixture == "selection") ? "edit" : "play";
@@ -2715,6 +2785,10 @@ int main(int argc, char** argv) {
                                          fixture == "editor-toolbox" ? "5000" : fixture == "editing" ? "2200" : fixture == "lift" ? "3000" : fixture == "cardlc" ? "2400" : fixture == "doorsensor" ? "2000" : fixture == "gears" ? "2400" :
                                          fixture == "editor-stick" || fixture == "editor-note" ? "1600" : fixture == "spiral-fountain" ? "600" : (fixture == "spiral-bulb" || fixture == "spiral-bulb-contact") ? "450" : fixture == "rolling" ? "650" : (fixture == "beck-expander" || fixture == "craig-bottle") ? "350" : fixture == "beck-flames" ? "400" : fixture == "pixeljam-cannons" ? "1400" : fixture == "vic4-launcher" ? "500" : fixture == "vic4-cannons" ? "1000" : fixture == "vic3-slime" ? "600" : fixture == "beck-chasebass" ? "2050" : fixture == "beck-people" ? "1000" : fixture == "results" ? "1400" : fixture == "editor-palette" ? "200" : "1000",
                                      "--save-dir", directory};
+    if (fixture == "car" && std::getenv("SS_CAR_LEVELS_DIR")) {
+        args.push_back("--community-levels");
+        args.push_back(std::getenv("SS_CAR_LEVELS_DIR"));
+    }
     if (fixture == "title") {
         // Boot the real PS3 startup/menu path with a profile that has completed the tutorial.
         std::filesystem::copy_file("saves/save.json", std::string(directory) + "/save.json");
@@ -2727,6 +2801,8 @@ int main(int argc, char** argv) {
     const int result = soundshapes_host_entry((int)pointers.size(), pointers.data());
     std::fprintf(stderr, "retail parity %s: entered=%d sustained=%d moved=%d returned=%d selected=%d placed=%d edited=%d played=%d saved=%d reloaded=%d exceptions=%d\n",
                  fixture.c_str(), entered, sustained, moved, returned, selected, placed, edited, played, saved, reloaded, g_scriptExceptions);
+    if (fixture == "car")
+        std::fprintf(stderr, "car player: drawn=%d boostRolling=%d\n", carPlayerDrawn, carBoostRolling);
     std::filesystem::remove_all(directory);
     if (fixture == "results") return result || g_scriptExceptions;
     if (fixture == "editor-palette") return result || g_scriptExceptions || paletteThumbnails != 3;
@@ -2919,6 +2995,8 @@ int main(int argc, char** argv) {
         return result || g_scriptExceptions || !entered || !moved || !returned ||
             !editorLeftPromptVisible || !editorStayedRight;
     if (fixture == "editing") return result || g_scriptExceptions || !entered || !placed || !edited || !played || !returned || !saved || !reloaded;
-    return result || g_scriptExceptions || !entered || !moved || (fixture == "editor" && !selected) ||
+    return result || g_scriptExceptions || !entered || !moved ||
+        (fixture == "car" && (!carPlayerDrawn || (std::getenv("SS_CAR_THRUST") && !carBoostRolling))) ||
+        (fixture == "editor" && !selected) ||
         (fixture != "editor" && (!sustained || !returned));
 }

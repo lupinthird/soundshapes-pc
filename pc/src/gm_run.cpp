@@ -8483,33 +8483,50 @@ int GM_CDECL gm_dlDrawShape(gmThread* a_thread) {
     gmTableObject* shape = a_thread->ParamTable(0);
     if (!self || !shape) return GM_OK;
     gmMachine* machine = a_thread->GetMachine();
-    if (g_drawnPlayer && fieldFloat(g_drawnPlayer, machine, "stickyOn", 1) == 0) {
+    bool playerAura = false, playerEye = false;
+    if (g_drawnPlayer) {
+        const gmVariable eye = g_drawnPlayer->Get(machine, "eyeShape");
+        playerEye = eye.m_type == GM_TABLE && GM_MOBJECT(machine, eye.m_value.m_ref) == shape;
         const gmVariable auras = g_drawnPlayer->Get(machine, "auraShapes");
         if (auras.m_type == GM_TABLE) {
             auto* shapes = (gmTableObject*)GM_MOBJECT(machine, auras.m_value.m_ref);
             for (int i = 0; i < shapes->Count(); ++i) {
                 const gmVariable aura = shapes->Get(i);
-                if (aura.m_type != GM_TABLE || GM_MOBJECT(machine, aura.m_value.m_ref) != shape) continue;
-                const gmVariable primary = g_drawnPlayer->Get(machine, "mainpb");
-                if (primary.m_type != GM_TABLE) break;
-                auto* body = (gmTableObject*)GM_MOBJECT(machine, primary.m_value.m_ref);
-                auto& list = listOf(self);
-                const Aff savedMatrix = list.mats.back();
-                list.mats.back().tx = fieldFloat(body, machine, "x", 0);
-                list.mats.back().ty = fieldFloat(body, machine, "y", 0);
-                const float radius = fieldFloat(g_drawnPlayer, machine, "radius", 0.5f) * 1.3f;
-                std::vector<float> circle{0, 0};
-                for (int point = 0; point <= 64; ++point) {
-                    const float angle = 6.2831853f * point / 64;
-                    circle.insert(circle.end(), {radius * std::cos(angle), radius * std::sin(angle)});
+                if (aura.m_type == GM_TABLE && GM_MOBJECT(machine, aura.m_value.m_ref) == shape) {
+                    playerAura = true;
+                    break;
                 }
-                emitXY(self, kShapeTriangleFan, circle);
-                list.mats.back() = savedMatrix;
-                return GM_OK;
             }
         }
     }
-    emitTexturedShape(machine, self, shape, listOf(self).texture);
+    auto& list = listOf(self);
+    const auto savedColour = list.colors.back();
+    const bool sticky = g_drawnPlayer && fieldFloat(g_drawnPlayer, machine, "stickyOn", 1) != 0;
+    if (playerAura || playerEye) {
+        // Native Player::Draw (0x1a17a4/0x1a2100) uses terrain contrast for
+        // the aura and eye; the obsolete testDraw script uses player_out.
+        Colour colour;
+        if (schemeColour(sticky ? "ground_fill" : "ground_noClimb_fill", colour))
+            list.colors.back() = {colour.r, colour.g, colour.b, savedColour[3]};
+    }
+    const gmVariable primary = playerAura && !sticky ? g_drawnPlayer->Get(machine, "mainpb") : gmVariable(GM_NULL, 0);
+    if (primary.m_type == GM_TABLE) {
+        auto* body = (gmTableObject*)GM_MOBJECT(machine, primary.m_value.m_ref);
+        const Aff savedMatrix = list.mats.back();
+        list.mats.back().tx = fieldFloat(body, machine, "x", 0);
+        list.mats.back().ty = fieldFloat(body, machine, "y", 0);
+        const float radius = fieldFloat(g_drawnPlayer, machine, "radius", 0.5f) * 1.33f;
+        std::vector<float> circle{0, 0};
+        for (int point = 0; point <= 64; ++point) {
+            const float angle = 6.2831853f * point / 64;
+            circle.insert(circle.end(), {radius * std::cos(angle), radius * std::sin(angle)});
+        }
+        emitXY(self, kShapeTriangleFan, circle);
+        list.mats.back() = savedMatrix;
+    } else {
+        emitTexturedShape(machine, self, shape, list.texture);
+    }
+    list.colors.back() = savedColour;
     return GM_OK;
 }
 
@@ -10201,8 +10218,20 @@ int GM_CDECL gm_bodyRotate(gmThread* thread) {
 }
 
 int GM_CDECL gm_bodySetFriction(gmThread* thread) {
-    if (auto* body = thisTable(thread))
-        body->Set(thread->GetMachine(), "friction", gmVariable(std::max(0.0f, thread->ParamFloatOrInt(0, 0))));
+    auto* machine = thread->GetMachine();
+    if (auto* body = thisTable(thread)) {
+        const gmVariable friction(std::max(0.0f, thread->ParamFloatOrInt(0, 0)));
+        body->Set(machine, "friction", friction);
+        const gmVariable value = body->Get(machine, "_hostShapes");
+        if (value.m_type == GM_TABLE) {
+            auto* shapes = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+            for (int i = 0; i < shapes->Count(); ++i) {
+                const gmVariable shape = shapes->Get(i);
+                if (shape.m_type == GM_TABLE)
+                    ((gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref))->Set(machine, "friction", friction);
+            }
+        }
+    }
     return GM_OK;
 }
 
@@ -10680,6 +10709,7 @@ int appendBodyShapes(gmMachine* machine, gmTableObject* body, gmTableObject* def
             copy->Set(machine, "category", gmVariable(category.m_type == GM_INT ? category.m_value.m_int & 65535 : 1));
             copy->Set(machine, "collideWith", gmVariable(mask.m_type == GM_INT ? mask.m_value.m_int & 65535 : 65535));
             copy->Set(machine, "collisionGroup", gmVariable(group));
+            copy->Set(machine, "friction", gmVariable(fieldFloat(def, machine, "friction", 0.2f)));
             copy->Set(machine, "restitution", gmVariable(fieldFloat(def, machine, "restitution", 0)));
             copy->Set(machine, "_hostDensity", gmVariable(fieldFloat(def, machine, "_hostDensity", 0)));
             copy->Set(machine, "_hostBody", gmVariable(body));
@@ -13600,9 +13630,6 @@ int GM_CDECL gm_isInvisible(gmThread* a_thread) {
         const gmVariable flag = self->Get(a_thread->GetMachine(), "_hostInvisible");
         if (flag.m_type == GM_INT) invisible = flag.m_value.m_int;
         else if (flag.m_type == GM_FLOAT) invisible = flag.m_value.m_float != 0.0f;
-        auto* machine = a_thread->GetMachine();
-        auto* player = behaviorForEntityShell(machine, self);
-        if (playerVehicleController(machine, player)) invisible = 1;
     }
     a_thread->PushInt(invisible);
     return GM_OK;
@@ -20860,6 +20887,15 @@ float contactRestitution(gmMachine& machine, const PolySep& contact) {
     return value;
 }
 
+float mixedContactFriction(gmMachine& machine, const PolySep& contact, gmTableObject* body,
+                           gmTableObject* surface, float fallback) {
+    const float a = fieldFloat(contact.movingFixture, &machine, "friction",
+                               fieldFloat(body, &machine, "friction", fallback));
+    const float b = fieldFloat(contact.surfaceFixture, &machine, "friction",
+                               fieldFloat(surface, &machine, "friction", fallback));
+    return std::sqrt(std::max(0.0f, a) * std::max(0.0f, b));
+}
+
 bool separateGround(gmMachine& machine, gmTableObject* entity, float x, float y, float radius, PolySep& result) {
     HostGround ground;
     if (!groundGeometry(machine, entity, ground)) return false;
@@ -21507,8 +21543,7 @@ void applyPlayerContactFriction(gmMachine& machine, const std::vector<HostGround
         const float surfaceVY = fieldFloat(support, &machine, "vy", 0) +
             omega * (contact.qx - fieldFloat(support, &machine, "x", 0));
         const float normalSpeed = (vx - surfaceVX) * contact.nx + (vy - surfaceVY) * contact.ny;
-        const float friction = std::sqrt(std::max(0.0f, fieldFloat(body, &machine, "friction", 0)) *
-            std::max(0.0f, fieldFloat(support, &machine, "friction", 0)));
+        const float friction = mixedContactFriction(machine, contact, body, support, 0);
         const float tx = -contact.ny, ty = contact.nx;
         const float rx = contact.qx - x, ry = contact.qy - y;
         const float tangentArm = rx * ty - ry * tx;
@@ -22316,21 +22351,12 @@ void settleMover(gmMachine& machine, const std::vector<HostGround>& cachedGround
     body->Set(&machine, "vy", gmVariable(vy));
 }
 
-// Box2D mixes fixture frictions as sqrt(a*b); unset fixtures keep the shape
-// definition's reset friction of 0.2 (ELF 0x38084/0x380b0).
-float mixedContactFriction(gmMachine& machine, gmTableObject* body, gmTableObject* surface) {
-    constexpr float defaultFriction = 0.2f;
-    const float a = std::max(0.0f, fieldFloat(body, &machine, "friction", defaultFriction));
-    const float b = std::max(0.0f, surface ? fieldFloat(surface, &machine, "friction", defaultFriction) : defaultFriction);
-    return std::sqrt(a * b);
-}
-
 void resolveBodyContact(gmMachine& machine, gmTableObject* body, const PolySep& contact,
                          float inverseInertia, float surfaceVX, float surfaceVY, gmTableObject* surface,
                          float inverseSurfaceMass = 0, float inverseSurfaceInertia = 0) {
     const float inverseMass = 1 / fieldFloat(body, &machine, "mass", 1);
     const float relativeInverseMass = inverseMass + inverseSurfaceMass;
-    const float friction = mixedContactFriction(machine, body, surface);
+    const float friction = mixedContactFriction(machine, contact, body, surface, 0.2f);
     float x = 0, y = 0, sx = 0, sy = 0;
     bodyWorldMassCenter(&machine, body, x, y);
     bodyWorldMassCenter(&machine, surface, sx, sy);
@@ -26266,12 +26292,12 @@ int runHostSelfTests(const char* only) {
               "vehicle controllers follow the retail vehicle trait rather than a concrete class name");
         stepPlayCamera(machine, 0);
         check(fieldFloat(table("traitMain"), &machine, "currentScreenX", 0) == 1,
-              "an occupied derived vehicle changes screens even while the hidden player proxy is on the previous screen");
+              "an occupied derived vehicle changes screens even while the player is on the previous screen");
         stepHostMotion(machine, 0);
         check(near(fieldFloat(mover, &machine, "x", 0), 40 - 0.3f * std::cos(0.5f) + 0.2f * std::sin(0.5f)) &&
               near(fieldFloat(mover, &machine, "y", 0), 4 - 0.3f * std::sin(0.5f) - 0.2f * std::cos(0.5f)) &&
               near(fieldFloat(mover, &machine, "vx", 0), 0.03f),
-              "the hidden player follows the vehicle's authored offset and motion, not the normal car's seat");
+              "the player follows the vehicle's authored offset and motion, not the normal car's seat");
         if (!script("traitVehicle.getIsVehicle=function(){return false;};")) return 1;
         check(!playerVehicleController(&machine, table("player")),
               "replacing a constructor-installed vehicle trait invalidates cached controller classification");
@@ -32512,7 +32538,7 @@ void checkCarGameplay(gmMachine& machine, int frame, int& failures) {
         const gmVariable list = machine.GetGlobals()->Get(&machine, "__ss_carPlayerDraw");
         if (list.m_type != GM_TABLE ||
             drawListTriangles(drawListIndex((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref))).empty() != hidden) {
-            std::fprintf(stderr, "FAIL: vehicle entry hides actual player graphics and exit restores them\n");
+            std::fprintf(stderr, "FAIL: actual player graphics do not match visibility\n");
             ++failures;
         }
     };
@@ -32608,12 +32634,12 @@ void checkCarGameplay(gmMachine& machine, int frame, int& failures) {
                 " position ",__ss_car.mainpb.getPos().x," ",__ss_car.mainpb.getPos().y,
                 " player ",p.mainpb.getPos().x," ",p.mainpb.getPos().y," speed ",__ss_car.mainpb.getSpeed());
             assert(p.isEntityControlled() && ?__ss_car.controlledPlayer);
-            assert(p.Entity.isInvisible());
+            assert(!p.Entity.isInvisible());
             assert(__ss_car.PhysicsData.getNumBodies()==3);
             global __ss_carStart=__ss_car.mainpb.getPos();
             global __ss_carCruise=__ss_car.mainpb.getSpeed();
         )", "real checkpoint contact spawns a three-body car and enters through retail collision callbacks");
-        checkPlayerDraw(true);
+        checkPlayerDraw(false);
         std::vector<HostGround> floors;
         auto* all = entityAllTable(&machine);
         for (int i = 0; all && i < all->Count(); ++i) {
@@ -32849,11 +32875,11 @@ void checkCarGameplay(gmMachine& machine, int frame, int& failures) {
             assert(?__ss_explodingCar.controlledPlayer && m.player.isEntityControlled());
             assert(__ss_explodingCar.getTypeName()=="Platformer_EntityPacks_ExplodingCarVehicle");
             assert(__ss_explodingCar.shouldKillPlayerWhenUpsideDown());
-            assert(m.player.Entity.isInvisible());
+            assert(!m.player.Entity.isInvisible());
             global __ss_explodingStartScreen=5;
             global __ss_explodingCrossed=false;
         )", "the retail checkpoint creates and enters the actual derived exploding vehicle");
-        checkPlayerDraw(true);
+        checkPlayerDraw(false);
     } else if (frame == 1660) {
         hostKey(SDL_SCANCODE_RIGHT, false);
         run(R"(
@@ -32869,14 +32895,14 @@ void checkCarGameplay(gmMachine& machine, int frame, int& failures) {
             if(screen!=__ss_explodingStartScreen && !__ss_explodingCrossed) {
                 assert(m.currentScreenX==screen && m.currentScreenY==m.getScreenY(c.mainpb.getPos().y));
                 assert(m.player.isEntityControlled() && ?c.controlledPlayer);
-                assert(m.player.Entity.isInvisible());
+                assert(!m.player.Entity.isInvisible());
                 local expected=c.mainpb.getPos()+MATHUTIL_Rotate(c.relativePlayerPos,
                     MATHUTIL_GetAngleRad(c.mainpb.getDir()));
                 assert(m.player.mainpb.getPos().distance(expected)<0.001);
                 global __ss_explodingCrossed=true;
                 GameSystem.trace("exploding vehicle crossed: ",screen," x ",c.mainpb.getPos().x);
             }
-        )", "derived-vehicle camera, hidden-player pose, and occupied control agree at the real crossing");
+        )", "derived-vehicle camera, player pose, and occupied control agree at the real crossing");
     }
     if (frame >= 360 && frame < 399) {
         run(R"(
@@ -34056,6 +34082,8 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 2);
     SDL_Window* window = createGameWindow();
     Draw draw;
+    // Renderer initialization at ELF 0x566a8 sets cellVideoOutSetGamma(PRIMARY, 1.1f).
+    draw.setOutputGamma(1.1f);
     bool drawReady = window && draw.init(window);
     if (!drawReady) {
         std::fprintf(stderr, "multisampled OpenGL window failed (%s); using single-sample rendering\n", SDL_GetError());
