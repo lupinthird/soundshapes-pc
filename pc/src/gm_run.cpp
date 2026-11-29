@@ -12,6 +12,9 @@
 #include "gmUserObject.h"
 #include "gmStringLib.h"
 #include "vfs.hpp"
+#ifdef SS_BOX2D_EXPERIMENT
+#include "box2d_world_bridge.hpp"
+#endif
 
 #include <set>
 #include <SDL3/SDL.h>
@@ -39,6 +42,7 @@
 #include <ctime>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -58,12 +62,48 @@
 
 namespace {
 
+#ifdef SS_BOX2D_EXPERIMENT
+struct Box2DActiveFixtures {
+    gmMachine* machine;
+    b2World* world;
+    std::unordered_multimap<gmTableObject*, b2Fixture*> fixtures;
+    std::unordered_set<gmTableObject*> armed;
+};
+Box2DActiveFixtures* g_box2dActiveFixtures = nullptr;
+b2Contact* g_box2dPendingContactSideB = nullptr;
+struct Box2DSeparationContext {
+    gmMachine* machine;
+    gmTableObject *a, *b, *physicsA, *physicsB;
+    b2Contact* contact;
+    Box2DWorldBridge::Contact record;
+    bool firstSide;
+};
+Box2DSeparationContext* g_box2dSeparation = nullptr;
+bool box2dSetFixtureSensor(gmMachine& machine, gmTableObject* shape, bool sensor);
+void box2dSetBodyBullet(gmMachine& machine, gmTableObject* body, bool bullet);
+void box2dSetJointCollision(gmMachine& machine, gmTableObject* joint, bool collidable);
+void box2dSetRelativeJointVelocity(gmMachine& machine, gmTableObject* joint, float x, float y);
+void box2dRetireJoint(gmMachine& machine, gmTableObject* joint);
+void box2dRetireBody(gmMachine& machine, gmTableObject* body);
+bool box2dApplyCallbackForce(gmMachine& machine, gmTableObject* body, float x, float y,
+                             bool hasPoint, float px, float py);
+b2Body* box2dBody(gmMachine& machine, gmTableObject* body);
+bool box2dBodyLocked(gmMachine& machine, gmTableObject* body, bool wake);
+void box2dSetBodyPosition(gmMachine& machine, gmTableObject* body, float x, float y);
+void box2dSetBodyAngle(gmMachine& machine, gmTableObject* body, float angle);
+void box2dSetBodyMass(gmMachine& machine, gmTableObject* body);
+void box2dSetBodyVelocity(gmMachine& machine, gmTableObject* body, float x, float y, bool wake);
+void box2dSetBodyAngularVelocity(gmMachine& machine, gmTableObject* body, float velocity);
+bool box2dProbeEnabled();
+#endif
+
 gmTableObject* thisTable(gmThread* thread);
 gmTableObject* physicsBodyList(gmMachine* machine, gmTableObject* physics);
 gmTableObject* jointRegistry(gmMachine* machine);
 float fieldFloat(gmTableObject* table, gmMachine* machine, const char* key, float fallback);
 int fieldShapeID(gmTableObject* table, gmMachine* machine, const char* key);
 int paramShapeID(gmThread* thread, int index, int fallback = -1);
+void wakeBody(gmMachine* machine, gmTableObject* body);
 bool vecXY(gmMachine* machine, const gmVariable& value, float& x, float& y);
 bool bodyHasCategory(gmMachine* machine, gmTableObject* body, int category);
 float gameRandomRange(float low, float high);
@@ -143,6 +183,41 @@ int GM_CDECL gm_jointConstraint(gmThread* thread) {
     return GM_OK;
 }
 
+int GM_CDECL gm_jointSetPinMotor(gmThread* thread) {
+    auto* joint = thisTable(thread);
+    auto* machine = thread->GetMachine();
+    if (!joint || (thread->GetNumParams() != 1 && thread->GetNumParams() != 3))
+        return GM_EXCEPTION;
+    const bool enabled = thread->ParamInt(0, 0) != 0;
+    float speed = 0;
+    float torque = 0;
+    if (thread->GetNumParams() == 3) {
+        speed = thread->ParamFloatOrInt(1, 0);
+        torque = thread->ParamFloatOrInt(2, 0);
+    }
+    joint->Set(machine, "_hostPinMotorEnabled", gmVariable(enabled ? 1 : 0));
+    joint->Set(machine, "_hostPinMotorSpeed", gmVariable(speed));
+    joint->Set(machine, "_hostPinMotorTorque", gmVariable(torque));
+    return GM_OK;
+}
+
+void snapshotJointDefinition(gmMachine* machine, gmTableObject* joint) {
+#ifdef SS_BOX2D_EXPERIMENT
+    if (!box2dProbeEnabled()) return;
+    for (const auto& [source, target] : {
+            std::pair{"angularConstraint", "_hostLiveAngularConstraint"},
+            std::pair{"lower", "_hostLiveLower"},
+            std::pair{"upper", "_hostLiveUpper"},
+            std::pair{"_hostPinMotorEnabled", "_hostLivePinMotorEnabled"},
+            std::pair{"_hostPinMotorSpeed", "_hostLivePinMotorSpeed"},
+            std::pair{"_hostPinMotorTorque", "_hostLivePinMotorTorque"},
+            std::pair{"needsHighAccuracy", "_hostLiveHighAccuracy"}})
+        joint->Set(machine, target, gmVariable(fieldFloat(joint, machine, source, 0)));
+    joint->Set(machine, "bodiesCollidable", gmVariable((int)fieldFloat(
+        joint, machine, "_hostJointCollidableDef", fieldFloat(joint, machine, "bodiesCollidable", 0))));
+#endif
+}
+
 int setupJoint(gmThread* thread, bool pin) {
     auto* joint = thisTable(thread);
     auto* machine = thread->GetMachine();
@@ -168,6 +243,7 @@ int setupJoint(gmThread* thread, bool pin) {
     }
     joint->Set(machine, "_reference", gmVariable((b ? fieldFloat(b, machine, "ang", 0) : 0) -
         fieldFloat(a, machine, "ang", 0)));
+    snapshotJointDefinition(machine, joint);
     joint->Set(machine, "_ready", gmVariable(1));
     return GM_OK;
 }
@@ -176,6 +252,50 @@ int GM_CDECL gm_jointSetup(gmThread* thread) { return setupJoint(thread, false);
 int GM_CDECL gm_jointSetupPin(gmThread* thread) { return setupJoint(thread, true); }
 
 constexpr int kDistanceJointType = 3;
+constexpr int kPinJointType = 9;
+constexpr int kRelativeJointType = 10;
+
+int GM_CDECL gm_jointSetupRelative(gmThread* thread) {
+    auto* machine = thread->GetMachine();
+    auto* joint = thisTable(thread);
+    if (!joint || thread->GetNumParams() != 2 || thread->ParamType(0) != GM_TABLE ||
+        thread->ParamType(1) != GM_TABLE || fieldFloat(joint, machine, "_retired", 0) != 0 ||
+        (int)fieldFloat(joint, machine, "type", -1) != kRelativeJointType)
+        return GM_EXCEPTION;
+    auto* a = thread->ParamTable(0);
+    auto* b = thread->ParamTable(1);
+    if (a == b || fieldFloat(a, machine, "_hostRetired", 0) != 0 ||
+        fieldFloat(b, machine, "_hostRetired", 0) != 0) return GM_EXCEPTION;
+    float vx = fieldFloat(a, machine, "vx", 0), vy = fieldFloat(a, machine, "vy", 0);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (b2Body* native = box2dBody(*machine, a)) {
+        vx = native->GetLinearVelocity().x;
+        vy = native->GetLinearVelocity().y;
+    }
+#endif
+    joint->Set(machine, "_a", gmVariable(a));
+    joint->Set(machine, "_b", gmVariable(b));
+    joint->Set(machine, "_hostRelativePreviousVX", gmVariable(vx));
+    joint->Set(machine, "_hostRelativePreviousVY", gmVariable(vy));
+    snapshotJointDefinition(machine, joint);
+    joint->Set(machine, "_ready", gmVariable(1));
+    return GM_OK;
+}
+
+int GM_CDECL gm_jointSetRelativeVel(gmThread* thread) {
+    auto* machine = thread->GetMachine();
+    auto* joint = thisTable(thread);
+    float x = 0, y = 0;
+    if (!joint || (int)fieldFloat(joint, machine, "type", -1) != kRelativeJointType ||
+        thread->GetNumParams() != 1 || !vecXY(machine, thread->Param(0), x, y))
+        return GM_EXCEPTION;
+    joint->Set(machine, "_hostRelativeVX", gmVariable(x));
+    joint->Set(machine, "_hostRelativeVY", gmVariable(y));
+#ifdef SS_BOX2D_EXPERIMENT
+    box2dSetRelativeJointVelocity(*machine, joint, x, y);
+#endif
+    return GM_OK;
+}
 
 // Box2D b2DistanceJointDef::Initialize: the rest length is the distance between the world anchors.
 int GM_CDECL gm_jointSetupDistance(gmThread* thread) {
@@ -207,13 +327,22 @@ int GM_CDECL gm_jointSetupDistance(gmThread* thread) {
     }
     joint->Set(machine, "_distance", gmVariable(std::hypot(anchors[1][0] - anchors[0][0],
         anchors[1][1] - anchors[0][1])));
+    snapshotJointDefinition(machine, joint);
     joint->Set(machine, "_ready", gmVariable(1));
     return GM_OK;
 }
 
 int GM_CDECL gm_jointSetBodiesCollidable(gmThread* thread) {
-    if (auto* joint = thisTable(thread))
-        joint->Set(thread->GetMachine(), "bodiesCollidable", gmVariable(thread->ParamInt(0, 0) ? 1 : 0));
+    if (auto* joint = thisTable(thread)) {
+        auto* machine = thread->GetMachine();
+        const bool collidable = thread->ParamInt(0, 0) != 0;
+        if (fieldFloat(joint, machine, "_ready", 0) == 0)
+            joint->Set(machine, "_hostJointCollidableDef", gmVariable(collidable ? 1 : 0));
+        joint->Set(machine, "bodiesCollidable", gmVariable(collidable ? 1 : 0));
+#ifdef SS_BOX2D_EXPERIMENT
+        box2dSetJointCollision(*machine, joint, collidable);
+#endif
+    }
     return GM_OK;
 }
 
@@ -224,7 +353,7 @@ int GM_CDECL gm_jointIsBodiesCollidable(gmThread* thread) {
 
 int GM_CDECL gm_jointSetHighAccuracy(gmThread* thread) {
     if (auto* joint = thisTable(thread))
-        joint->Set(thread->GetMachine(), "needsHighAccuracy", gmVariable(thread->ParamInt(0, 0) ? 1 : 0));
+        joint->Set(thread->GetMachine(), "needsHighAccuracy", gmVariable(1));
     return GM_OK;
 }
 
@@ -238,11 +367,17 @@ int GM_CDECL gm_createJoint(gmThread* thread) {
     bindMethod(machine, joint, "setupJoint", gm_jointSetup);
     bindMethod(machine, joint, "setupPinJoint", gm_jointSetupPin);
     bindMethod(machine, joint, "setupDistanceJoint", gm_jointSetupDistance);
+    bindMethod(machine, joint, "setupRelativeJoint", gm_jointSetupRelative);
     bindMethod(machine, joint, "setIsBodiesCollidable", gm_jointSetBodiesCollidable);
     bindMethod(machine, joint, "isBodiesCollidable", gm_jointIsBodiesCollidable);
     bindMethod(machine, joint, "setIsNeedsHighAccuracy", gm_jointSetHighAccuracy);
     bindMethod(machine, joint, "setRevoluteAngularConstraint", gm_jointConstraint);
     bindMethod(machine, joint, "setPinAngularConstraint", gm_jointConstraint);
+    bindMethod(machine, joint, "setPinMotor", gm_jointSetPinMotor);
+    bindMethod(machine, joint, "setRelativeVel", gm_jointSetRelativeVel);
+    joint->Set(machine, "_hostPinMotorEnabled", gmVariable(0));
+    joint->Set(machine, "_hostPinMotorSpeed", gmVariable(0.0f));
+    joint->Set(machine, "_hostPinMotorTorque", gmVariable(0.0f));
     auto* joints = jointRegistry(machine);
     joints->Set(machine, joints->Count(), gmVariable(joint));
     thread->PushTable(joint);
@@ -280,6 +415,9 @@ void retireJoints(gmMachine* machine, gmTableObject* body, gmTableObject* target
         }
         if (!remove) remaining->Set(machine, remaining->Count(), value);
         else {
+#ifdef SS_BOX2D_EXPERIMENT
+            box2dRetireJoint(*machine, joint);
+#endif
             for (const char* key : {"_a", "_b"}) {
                 const gmVariable value = joint->Get(machine, key);
                 if (value.m_type != GM_TABLE) continue;
@@ -9918,6 +10056,11 @@ int GM_CDECL gm_bodySetPos(gmThread* a_thread) {
     float x = 0.0f, y = 0.0f;
     paramVec(a_thread, 0, x, y);
     gmMachine* machine = a_thread->GetMachine();
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dBodyLocked(*machine, self, true)) return GM_OK;
+    if (box2dBody(*machine, self)) wakeBody(machine, self);
+    box2dSetBodyPosition(*machine, self, x, y);
+#endif
     self->Set(machine, "x", gmVariable(x));
     self->Set(machine, "y", gmVariable(y));
     return GM_OK;
@@ -9926,21 +10069,44 @@ int GM_CDECL gm_bodySetPos(gmThread* a_thread) {
 int GM_CDECL gm_bodyGetPos(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
     gmMachine* machine = a_thread->GetMachine();
-    const float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
-    const float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+    float x = self ? fieldFloat(self, machine, "x", 0.0f) : 0.0f;
+    float y = self ? fieldFloat(self, machine, "y", 0.0f) : 0.0f;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+        if (b2Body* native = box2dBody(*machine, self)) {
+            x = native->GetPosition().x;
+            y = native->GetPosition().y;
+        }
+    }
+#endif
     a_thread->Push(makeVec(machine, x, y));
     return GM_OK;
 }
 
 int GM_CDECL gm_bodySetDir(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    if (self) self->Set(a_thread->GetMachine(), "ang", gmVariable(paramAngle(a_thread)));
+    if (self) {
+        auto* machine = a_thread->GetMachine();
+        const float angle = paramAngle(a_thread);
+#ifdef SS_BOX2D_EXPERIMENT
+        if (fieldFloat(self, machine, "rotationResponse", 1) != 0) {
+            if (box2dBodyLocked(*machine, self, false)) return GM_OK;
+            box2dSetBodyAngle(*machine, self, angle);
+        }
+#endif
+        self->Set(machine, "ang", gmVariable(angle));
+    }
     return GM_OK;
 }
 
 int GM_CDECL gm_bodyGetDir(gmThread* a_thread) {
     gmTableObject* self = thisTable(a_thread);
-    const float ang = self ? fieldFloat(self, a_thread->GetMachine(), "ang", 0.0f) : 0.0f;
+    float ang = self ? fieldFloat(self, a_thread->GetMachine(), "ang", 0.0f) : 0.0f;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == a_thread->GetMachine() &&
+        fieldFloat(self, a_thread->GetMachine(), "rotationResponse", 1) != 0)
+        if (b2Body* native = box2dBody(*a_thread->GetMachine(), self)) ang = native->GetAngle();
+#endif
     a_thread->Push(makeVec(a_thread->GetMachine(), std::cos(ang), std::sin(ang)));
     return GM_OK;
 }
@@ -10038,8 +10204,17 @@ int GM_CDECL gm_bodyGetVel(gmThread* a_thread) {
         if (primary.m_type == GM_TABLE && GM_MOBJECT(machine, primary.m_value.m_ref) == self)
             playerSurfaceVelocity(machine, g_drawnPlayer, sx, sy);
     }
-    a_thread->Push(makeVec(machine, self ? fieldFloat(self, machine, "vx", 0) - sx : 0,
-                                 self ? fieldFloat(self, machine, "vy", 0) - sy : 0));
+    float vx = self ? fieldFloat(self, machine, "vx", 0) : 0;
+    float vy = self ? fieldFloat(self, machine, "vy", 0) : 0;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dBody(*machine, self)) sx = sy = 0;
+    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine)
+        if (b2Body* native = box2dBody(*machine, self)) {
+            vx = native->GetLinearVelocity().x;
+            vy = native->GetLinearVelocity().y;
+        }
+#endif
+    a_thread->Push(makeVec(machine, vx - sx, vy - sy));
     return GM_OK;
 }
 
@@ -10066,7 +10241,18 @@ int GM_CDECL gm_bodyGetSpeed(gmThread* thread) {
         if (primary.m_type == GM_TABLE && GM_MOBJECT(machine, primary.m_value.m_ref) == body)
             playerSurfaceVelocity(machine, g_drawnPlayer, sx, sy);
     }
-    thread->PushFloat(body ? std::hypot(fieldFloat(body, machine, "vx", 0) - sx, fieldFloat(body, machine, "vy", 0) - sy) : 0);
+    float vx = body ? fieldFloat(body, machine, "vx", 0) : 0;
+    float vy = body ? fieldFloat(body, machine, "vy", 0) : 0;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dBody(*machine, body)) sx = sy = 0;
+    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+        if (b2Body* native = box2dBody(*machine, body)) {
+            vx = native->GetLinearVelocity().x;
+            vy = native->GetLinearVelocity().y;
+        }
+    }
+#endif
+    thread->PushFloat(std::hypot(vx - sx, vy - sy));
     return GM_OK;
 }
 
@@ -10083,6 +10269,9 @@ int GM_CDECL gm_bodySetVel(gmThread* a_thread) {
     paramVec(a_thread, 0, x, y);
     gmMachine* machine = a_thread->GetMachine();
     if (x != 0 || y != 0) wakeBody(machine, self);
+#ifdef SS_BOX2D_EXPERIMENT
+    box2dSetBodyVelocity(*machine, self, x, y, x != 0 || y != 0);
+#endif
     self->Set(machine, "vx", gmVariable(x));
     self->Set(machine, "vy", gmVariable(y));
     return GM_OK;
@@ -10093,12 +10282,28 @@ int GM_CDECL gm_bodySetSpeed(gmThread* a_thread) {
     if (!self) return GM_OK;
     gmMachine* machine = a_thread->GetMachine();
     const float speed = a_thread->ParamFloatOrInt(0, 0.0f);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (speed != 0 && !box2dBody(*machine, self)) wakeBody(machine, self);
+#else
     if (speed != 0) wakeBody(machine, self);
+#endif
     const float ang = fieldFloat(self, machine, "ang", 0.0f);
-    const float vx = fieldFloat(self, machine, "vx", 0), vy = fieldFloat(self, machine, "vy", 0);
+    float vx = fieldFloat(self, machine, "vx", 0), vy = fieldFloat(self, machine, "vy", 0);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine)
+        if (b2Body* native = box2dBody(*machine, self)) {
+            vx = native->GetLinearVelocity().x;
+            vy = native->GetLinearVelocity().y;
+        }
+#endif
     const float current = std::hypot(vx, vy);
-    self->Set(machine, "vx", gmVariable((current > 0 ? vx / current : std::cos(ang)) * speed));
-    self->Set(machine, "vy", gmVariable((current > 0 ? vy / current : std::sin(ang)) * speed));
+    const float nextX = (current > 0 ? vx / current : std::cos(ang)) * speed;
+    const float nextY = (current > 0 ? vy / current : std::sin(ang)) * speed;
+#ifdef SS_BOX2D_EXPERIMENT
+    box2dSetBodyVelocity(*machine, self, nextX, nextY, false);
+#endif
+    self->Set(machine, "vx", gmVariable(nextX));
+    self->Set(machine, "vy", gmVariable(nextY));
     return GM_OK;
 }
 
@@ -10109,6 +10314,9 @@ int GM_CDECL gm_bodySetMass(gmThread* thread) {
     const float mass = thread->ParamFloatOrInt(0, 1);
     const float previousMass = fieldFloat(body, machine, "mass", 1);
     if (mass == previousMass) return GM_OK;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dBodyLocked(*machine, body, false)) return GM_OK;
+#endif
     body->Set(machine, "mass", gmVariable(mass));
     if (fieldFloat(body, machine, "_hostDensityMass", 0) != 0) {
         const float cx = fieldFloat(body, machine, "_hostMassCenterX", 0);
@@ -10123,12 +10331,37 @@ int GM_CDECL gm_bodySetMass(gmThread* thread) {
         body->Set(machine, "_hostCarrierBody", gmVariable(GM_NULL, 0));
         body->Set(machine, "_hostCarrierEntity", gmVariable(GM_NULL, 0));
     }
+#ifdef SS_BOX2D_EXPERIMENT
+    box2dSetBodyMass(*machine, body);
+#endif
     return GM_OK;
 }
 
 int GM_CDECL gm_bodyGetMass(gmThread* thread) {
     auto* body = thisTable(thread);
     thread->PushFloat(body ? fieldFloat(body, thread->GetMachine(), "mass", 1) : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodySetIsBullet(gmThread* a_thread) {
+    GM_CHECK_NUM_PARAMS(1);
+    auto* machine = a_thread->GetMachine();
+    if (auto* body = thisTable(a_thread)) {
+        const gmVariable value = a_thread->Param(0, gmVariable(0));
+        // The native binding tests the raw value word, including float negative zero.
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value.m_value, sizeof(bits));
+        const bool bullet = bits != 0;
+        body->Set(machine, "_hostBullet", gmVariable(bullet ? 1 : 0));
+#ifdef SS_BOX2D_EXPERIMENT
+        box2dSetBodyBullet(*machine, body, bullet);
+#endif
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_bodyIsBullet(gmThread* thread) {
+    thread->PushFloat(fieldFloat(thisTable(thread), thread->GetMachine(), "_hostBullet", 0) != 0 ? 1.0f : 0.0f);
     return GM_OK;
 }
 
@@ -10227,8 +10460,17 @@ int GM_CDECL gm_bodySetFriction(gmThread* thread) {
             auto* shapes = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
             for (int i = 0; i < shapes->Count(); ++i) {
                 const gmVariable shape = shapes->Get(i);
-                if (shape.m_type == GM_TABLE)
-                    ((gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref))->Set(machine, "friction", friction);
+                if (shape.m_type == GM_TABLE) {
+                    auto* fixture = (gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref);
+                    fixture->Set(machine, "friction", friction);
+#ifdef SS_BOX2D_EXPERIMENT
+                    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+                        const auto [first, last] = g_box2dActiveFixtures->fixtures.equal_range(fixture);
+                        for (auto it = first; it != last; ++it)
+                            it->second->SetFriction(friction.m_value.m_float);
+                    }
+#endif
+                }
             }
         }
     }
@@ -10244,9 +10486,17 @@ int GM_CDECL gm_bodySetRestitution(gmThread* thread) {
         auto* shapes = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
         for (int i = 0; i < shapes->Count(); ++i) {
             const gmVariable shape = shapes->Get(i);
-            if (shape.m_type == GM_TABLE)
-                ((gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref))->Set(
-                    machine, "restitution", gmVariable(thread->ParamFloatOrInt(0, 0)));
+            if (shape.m_type == GM_TABLE) {
+                auto* fixture = (gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref);
+                const float restitution = thread->ParamFloatOrInt(0, 0);
+                fixture->Set(machine, "restitution", gmVariable(restitution));
+#ifdef SS_BOX2D_EXPERIMENT
+                if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+                    const auto [first, last] = g_box2dActiveFixtures->fixtures.equal_range(fixture);
+                    for (auto it = first; it != last; ++it) it->second->SetRestitution(restitution);
+                }
+#endif
+            }
         }
     }
     return GM_OK;
@@ -10274,9 +10524,19 @@ int GM_CDECL gm_bodyDisableRestitution(gmThread* thread) {
         auto* shapes = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
         for (int i = 0; i < shapes->Count(); ++i) {
             const gmVariable shape = shapes->Get(i);
-            if (shape.m_type == GM_TABLE)
-                ((gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref))->Set(
-                    machine, "_hostDisableRestitution", gmVariable(1));
+            if (shape.m_type == GM_TABLE) {
+                auto* fixture = (gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref);
+                fixture->Set(machine, "_hostDisableRestitution", gmVariable(1));
+#ifdef SS_BOX2D_EXPERIMENT
+                if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+                    const auto [first, last] = g_box2dActiveFixtures->fixtures.equal_range(fixture);
+                    for (auto it = first; it != last; ++it) {
+                        it->second->SetRestitutionDisabled(true);
+                        g_box2dActiveFixtures->armed.insert(fixture);
+                    }
+                }
+#endif
+            }
         }
     }
     return GM_OK;
@@ -10289,12 +10549,20 @@ int GM_CDECL gm_shapeSetRestitution(gmThread* thread) {
     return GM_OK;
 }
 
+int GM_CDECL gm_shapeSetFrictionForPlayer(gmThread* thread) {
+    if (thread->GetNumParams() < 1) return GM_EXCEPTION;
+    if (auto* definition = thisTable(thread))
+        definition->Set(thread->GetMachine(), "frictionForPlayer",
+                        gmVariable(thread->ParamFloatOrInt(0, 0)));
+    return GM_OK;
+}
+
 int GM_CDECL gm_shapeGetRestitution(gmThread* thread) {
     thread->PushFloat(fieldFloat(thisTable(thread), thread->GetMachine(), "restitution", 0));
     return GM_OK;
 }
 
-float bodyInverseInertia(gmMachine* machine, gmTableObject* body);
+float bodyInverseInertia(gmMachine* machine, gmTableObject* body, bool localSpace = false);
 void refreshBodyRayBounds(gmMachine* machine, gmTableObject* body);
 void rebuildBodyDensityMass(gmMachine* machine, gmTableObject* body);
 bool appendedShapesHaveMass(gmMachine* machine, gmTableObject* body, int first);
@@ -10338,6 +10606,14 @@ int GM_CDECL gm_bodySetRotationResponse(gmThread* thread) {
 
 int GM_CDECL gm_bodyGetRotateVel(gmThread* thread) {
     auto* body = thisTable(thread);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == thread->GetMachine() &&
+        fieldFloat(body, thread->GetMachine(), "rotationResponse", 1) != 0)
+        if (b2Body* native = box2dBody(*thread->GetMachine(), body)) {
+            thread->PushFloat(native->GetAngularVelocity());
+            return GM_OK;
+        }
+#endif
     thread->PushFloat(body ? fieldFloat(body, thread->GetMachine(), "rotateVel", 0) : 0);
     return GM_OK;
 }
@@ -10345,7 +10621,15 @@ int GM_CDECL gm_bodyGetRotateVel(gmThread* thread) {
 int GM_CDECL gm_bodySetRotateVel(gmThread* thread) {
     if (auto* body = thisTable(thread)) {
         const float velocity = thread->ParamFloatOrInt(0, 0);
-        if (velocity != 0) wakeBody(thread->GetMachine(), body);
+        if (velocity != 0
+#ifdef SS_BOX2D_EXPERIMENT
+            || box2dBody(*thread->GetMachine(), body)
+#endif
+            ) wakeBody(thread->GetMachine(), body);
+#ifdef SS_BOX2D_EXPERIMENT
+        if (fieldFloat(body, thread->GetMachine(), "rotationResponse", 1) != 0)
+            box2dSetBodyAngularVelocity(*thread->GetMachine(), body, velocity);
+#endif
         body->Set(thread->GetMachine(), "rotateVel", gmVariable(velocity));
     }
     return GM_OK;
@@ -10372,11 +10656,15 @@ int GM_CDECL gm_bodyApplyForce(gmThread* thread) {
     wakeBody(machine, body);
     if (fieldFloat(body, machine, "mass", 1) <= 0) return GM_OK;
     body->Set(machine, "_hostForceDriven", gmVariable(1));
+    float px = 0, py = 0;
+    const bool hasPoint = thread->GetNumParams() > 1 && thread->ParamType(1) == GM_TABLE;
+    if (hasPoint) paramVec(thread, 1, px, py);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dApplyCallbackForce(*machine, body, x, y, hasPoint, px, py)) return GM_OK;
+#endif
     body->Set(machine, "_hostForceX", gmVariable(fieldFloat(body, machine, "_hostForceX", 0) + x));
     body->Set(machine, "_hostForceY", gmVariable(fieldFloat(body, machine, "_hostForceY", 0) + y));
-    float px = 0, py = 0;
-    if (thread->GetNumParams() > 1 && thread->ParamType(1) == GM_TABLE) {
-        paramVec(thread, 1, px, py);
+    if (hasPoint) {
         float cx = 0, cy = 0;
         bodyWorldMassCenter(machine, body, cx, cy);
         const float torque = (px - cx) * y - (py - cy) * x;
@@ -10710,6 +10998,7 @@ int appendBodyShapes(gmMachine* machine, gmTableObject* body, gmTableObject* def
             copy->Set(machine, "collideWith", gmVariable(mask.m_type == GM_INT ? mask.m_value.m_int & 65535 : 65535));
             copy->Set(machine, "collisionGroup", gmVariable(group));
             copy->Set(machine, "friction", gmVariable(fieldFloat(def, machine, "friction", 0.2f)));
+            copy->Set(machine, "frictionForPlayer", gmVariable(fieldFloat(def, machine, "frictionForPlayer", 0.3f)));
             copy->Set(machine, "restitution", gmVariable(fieldFloat(def, machine, "restitution", 0)));
             copy->Set(machine, "_hostDensity", gmVariable(fieldFloat(def, machine, "_hostDensity", 0)));
             copy->Set(machine, "_hostBody", gmVariable(body));
@@ -11004,6 +11293,8 @@ gmVariable makeBody(gmMachine* machine) {
     bindMethod(machine, body, "rotate", gm_bodyRotate);
     bindMethod(machine, body, "setMass", gm_bodySetMass);
     bindMethod(machine, body, "getMass", gm_bodyGetMass);
+    bindMethod(machine, body, "setIsBullet", gm_bodySetIsBullet);
+    bindMethod(machine, body, "isBullet", gm_bodyIsBullet);
     bindMethod(machine, body, "setFriction", gm_bodySetFriction);
     bindMethod(machine, body, "setRestitution", gm_bodySetRestitution);
     bindMethod(machine, body, "getRestitution", gm_bodyGetRestitution);
@@ -11747,10 +12038,77 @@ int GM_CDECL gm_getBody(gmThread* a_thread) {
     return GM_OK;
 }
 
+void retirePhysicsBodyData(gmMachine* machine, gmTableObject* body) {
+    body->Set(machine, "_hostRetired", gmVariable(1));
+    body->Set(machine, "collidable", gmVariable(0));
+    body->Set(machine, "vx", gmVariable(0.0f));
+    body->Set(machine, "vy", gmVariable(0.0f));
+    const gmVariable registry = machine->GetGlobals()->Get(machine, "__ss_shapesByID");
+    const gmVariable shapes = body->Get(machine, "_hostShapes");
+    if (registry.m_type == GM_TABLE && shapes.m_type == GM_TABLE) {
+        auto* indexed = (gmTableObject*)GM_MOBJECT(machine, registry.m_value.m_ref);
+        auto* items = (gmTableObject*)GM_MOBJECT(machine, shapes.m_value.m_ref);
+        for (int j = 0; j < items->Count(); ++j) {
+            const gmVariable shape = items->Get(j);
+            if (shape.m_type != GM_TABLE) continue;
+            const int id = fieldShapeID((gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref), machine, "_hostShapeID");
+            indexed->Set(machine, id, gmVariable(GM_NULL, 0));
+        }
+    }
+    body->Set(machine, "_hostShapes", gmVariable(GM_NULL, 0));
+    for (auto it = g_bodiesById.begin(); it != g_bodiesById.end();) {
+        if (it->second != body) { ++it; continue; }
+        it = g_bodiesById.erase(it);
+        if (machine->IsCPPOwnedGMObject(body)) machine->RemoveCPPOwnedGMObject(body);
+    }
+}
+
 void removePhysicsBodies(gmMachine* machine, gmTableObject* physics, int index) {
     if (!physics) return;
     auto* bodies = physicsBodyList(machine, physics);
     if (index < -1 || index >= bodies->Count()) return;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dProbeEnabled()) {
+        auto* roots = machine->AllocTableObject();
+        machine->AddCPPOwnedGMObject(roots);
+        struct RootGuard {
+            gmMachine* machine;
+            gmTableObject* roots;
+            ~RootGuard() { machine->RemoveCPPOwnedGMObject(roots); }
+        } guard{machine, roots};
+        roots->Set(machine, "physics", gmVariable(physics));
+        auto* targets = machine->AllocTableObject();
+        roots->Set(machine, "targets", gmVariable(targets));
+        for (int i = 0; i < bodies->Count(); ++i) {
+            const gmVariable value = bodies->Get(i);
+            if (value.m_type == GM_TABLE && (index == -1 || index == i))
+                targets->Set(machine, targets->Count(), value);
+        }
+        for (int i = 0; i < targets->Count(); ++i) {
+            auto* body = (gmTableObject*)GM_MOBJECT(machine, targets->Get(i).m_value.m_ref);
+            if (fieldFloat(body, machine, "_hostRetired", 0) != 0 ||
+                fieldFloat(body, machine, "_hostRetiring", 0) != 0) continue;
+            body->Set(machine, "_hostRetiring", gmVariable(1));
+            retireJoints(machine, body);
+            box2dRetireBody(*machine, body);
+            retirePhysicsBodyData(machine, body);
+            body->Set(machine, "_hostRetiring", gmVariable(0));
+        }
+        bodies = physicsBodyList(machine, physics);
+        auto* remaining = machine->AllocTableObject();
+        roots->Set(machine, "remaining", gmVariable(remaining));
+        for (int i = 0; i < bodies->Count(); ++i) {
+            const gmVariable value = bodies->Get(i);
+            if (value.m_type == GM_TABLE &&
+                fieldFloat((gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref),
+                           machine, "_hostRetired", 0) == 0)
+                remaining->Set(machine, remaining->Count(), value);
+        }
+        physics->Set(machine, "bodies", gmVariable(remaining));
+        physics->Set(machine, "body", remaining->Get(0));
+        return;
+    }
+#endif
     auto* remaining = machine->AllocTableObject();
     for (int i = 0; i < bodies->Count(); ++i) {
         const gmVariable value = bodies->Get(i);
@@ -11761,35 +12119,37 @@ void removePhysicsBodies(gmMachine* machine, gmTableObject* physics, int index) 
         }
         auto* body = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
         retireJoints(machine, body);
-        body->Set(machine, "_hostRetired", gmVariable(1));
-        body->Set(machine, "collidable", gmVariable(0));
-        body->Set(machine, "vx", gmVariable(0.0f));
-        body->Set(machine, "vy", gmVariable(0.0f));
-        const gmVariable registry = machine->GetGlobals()->Get(machine, "__ss_shapesByID");
-        const gmVariable shapes = body->Get(machine, "_hostShapes");
-        if (registry.m_type == GM_TABLE && shapes.m_type == GM_TABLE) {
-            auto* indexed = (gmTableObject*)GM_MOBJECT(machine, registry.m_value.m_ref);
-            auto* items = (gmTableObject*)GM_MOBJECT(machine, shapes.m_value.m_ref);
-            for (int j = 0; j < items->Count(); ++j) {
-                const gmVariable shape = items->Get(j);
-                if (shape.m_type != GM_TABLE) continue;
-                const int id = fieldShapeID((gmTableObject*)GM_MOBJECT(machine, shape.m_value.m_ref), machine, "_hostShapeID");
-                indexed->Set(machine, id, gmVariable(GM_NULL, 0));
-            }
-        }
-        body->Set(machine, "_hostShapes", gmVariable(GM_NULL, 0));
-        for (auto it = g_bodiesById.begin(); it != g_bodiesById.end();) {
-            if (it->second != body) { ++it; continue; }
-            it = g_bodiesById.erase(it);
-            if (machine->IsCPPOwnedGMObject(body)) machine->RemoveCPPOwnedGMObject(body);
-        }
+        retirePhysicsBodyData(machine, body);
     }
     physics->Set(machine, "bodies", gmVariable(remaining));
     physics->Set(machine, "body", remaining->Get(0));
 }
 
 int GM_CDECL gm_removeBody(gmThread* thread) {
-    removePhysicsBodies(thread->GetMachine(), thisTable(thread), (int)thread->ParamFloatOrInt(0, -1));
+    auto* machine = thread->GetMachine();
+    auto* physics = thisTable(thread);
+    int index = (int)thread->ParamFloatOrInt(0, -1);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dProbeEnabled() && physics) {
+        if (index < 0) index = -1;
+        else {
+            const int id = index;
+            index = -2;
+            auto* bodies = physicsBodyList(machine, physics);
+            for (int i = 0; i < bodies->Count(); ++i) {
+                const gmVariable value = bodies->Get(i);
+                if (value.m_type != GM_TABLE) continue;
+                auto* body = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+                const gmVariable bodyId = body->Get(machine, "objectID");
+                if (bodyId.m_type == GM_INT && bodyId.m_value.m_int == id) {
+                    index = i;
+                    break;
+                }
+            }
+        }
+    }
+#endif
+    removePhysicsBodies(machine, physics, index);
     return GM_OK;
 }
 
@@ -12552,11 +12912,40 @@ int GM_CDECL gm_contactMyShape(gmThread* a_thread) {
     return GM_OK;
 }
 
+bool hasNativeContactInfo(gmThread* thread) {
+    auto* self = thisTable(thread);
+    auto* machine = thread->GetMachine();
+    const gmVariable value = self ? self->Get(machine, "_contacts") : gmVariable(GM_NULL, 0);
+    if (value.m_type != GM_TABLE) return false;
+    auto* list = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+    for (int i = 0; i < list->Count(); ++i) {
+        const gmVariable entry = list->Get(i);
+        if (entry.m_type == GM_TABLE &&
+            ((gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref))->Get(machine, "_nativePointCount").m_type == GM_INT)
+            return true;
+    }
+    return false;
+}
+
+int GM_CDECL gm_contactNumPoints(gmThread* thread) {
+    auto* contact = indexedContact(thread);
+    const gmVariable count = contact ? contact->Get(thread->GetMachine(), "_nativePointCount") :
+        gmVariable(GM_NULL, 0);
+    if (count.m_type != GM_INT) {
+        if (!hasNativeContactInfo(thread)) return gm_contactShapeCount(thread);
+        thread->PushInt(0);
+        return GM_OK;
+    }
+    thread->PushInt(count.m_value.m_int);
+    return GM_OK;
+}
+
 int GM_CDECL gm_contactNormal(gmThread* a_thread) {
     gmTableObject* self = indexedContact(a_thread);
     gmMachine* machine = a_thread->GetMachine();
     const float nx = self ? fieldFloat(self, machine, "_nx", 0.0f) : 0.0f;
-    const float ny = self ? fieldFloat(self, machine, "_ny", 1.0f) : 1.0f;
+    const float ny = self ? fieldFloat(self, machine, "_ny", 1.0f) :
+        (hasNativeContactInfo(a_thread) ? 0.0f : 1.0f);
     a_thread->Push(makeVec(machine, nx, ny));
     return GM_OK;
 }
@@ -12640,8 +13029,21 @@ int GM_CDECL gm_contactDisable(gmThread* thread) {
         auto* contact = (gmTableObject*)GM_MOBJECT(machine, item.m_value.m_ref);
         if (fieldShapeID(contact, machine, "_otherShape") != id) continue;
         contact->Set(machine, "_disabled", gmVariable(1));
-        setContactPairFlag(machine, "__ss_disabledContacts",
-                           fieldShapeID(contact, machine, "_myShape"), id);
+        const int mine = fieldShapeID(contact, machine, "_myShape");
+        setContactPairFlag(machine, "__ss_disabledContacts", mine, id);
+#ifdef SS_BOX2D_EXPERIMENT
+        if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+            for (b2Contact* native = g_box2dActiveFixtures->world->GetContactList(); native;
+                 native = native->GetNext()) {
+                auto* a = (gmTableObject*)native->GetFixtureA()->GetUserData();
+                auto* b = (gmTableObject*)native->GetFixtureB()->GetUserData();
+                const int aid = fieldShapeID(a, machine, "_hostShapeID");
+                const int bid = fieldShapeID(b, machine, "_hostShapeID");
+                if ((aid == mine && bid == id) || (aid == id && bid == mine))
+                    native->SetAsSensor(true);
+            }
+        }
+#endif
     }
     return GM_OK;
 }
@@ -12676,7 +13078,7 @@ int GM_CDECL gm_shapeCollisionInfo(gmThread* a_thread) {
     bindMethod(machine, info, "getMyContactShapeID", gm_contactMyShape);
     bindMethod(machine, info, "getContactNormal", gm_contactNormal);
     bindMethod(machine, info, "getContactPos", gm_contactPos);
-    bindMethod(machine, info, "getNumContacts", gm_contactShapeCount);
+    bindMethod(machine, info, "getNumContacts", gm_contactNumPoints);
     bindMethod(machine, info, "disableContact", gm_contactDisable);
     a_thread->PushTable(info);
     return GM_OK;
@@ -12721,6 +13123,14 @@ int GM_CDECL gm_collidingShapeList(gmThread* a_thread) {
 int GM_CDECL gm_contactPos(gmThread* a_thread) {
     gmTableObject* self = indexedContact(a_thread);
     gmMachine* machine = a_thread->GetMachine();
+    const gmVariable points = self ? self->Get(machine, "_nativePoints") : gmVariable(GM_NULL, 0);
+    if (points.m_type == GM_TABLE) {
+        const auto* list = (gmTableObject*)GM_MOBJECT(machine, points.m_value.m_ref);
+        const int index = (int)a_thread->ParamFloatOrInt(1, 0);
+        const gmVariable point = list->Get(index);
+        a_thread->Push(point.m_type == GM_TABLE ? point : makeVec(machine, 0, 0));
+        return GM_OK;
+    }
     const float x = self ? fieldFloat(self, machine, "_cx", 0.0f) : 0.0f;
     const float y = self ? fieldFloat(self, machine, "_cy", 0.0f) : 0.0f;
     a_thread->Push(makeVec(machine, x, y));
@@ -12867,6 +13277,31 @@ gmTableObject* contactGroundBody(gmMachine* machine, int shapeID) {
 bool probeEntityContact(gmMachine* machine, gmTableObject* physics, gmTableObject* other, float& nx, float& ny, float& cx, float& cy);
 int collectTouchingGrounds(gmMachine* machine, gmTableObject* physics, gmTableObject* items);
 struct HostShape;
+#ifdef SS_BOX2D_EXPERIMENT
+bool box2dFillContacts(gmMachine* machine, gmTableObject* physics, gmTableObject* other,
+                       gmTableObject* contacts, gmTableObject* solidBody,
+                       const std::vector<HostShape>* queryShapes, bool solidTargetsOnly, int& count);
+bool box2dCollidingEntities(gmMachine* machine, gmTableObject* physics, gmTableObject* items, int& count);
+bool box2dControlsFixturePair(gmMachine* machine, gmTableObject* a, gmTableObject* b);
+bool box2dControlsEntityPair(gmMachine* machine, gmTableObject* a, gmTableObject* b);
+
+int box2dSeparatingPair(gmMachine* machine, gmTableObject* physics, gmTableObject* other) {
+    const auto* context = g_box2dSeparation;
+    if (!context || context->machine != machine) return -1;
+    other = behaviorForEntityShell(machine, other);
+    if (physics == context->physicsA && other == context->b) return context->firstSide ? 1 : 0;
+    if (physics == context->physicsB && other == context->a) return 1;
+    return -1;
+}
+
+gmTableObject* box2dSeparatingOther(gmMachine* machine, gmTableObject* physics) {
+    const auto* context = g_box2dSeparation;
+    if (!context || context->machine != machine) return nullptr;
+    if (physics == context->physicsA && context->firstSide) return context->b;
+    if (physics == context->physicsB) return context->a;
+    return nullptr;
+}
+#endif
 int fillShapeContacts(gmMachine* machine, gmTableObject* physics, gmTableObject* other, gmTableObject* contacts,
                       gmTableObject* solidBody = nullptr, const std::vector<HostShape>* queryShapes = nullptr,
                       bool solidTargetsOnly = false);
@@ -12882,6 +13317,12 @@ int GM_CDECL gm_physicsIsColliding(gmThread* thread) {
         thread->PushInt(anyPhysicsCollision(machine, physics) ? 1 : 0);
     } else {
         auto* entity = behaviorForEntityShell(machine, thread->ParamTable(0));
+#ifdef SS_BOX2D_EXPERIMENT
+        if (const int separating = box2dSeparatingPair(machine, physics, entity); separating >= 0) {
+            thread->PushInt(separating);
+            return GM_OK;
+        }
+#endif
         thread->PushInt(physicsCollidesWith(machine, physics, entity) ? 1 : 0);
     }
     return GM_OK;
@@ -13048,14 +13489,28 @@ int GM_CDECL gm_collidingEntities(gmThread* a_thread) {
     gmMachine* machine = a_thread->GetMachine();
     gmTableObject* items = machine->AllocTableObject();
     int count = 0;
-    if (self == g_playerPhysics) {
+    bool native = false;
+#ifdef SS_BOX2D_EXPERIMENT
+    native = box2dCollidingEntities(machine, self, items, count);
+#endif
+    if (!native && self == g_playerPhysics) {
         for (const PlayerContact& contact : g_playerContacts) {
             if (!contact.ground) continue;
             items->Set(machine, count++, gmVariable(contact.ground));
         }
-    } else {
+    } else if (!native) {
         count = collectTouchingGrounds(machine, self, items);
     }
+#ifdef SS_BOX2D_EXPERIMENT
+    if (gmTableObject* other = box2dSeparatingOther(machine, self)) {
+        bool found = false;
+        for (int i = 0; i < count; ++i) {
+            const gmVariable value = items->Get(i);
+            if (value.m_type == GM_TABLE && GM_MOBJECT(machine, value.m_value.m_ref) == other) found = true;
+        }
+        if (!found) items->Set(machine, count++, gmVariable(other));
+    }
+#endif
     if (count == 0) return gm_emptyIterator(a_thread);
     gmTableObject* it = machine->AllocTableObject();
     it->Set(machine, "_hostItems", gmVariable(items));
@@ -14887,6 +15342,7 @@ int GM_CDECL gm_shapeReset(gmThread* a_thread) {
     self->Set(machine, "category", gmVariable(1));
     self->Set(machine, "collideWith", gmVariable(65535));
     self->Set(machine, "friction", gmVariable(GM_NULL, 0));
+    self->Set(machine, "frictionForPlayer", gmVariable(0.3f));
     self->Set(machine, "restitution", gmVariable(0.0f));
     self->Set(machine, "_hostDensity", gmVariable(0.0f));
     return GM_OK;
@@ -14965,9 +15421,29 @@ int GM_CDECL gm_shapeAddEdges(gmThread* a_thread) {
 void setShapeSensor(gmMachine* machine, gmTableObject* self, int flag) {
     // Native b2Fixture::SetSensor recomputes each contact's sensor bit, which
     // is also the bit SHAPECOLLISIONINFO.disableContact sets (ELF 0x1572e8).
-    if ((fieldFloat(self, machine, "sensor", 0) != 0) != (flag != 0))
+    const bool changed = (fieldFloat(self, machine, "sensor", 0) != 0) != (flag != 0);
+    if (changed)
         clearContactPairsFor(machine, "__ss_disabledContacts", fieldShapeID(self, machine, "_hostShapeID"));
     self->Set(machine, "sensor", gmVariable(flag));
+#ifdef SS_BOX2D_EXPERIMENT
+    if (changed) {
+        bool updated = false;
+        if (g_box2dActiveFixtures && g_box2dActiveFixtures->machine == machine) {
+            const auto [first, last] = g_box2dActiveFixtures->fixtures.equal_range(self);
+            for (auto it = first; it != last; ++it) {
+                it->second->SetSensor(flag != 0);
+                updated = true;
+            }
+        } else {
+            updated = box2dSetFixtureSensor(*machine, self, flag != 0);
+        }
+        if (updated) {
+            const gmVariable body = self->Get(machine, "_hostBody");
+            if (body.m_type == GM_TABLE)
+                wakeBody(machine, (gmTableObject*)GM_MOBJECT(machine, body.m_value.m_ref));
+        }
+    }
+#endif
     const gmVariable owner = self->Get(machine, "_hostBody");
     if (owner.m_type == GM_TABLE) {
         auto* body = (gmTableObject*)GM_MOBJECT(machine, owner.m_value.m_ref);
@@ -15015,6 +15491,7 @@ int GM_CDECL gm_shapeDef(gmThread* a_thread) {
     table->Set(machine, "mass", gmVariable(1.0f));
     table->Set(machine, "category", gmVariable(1));
     table->Set(machine, "collideWith", gmVariable(65535));
+    table->Set(machine, "frictionForPlayer", gmVariable(0.3f));
     bindMethod(machine, table, "reset", gm_shapeReset);
     bindMethod(machine, table, "addCircle", gm_shapeAddCircle);
     bindMethod(machine, table, "addBox", gm_shapeAddBox);
@@ -15023,6 +15500,7 @@ int GM_CDECL gm_shapeDef(gmThread* a_thread) {
     bindMethod(machine, table, "setIsSensor", gm_shapeSetIsSensor);
     bindMethod(machine, table, "setMass", gm_shapeSetMass);
     bindMethod(machine, table, "setFriction", gm_bodySetFriction);
+    bindMethod(machine, table, "setFrictionForPlayer", gm_shapeSetFrictionForPlayer);
     bindMethod(machine, table, "setRestitution", gm_shapeSetRestitution);
     bindMethod(machine, table, "getRestitution", gm_shapeGetRestitution);
     bindMethod(machine, table, "setCollisionCategory", gm_shapeSetCollisionCategory);
@@ -19737,14 +20215,16 @@ HostShape polygonFilterShape(gmMachine* machine, gmTableObject* body) {
     return shape;
 }
 
-void bodyShapes(gmMachine* machine, gmTableObject* body, std::vector<HostShape>& out, bool bounds = false) {
+void bodyShapes(gmMachine* machine, gmTableObject* body, std::vector<HostShape>& out, bool bounds = false,
+                bool localSpace = false) {
     if (!body || fieldFloat(body, machine, "_hostRetired", 0) != 0 ||
         (!bounds && fieldFloat(body, machine, "collidable", 1) == 0)) return;
     const gmVariable shapes = body->Get(machine, "_hostShapes");
     if (shapes.m_type != GM_TABLE) return;
     auto* items = (gmTableObject*)GM_MOBJECT(machine, shapes.m_value.m_ref);
-    const float angle = fieldFloat(body, machine, "ang", 0);
-    const float px = fieldFloat(body, machine, "x", 0), py = fieldFloat(body, machine, "y", 0);
+    const float angle = localSpace ? 0 : fieldFloat(body, machine, "ang", 0);
+    const float px = localSpace ? 0 : fieldFloat(body, machine, "x", 0);
+    const float py = localSpace ? 0 : fieldFloat(body, machine, "y", 0);
     for (int i = 0; i < items->Count(); ++i) {
         const gmVariable value = items->Get(i);
         if (value.m_type != GM_TABLE) continue;
@@ -20041,7 +20521,7 @@ void rebuildBodyDensityMass(gmMachine* machine, gmTableObject* body) {
     body->Set(machine, "vy", gmVariable(fieldFloat(body, machine, "vy", 0) + angular * (x + (float)cx - oldX)));
 }
 
-float bodyInverseInertia(gmMachine* machine, gmTableObject* body) {
+float bodyInverseInertia(gmMachine* machine, gmTableObject* body, bool localSpace) {
     const float mass = fieldFloat(body, machine, "mass", 1);
     if (mass <= 0 || fieldFloat(body, machine, "rotationResponse", 1) == 0) return 0;
     if (fieldFloat(body, machine, "_hostDensityMass", 0) != 0) {
@@ -20049,8 +20529,9 @@ float bodyInverseInertia(gmMachine* machine, gmTableObject* body) {
         return inertia != 0 ? 1 / inertia : 0;
     }
     std::vector<HostShape> shapes;
-    bodyShapes(machine, body, shapes);
-    const float x = fieldFloat(body, machine, "x", 0), y = fieldFloat(body, machine, "y", 0);
+    bodyShapes(machine, body, shapes, localSpace, localSpace);
+    const float x = localSpace ? 0 : fieldFloat(body, machine, "x", 0);
+    const float y = localSpace ? 0 : fieldFloat(body, machine, "y", 0);
     double area = 0, moment = 0;
     for (const auto& shape : shapes) {
         if (shape.sensor) continue;
@@ -20227,6 +20708,20 @@ void geometryWatchHook(gmTableObject* table, bool destructing) {
             const BodyVectorRef& target = ref->second;
             target.body->Set(target.machine, target.position ? "x" : "vx", gmVariable(fieldFloat(table, target.machine, "x", 0)));
             target.body->Set(target.machine, target.position ? "y" : "vy", gmVariable(fieldFloat(table, target.machine, "y", 0)));
+#ifdef SS_BOX2D_EXPERIMENT
+            if (target.position) {
+                if (box2dBodyLocked(*target.machine, target.body, true))
+                    target.body->Set(target.machine, "_hostPendingPositionRef", gmVariable(1));
+                else
+                    box2dSetBodyPosition(*target.machine, target.body,
+                        fieldFloat(table, target.machine, "x", 0),
+                        fieldFloat(table, target.machine, "y", 0));
+            } else {
+                box2dSetBodyVelocity(*target.machine, target.body,
+                    fieldFloat(table, target.machine, "x", 0),
+                    fieldFloat(table, target.machine, "y", 0), false);
+            }
+#endif
         }
         return;
     }
@@ -21012,6 +21507,11 @@ int fillShapeContacts(gmMachine* machine, gmTableObject* physics, gmTableObject*
             return count;
         }
     }
+#ifdef SS_BOX2D_EXPERIMENT
+    int nativeCount = 0;
+    if (box2dFillContacts(machine, physics, other, contacts, solidBody, queryShapes,
+                          solidTargetsOnly, nativeCount)) return nativeCount;
+#endif
     const gmVariable otherPhysics = other->Get(machine, "PhysicsData");
     auto* otherPB = otherPhysics.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, otherPhysics.m_value.m_ref) : nullptr;
     if (otherPB == physics) return 0;
@@ -21221,6 +21721,9 @@ bool physicsCollidesWith(gmMachine* machine, gmTableObject* physics, gmTableObje
 
 bool anyPhysicsCollision(gmMachine* machine, gmTableObject* physics) {
     if (!physics) return false;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dSeparatingOther(machine, physics)) return true;
+#endif
     const gmVariable context = machine->GetGlobals()->Get(machine, "__ss_contactSnapshot");
     if (context.m_type == GM_TABLE) {
         auto* snapshot = (gmTableObject*)GM_MOBJECT(machine, context.m_value.m_ref);
@@ -21230,6 +21733,11 @@ bool anyPhysicsCollision(gmMachine* machine, gmTableObject* physics) {
             physicsCollidesWith(machine, physics, (gmTableObject*)GM_MOBJECT(machine, other.m_value.m_ref)))
             return true;
     }
+#ifdef SS_BOX2D_EXPERIMENT
+    int nativeCount = 0;
+    auto* nativeItems = machine->AllocTableObject();
+    if (box2dCollidingEntities(machine, physics, nativeItems, nativeCount)) return nativeCount != 0;
+#endif
     std::vector<HostShape> shapes;
     physicsShapes(machine, physics, shapes);
     if (shapes.empty()) return false;
@@ -21681,15 +22189,21 @@ public:
         holdCallbackPhysics();
     }
 
-    bool preSolve(gmTableObject* receiver, gmTableObject* other, const PolySep& contact) {
+    bool preSolve(gmTableObject* receiver, gmTableObject* other, const PolySep& contact,
+                  bool nativeBegin = false) {
         const int a = fieldShapeID(contact.movingFixture, &machine, "_hostShapeID");
         const int b = fieldShapeID(contact.surfaceFixture, &machine, "_hostShapeID");
-        // Native Update skips PreSolve for contacts carrying the sensor bit.
-        if (contactPairFlag(&machine, "__ss_disabledContacts", a, b)) return false;
-        if (contactPairFlag(&machine, "__ss_preSolvedContacts", a, b))
+#ifdef SS_BOX2D_EXPERIMENT
+        if (!nativeBegin && box2dControlsFixturePair(&machine, contact.movingFixture, contact.surfaceFixture))
+            return !contactPairFlag(&machine, "__ss_disabledContacts", a, b);
+#endif
+        // The fallback solver retains its existing per-step suppression.
+        if (!nativeBegin && contactPairFlag(&machine, "__ss_disabledContacts", a, b)) return false;
+        if (!nativeBegin && contactPairFlag(&machine, "__ss_preSolvedContacts", a, b))
             return !contactPairFlag(&machine, "__ss_disabledContacts", a, b);
         setContactPairFlag(&machine, "__ss_preSolvedContacts", a, b);
         for (const auto pair : {std::pair{receiver, other}, std::pair{other, receiver}}) {
+            if (nativeBegin && pair.first != receiver) break;
             HostShape liveA, liveB;
             auto liveFixture = [&](gmTableObject* fixture, int id, HostShape& shape) {
                 const gmVariable owner = fixture ? fixture->Get(&machine, "_hostBody") : gmVariable(GM_NULL, 0);
@@ -21701,9 +22215,9 @@ public:
                     fieldFloat(shape.body, &machine, "sensor", 0) == 0 &&
                     fieldFloat(fixture, &machine, "sensor", 0) == 0;
             };
-            if (!liveFixture(contact.movingFixture, a, liveA) ||
+            if (!nativeBegin && (!liveFixture(contact.movingFixture, a, liveA) ||
                 !liveFixture(contact.surfaceFixture, b, liveB) ||
-                !shapeFiltersAllow(&machine, liveA, liveB)) return false;
+                !shapeFiltersAllow(&machine, liveA, liveB))) return false;
             if (!pair.first || !pair.second ||
                 pair.first->Get(&machine, "onEntityCollidePreSolve").m_type != GM_FUNCTION ||
                 fieldFloat(pair.first, &machine, "_hostEnabled", 1) == 0 ||
@@ -21739,6 +22253,9 @@ public:
     void add(HostContactEvent kind, gmTableObject* receiver, gmTableObject* other,
              gmTableObject* body = nullptr, gmTableObject* otherBody = nullptr, bool nativeOther = false) {
         if (!receiver || !other) return;
+#ifdef SS_BOX2D_EXPERIMENT
+        if (kind != HostContactEvent::CheckDeath && box2dControlsEntityPair(&machine, receiver, other)) return;
+#endif
         if (std::any_of(events.begin(), events.end(), [&](const Event& event) {
             return event.kind == kind && event.receiver == receiver && event.other == other;
         })) return;
@@ -22461,10 +22978,526 @@ void resolveFiniteContactPosition(gmMachine& machine, gmTableObject* a, gmTableO
     correct(b, weightB, inertiaB, momentB, -1);
 }
 
+#ifdef SS_BOX2D_EXPERIMENT
+uint64_t g_box2dProbeGeneration = 0;
+struct Box2DProbeState {
+    int session;
+    uint64_t generation;
+    Box2DWorldBridge bridge;
+    std::unordered_set<Box2DWorldBridge::Id> managed;
+    explicit Box2DProbeState(int id) : session(id), generation(++g_box2dProbeGeneration) {}
+};
+
+std::unique_ptr<Box2DProbeState> g_box2dProbe;
+
+void resetBox2DProbe(gmMachine& machine) {
+    g_box2dProbe.reset();
+    machine.GetGlobals()->Set(&machine, "__ss_box2dEntities", gmVariable(GM_NULL, 0));
+}
+
+bool box2dProbeEnabled() {
+    const char* value = std::getenv("SS_BOX2D_JOINTS");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+int box2dIdentity(gmMachine& machine, gmTableObject* table) {
+    const gmVariable value = table->Get(&machine, "_hostBox2DIdentity");
+    if (value.m_type == GM_INT && value.m_value.m_int > 0) return value.m_value.m_int;
+    static int64_t next = 1;
+    if (next > std::numeric_limits<int>::max()) return 0;
+    const int id = (int)next++;
+    table->Set(&machine, "_hostBox2DIdentity", gmVariable(id));
+    return id;
+}
+
+bool box2dManagedBody(gmMachine& machine, gmTableObject* body) {
+    if (!g_box2dProbe || !body || !box2dProbeEnabled()) return false;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = body->Get(&machine, "_hostBox2DIdentity");
+    return session.m_type == GM_INT && session.m_value.m_int == g_box2dProbe->session &&
+        id.m_type == GM_INT && id.m_value.m_int > 0 && g_box2dProbe->managed.contains(id.m_value.m_int);
+}
+
+b2Body* box2dBody(gmMachine& machine, gmTableObject* body) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !body ||
+        fieldFloat(body, &machine, "_hostRetired", 0) != 0) return nullptr;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = body->Get(&machine, "_hostBox2DIdentity");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        id.m_type != GM_INT || id.m_value.m_int <= 0) return nullptr;
+    return g_box2dProbe->bridge.body(id.m_value.m_int);
+}
+
+bool box2dBodyLocked(gmMachine& machine, gmTableObject* body, bool wake) {
+    b2Body* native = box2dBody(machine, body);
+    if (!native || !g_box2dProbe->bridge.world().IsLocked()) return false;
+    if (wake) native->WakeUp();
+    return true;
+}
+
+void box2dSetBodyPosition(gmMachine& machine, gmTableObject* body, float x, float y) {
+    if (b2Body* native = box2dBody(machine, body)) {
+        native->SetTransform(b2Vec2(x, y), native->GetAngle());
+        native->WakeUp();
+    }
+}
+
+void box2dSetBodyAngle(gmMachine& machine, gmTableObject* body, float angle) {
+    if (b2Body* native = box2dBody(machine, body))
+        native->SetTransform(native->GetPosition(), angle);
+}
+
+void box2dSetBodyMass(gmMachine& machine, gmTableObject* body) {
+    if (b2Body* native = box2dBody(machine, body)) {
+        b2MassData data;
+        data.mass = fieldFloat(body, &machine, "mass", 0);
+        data.center.Set(fieldFloat(body, &machine, "_hostMassCenterX", 0),
+                        fieldFloat(body, &machine, "_hostMassCenterY", 0));
+        const float inverseInertia = bodyInverseInertia(&machine, body, true);
+        data.I = inverseInertia > 0 ?
+            1.0f / inverseInertia + data.mass * b2Dot(data.center, data.center) : 0;
+        native->SetMassData(&data);
+        body->Set(&machine, "vx", gmVariable(native->GetLinearVelocity().x));
+        body->Set(&machine, "vy", gmVariable(native->GetLinearVelocity().y));
+        body->Set(&machine, "rotateVel", gmVariable(native->GetAngularVelocity()));
+    }
+}
+
+void box2dSetBodyVelocity(gmMachine& machine, gmTableObject* body, float x, float y, bool wake) {
+    if (b2Body* native = box2dBody(machine, body)) {
+        if (wake) native->WakeUp();
+        native->SetLinearVelocity(b2Vec2(x, y));
+    }
+}
+
+void box2dSetBodyAngularVelocity(gmMachine& machine, gmTableObject* body, float velocity) {
+    if (b2Body* native = box2dBody(machine, body)) {
+        native->WakeUp();
+        native->SetAngularVelocity(velocity);
+    }
+}
+
+bool box2dControlsFixturePair(gmMachine* machine, gmTableObject* a, gmTableObject* b) {
+    if (!g_box2dProbe || !box2dProbeEnabled()) return false;
+    const gmVariable session = machine->GetGlobals()->Get(machine, "_hostBox2DIdentity");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session) return false;
+    auto represented = [&](gmTableObject* shape) {
+        if (!shape) return false;
+        const gmVariable owner = shape->Get(machine, "_hostBody");
+        if (owner.m_type != GM_TABLE) return false;
+        auto* body = (gmTableObject*)GM_MOBJECT(machine, owner.m_value.m_ref);
+        const gmVariable id = body->Get(machine, "_hostBox2DIdentity");
+        const int shapeId = fieldShapeID(shape, machine, "_hostShapeID");
+        return id.m_type == GM_INT && id.m_value.m_int > 0 && shapeId >= 0 &&
+            findBodyShapeById(machine, body, shapeId) == shape &&
+            g_box2dProbe->bridge.fixture(id.m_value.m_int,
+                (Box2DWorldBridge::Id{1} << 32) | (uint32_t)shapeId);
+    };
+    return represented(a) && represented(b);
+}
+
+bool box2dFillContacts(gmMachine* machine, gmTableObject* physics, gmTableObject* other,
+                       gmTableObject* contacts, gmTableObject* solidBody,
+                       const std::vector<HostShape>* queryShapes, bool solidTargetsOnly, int& count) {
+    if (!g_box2dProbe || !box2dProbeEnabled()) return false;
+    const gmVariable session = machine->GetGlobals()->Get(machine, "_hostBox2DIdentity");
+    const gmVariable otherValue = other->Get(machine, "PhysicsData");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        otherValue.m_type != GM_TABLE) return false;
+    auto* otherPhysics = (gmTableObject*)GM_MOBJECT(machine, otherValue.m_value.m_ref);
+    if (physics == otherPhysics) { count = 0; return true; }
+    using Id = Box2DWorldBridge::Id;
+    std::unordered_map<Id, gmTableObject*> mine, theirs;
+    auto collect = [&](gmTableObject* source, auto& bodies) {
+        const gmVariable value = source->Get(machine, "bodies");
+        if (value.m_type != GM_TABLE) return false;
+        auto* list = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        for (int i = 0; i < list->Count(); ++i) {
+            const gmVariable entry = list->Get(i);
+            if (entry.m_type != GM_TABLE) continue;
+            auto* body = (gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref);
+            if (fieldFloat(body, machine, "_hostRetired", 0) != 0) continue;
+            const gmVariable id = body->Get(machine, "_hostBox2DIdentity");
+            if (id.m_type != GM_INT || id.m_value.m_int <= 0 ||
+                !g_box2dProbe->bridge.body(id.m_value.m_int)) return false;
+            bodies.emplace(id.m_value.m_int, body);
+        }
+        return !bodies.empty();
+    };
+    if (!collect(physics, mine) || !collect(otherPhysics, theirs)) return false;
+    struct Resolved {
+        b2Contact* native;
+        gmTableObject *myBody, *otherBody, *myShape, *otherShape;
+        int myID, otherID;
+        bool myIsA;
+        uint64_t sequence;
+    };
+    std::vector<Resolved> resolved;
+    bool unsupported = false;
+    auto addContact = [&](b2Contact* native, const Box2DWorldBridge::Contact& record) {
+        const bool myIsA = mine.contains(record.a.body) && theirs.contains(record.b.body);
+        const bool myIsB = mine.contains(record.b.body) && theirs.contains(record.a.body);
+        if (!myIsA && !myIsB) return;
+        if (native == g_box2dPendingContactSideB && myIsB) return;
+        const auto& a = myIsA ? record.a : record.b;
+        const auto& b = myIsA ? record.b : record.a;
+        if ((a.fixture >> 32) != 1 || (b.fixture >> 32) != 1) {
+            unsupported = true;
+            return;
+        }
+        auto* myBody = mine.at(a.body);
+        auto* otherBody = theirs.at(b.body);
+        const int myID = (int)(uint32_t)a.fixture;
+        const int otherID = (int)(uint32_t)b.fixture;
+        auto* myShape = findBodyShapeById(machine, myBody, myID);
+        auto* otherShape = findBodyShapeById(machine, otherBody, otherID);
+        if (!myShape || !otherShape) return;
+        const bool mySensor = (myIsA ? native->GetFixtureA() : native->GetFixtureB())->IsSensor();
+        const bool otherSensor = (myIsA ? native->GetFixtureB() : native->GetFixtureA())->IsSensor();
+        if (fieldFloat(myBody, machine, "collidable", 1) == 0 ||
+            fieldFloat(otherBody, machine, "collidable", 1) == 0 ||
+            (solidBody && (myBody != solidBody || mySensor)) ||
+            (solidTargetsOnly && otherSensor)) return;
+        if (queryShapes && std::none_of(queryShapes->begin(), queryShapes->end(),
+            [&](const HostShape& shape) { return shape.body == myBody && shape.id == myID; })) return;
+        resolved.push_back({native, myBody, otherBody, myShape, otherShape, myID, otherID, myIsA,
+                            record.sequence});
+    };
+    for (const auto& [native, record] : g_box2dProbe->bridge.contacts()) addContact(native, record);
+    if (g_box2dSeparation && g_box2dSeparation->machine == machine &&
+        g_box2dSeparation->firstSide && physics == g_box2dSeparation->physicsB &&
+        other == g_box2dSeparation->a)
+        addContact(g_box2dSeparation->contact, g_box2dSeparation->record);
+    if (unsupported) return false;
+    std::sort(resolved.begin(), resolved.end(), [](const Resolved& a, const Resolved& b) {
+        return std::pair{a.otherID, a.sequence} < std::pair{b.otherID, b.sequence};
+    });
+    count = 0;
+    for (const auto& item : resolved) {
+        if (!contacts) { count = 1; return true; }
+        const int points = item.native->GetManifold()->m_pointCount;
+        b2WorldManifold manifold;
+        item.native->GetWorldManifold(&manifold);
+        auto* contact = machine->AllocTableObject();
+        contact->Set(machine, "_myBody", gmVariable(item.myBody));
+        contact->Set(machine, "_otherBody", gmVariable(item.otherBody));
+        contact->Set(machine, "_myShape", gmVariable(item.myID));
+        contact->Set(machine, "_otherShape", gmVariable(item.otherID));
+        contact->Set(machine, "_mySensor", gmVariable((item.myIsA ?
+            item.native->GetFixtureA() : item.native->GetFixtureB())->IsSensor() ? 1 : 0));
+        contact->Set(machine, "_otherSensor", gmVariable((item.myIsA ?
+            item.native->GetFixtureB() : item.native->GetFixtureA())->IsSensor() ? 1 : 0));
+        const float sign = item.myIsA ? -1.0f : 1.0f;
+        contact->Set(machine, "_nx", gmVariable(points ? sign * manifold.m_normal.x : 0.0f));
+        contact->Set(machine, "_ny", gmVariable(points ? sign * manifold.m_normal.y : 0.0f));
+        auto* positions = machine->AllocTableObject();
+        contact->Set(machine, "_nativePoints", gmVariable(positions));
+        contact->Set(machine, "_nativePointCount", gmVariable(points));
+        for (int i = 0; i < points; ++i)
+            positions->Set(machine, i, makeVec(machine, manifold.m_points[i].x, manifold.m_points[i].y));
+        contact->Set(machine, "_cx", gmVariable(points ? manifold.m_points[0].x : 0.0f));
+        contact->Set(machine, "_cy", gmVariable(points ? manifold.m_points[0].y : 0.0f));
+        contacts->Set(machine, count++, gmVariable(contact));
+    }
+    return true;
+}
+
+bool box2dControlsEntityPair(gmMachine* machine, gmTableObject* a, gmTableObject* b) {
+    if (!a || !b || a == b) return false;
+    const gmVariable physics = a->Get(machine, "PhysicsData");
+    if (physics.m_type != GM_TABLE) return false;
+    int count = 0;
+    return box2dFillContacts(machine, (gmTableObject*)GM_MOBJECT(machine, physics.m_value.m_ref),
+                             b, nullptr, nullptr, nullptr, false, count);
+}
+
+bool box2dCollidingEntities(gmMachine* machine, gmTableObject* physics, gmTableObject* items, int& count) {
+    if (!g_box2dProbe || !box2dProbeEnabled()) return false;
+    const gmVariable session = machine->GetGlobals()->Get(machine, "_hostBox2DIdentity");
+    const gmVariable bodyList = physics->Get(machine, "bodies");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        bodyList.m_type != GM_TABLE) return false;
+    using Id = Box2DWorldBridge::Id;
+    std::unordered_set<Id> ownBodies, otherBodies;
+    auto* list = (gmTableObject*)GM_MOBJECT(machine, bodyList.m_value.m_ref);
+    for (int i = 0; i < list->Count(); ++i) {
+        const gmVariable value = list->Get(i);
+        if (value.m_type != GM_TABLE) continue;
+        auto* body = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+        if (fieldFloat(body, machine, "_hostRetired", 0) != 0) continue;
+        const gmVariable id = body->Get(machine, "_hostBox2DIdentity");
+        if (id.m_type != GM_INT || id.m_value.m_int <= 0 ||
+            !g_box2dProbe->bridge.body(id.m_value.m_int)) return false;
+        ownBodies.insert(id.m_value.m_int);
+    }
+    if (ownBodies.empty()) return false;
+    for (const auto& [contact, record] : g_box2dProbe->bridge.contacts()) {
+        if (ownBodies.contains(record.a.body) && !ownBodies.contains(record.b.body))
+            otherBodies.insert(record.b.body);
+        if (contact != g_box2dPendingContactSideB &&
+            ownBodies.contains(record.b.body) && !ownBodies.contains(record.a.body))
+            otherBodies.insert(record.a.body);
+    }
+    std::vector<gmTableObject*> found;
+    std::unordered_set<gmTableObject*> visited;
+    auto visit = [&](gmTableObject* entity) {
+        entity = behaviorForEntityShell(machine, entity);
+        if (!entity || !visited.insert(entity).second) return true;
+        const gmVariable physicsValue = entity->Get(machine, "PhysicsData");
+        if (physicsValue.m_type != GM_TABLE) return true;
+        auto* target = (gmTableObject*)GM_MOBJECT(machine, physicsValue.m_value.m_ref);
+        const gmVariable bodies = target->Get(machine, "bodies");
+        if (bodies.m_type != GM_TABLE) return true;
+        auto* targetList = (gmTableObject*)GM_MOBJECT(machine, bodies.m_value.m_ref);
+        bool matches = false;
+        for (int i = 0; i < targetList->Count(); ++i) {
+            const gmVariable value = targetList->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* body = (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref);
+            const gmVariable id = body->Get(machine, "_hostBox2DIdentity");
+            if (id.m_type == GM_INT && id.m_value.m_int > 0)
+                matches = otherBodies.erase(id.m_value.m_int) > 0 || matches;
+        }
+        if (!matches) return true;
+        int hits = 0;
+        if (!box2dFillContacts(machine, physics, entity, nullptr, nullptr, nullptr, false, hits)) return false;
+        if (hits && fieldFloat(entity, machine, "_hostEnabled", 1) != 0 &&
+            !entityTaggedForDeletion(entity, machine)) found.push_back(entity);
+        return true;
+    };
+    if (gmTableObject* all = entityAllTable(machine)) {
+        for (int i = 0; i < all->Count(); ++i) {
+            const gmVariable value = all->Get(i);
+            if (value.m_type == GM_TABLE &&
+                !visit((gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref))) return false;
+        }
+    }
+    const gmVariable main = levelMain(machine);
+    if (main.m_type == GM_TABLE) {
+        const gmVariable wall = ((gmTableObject*)GM_MOBJECT(machine, main.m_value.m_ref))->Get(machine, "wallEntity");
+        if (wall.m_type == GM_TABLE &&
+            !visit((gmTableObject*)GM_MOBJECT(machine, wall.m_value.m_ref))) return false;
+    }
+    if (!otherBodies.empty()) return false;
+    count = 0;
+    for (auto* entity : found) items->Set(machine, count++, gmVariable(entity));
+    return true;
+}
+
+bool box2dApplyCallbackForce(gmMachine& machine, gmTableObject* body, float x, float y,
+                             bool hasPoint, float px, float py) {
+    if (!g_box2dActiveFixtures || g_box2dActiveFixtures->machine != &machine ||
+        !box2dManagedBody(machine, body) || fieldFloat(body, &machine, "_hostRetired", 0) != 0)
+        return false;
+    const gmVariable id = body->Get(&machine, "_hostBox2DIdentity");
+    b2Body* native = g_box2dProbe->bridge.body(id.m_value.m_int);
+    if (!native) return false;
+    native->ApplyForce(b2Vec2(x, y), hasPoint ? b2Vec2(px, py) : native->GetWorldCenter());
+    return true;
+}
+
+void box2dSetBodyBullet(gmMachine& machine, gmTableObject* body, bool bullet) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !body ||
+        fieldFloat(body, &machine, "_hostRetired", 0) != 0) return;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = body->Get(&machine, "_hostBox2DIdentity");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        id.m_type != GM_INT || id.m_value.m_int <= 0) return;
+    if (b2Body* native = g_box2dProbe->bridge.body(id.m_value.m_int)) native->SetBullet(bullet);
+}
+
+void box2dSetJointCollision(gmMachine& machine, gmTableObject* joint, bool collidable) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !joint ||
+        fieldFloat(joint, &machine, "_ready", 0) == 0) return;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = joint->Get(&machine, "_hostBox2DIdentity");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        id.m_type != GM_INT || id.m_value.m_int <= 0) return;
+    if (b2Joint* native = g_box2dProbe->bridge.joint(id.m_value.m_int))
+        native->SetCollideConnected(collidable);
+}
+
+void box2dRetireJoint(gmMachine& machine, gmTableObject* joint) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !joint ||
+        fieldFloat(machine.GetGlobals(), &machine, "__ss_physicsStepping", 0) != 0) return;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = joint->Get(&machine, "_hostBox2DIdentity");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        id.m_type != GM_INT || id.m_value.m_int <= 0) return;
+    g_box2dProbe->bridge.retireJoint(id.m_value.m_int);
+}
+
+void box2dSetRelativeJointVelocity(gmMachine& machine, gmTableObject* joint, float x, float y) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !joint ||
+        fieldFloat(joint, &machine, "_ready", 0) == 0) return;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = joint->Get(&machine, "_hostBox2DIdentity");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        id.m_type != GM_INT || id.m_value.m_int <= 0) return;
+    if (auto* native = dynamic_cast<b2RelativeJoint*>(g_box2dProbe->bridge.joint(id.m_value.m_int)))
+        native->SetRelativeVelocity(b2Vec2(x, y));
+}
+
+bool box2dSetFixtureSensor(gmMachine& machine, gmTableObject* shape, bool sensor) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !shape) return false;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable owner = shape->Get(&machine, "_hostBody");
+    const int id = fieldShapeID(shape, &machine, "_hostShapeID");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        owner.m_type != GM_TABLE || id < 0) return false;
+    auto* body = (gmTableObject*)GM_MOBJECT(&machine, owner.m_value.m_ref);
+    if (fieldFloat(body, &machine, "_hostRetired", 0) != 0 ||
+        findBodyShapeById(&machine, body, id) != shape) return false;
+    const gmVariable identity = body->Get(&machine, "_hostBox2DIdentity");
+    if (identity.m_type != GM_INT || identity.m_value.m_int <= 0) return false;
+    b2Fixture* fixture = g_box2dProbe->bridge.fixture(identity.m_value.m_int,
+        (Box2DWorldBridge::Id{1} << 32) | (uint32_t)id);
+    if (!fixture) return false;
+    fixture->SetSensor(sensor);
+    return true;
+}
+
+struct Box2DHostContactListener final : b2ContactListener {
+    gmMachine& machine;
+    HostContactEvents& events;
+    Box2DWorldBridge& bridge;
+    gmTableObject* entities;
+
+    Box2DHostContactListener(gmMachine& machine, HostContactEvents& events,
+                             Box2DWorldBridge& bridge, gmTableObject* entities)
+        : machine(machine), events(events), bridge(bridge), entities(entities) {}
+
+    gmTableObject* entity(Box2DWorldBridge::Id id) const {
+        const gmVariable value = entities->Get((int)id);
+        return value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref) : nullptr;
+    }
+
+    void invoke(gmTableObject* receiver, gmTableObject* other, const char* method) {
+        if (!receiver || !other || fieldFloat(receiver, &machine, "_hostEnabled", 1) == 0 ||
+            entityTaggedForDeletion(receiver, &machine)) return;
+        if (receiver->Get(&machine, method).m_type != GM_FUNCTION) return;
+        events.retainCurrentPhysics();
+        gmVariable who = other->Get(&machine, "Entity");
+        if (who.m_type != GM_TABLE) who = gmVariable(other);
+        if (failed(callMethod(machine, gmVariable(receiver), method, &who, 1, nullptr))) dumpLog(machine);
+    }
+
+    void BeginContact(b2Contact* contact) override {
+        b2Fixture* a = contact->GetFixtureA();
+        b2Fixture* b = contact->GetFixtureB();
+        auto* fixtureA = (gmTableObject*)a->GetUserData();
+        auto* fixtureB = (gmTableObject*)b->GetUserData();
+        if (!fixtureA || !fixtureB) return;
+        auto* entityA = (gmTableObject*)a->GetBody()->GetUserData();
+        auto* entityB = (gmTableObject*)b->GetBody()->GetUserData();
+        if (!entityA || !entityB || entityA == entityB) return;
+        PolySep point;
+        point.movingFixture = fixtureA;
+        point.surfaceFixture = fixtureB;
+        {
+            struct PendingSide {
+                b2Contact* previous;
+                explicit PendingSide(b2Contact* contact)
+                    : previous(g_box2dPendingContactSideB) { g_box2dPendingContactSideB = contact; }
+                ~PendingSide() { g_box2dPendingContactSideB = previous; }
+            } pending(contact);
+            events.preSolve(entityA, entityB, point, true);
+        }
+        std::swap(point.movingFixture, point.surfaceFixture);
+        events.preSolve(entityB, entityA, point, true);
+    }
+
+    void EndContact(b2Contact* contact) override {
+        const auto* a = bridge.fixtureIdentity(contact->GetFixtureA());
+        const auto* b = bridge.fixtureIdentity(contact->GetFixtureB());
+        if (!a || !b || !a->entity || !b->entity || a->entity == b->entity ||
+            bridge.entityPairs().contains(std::minmax(a->entity, b->entity))) return;
+        auto* entityA = entity(a->entity);
+        auto* entityB = entity(b->entity);
+        const auto* record = bridge.endingContact();
+        if (!entityA || !entityB || !record) return;
+        const gmVariable valueA = entityA->Get(&machine, "PhysicsData");
+        const gmVariable valueB = entityB->Get(&machine, "PhysicsData");
+        auto* physicsA = valueA.m_type == GM_TABLE ?
+            (gmTableObject*)GM_MOBJECT(&machine, valueA.m_value.m_ref) : nullptr;
+        auto* physicsB = valueB.m_type == GM_TABLE ?
+            (gmTableObject*)GM_MOBJECT(&machine, valueB.m_value.m_ref) : nullptr;
+        Box2DSeparationContext context{&machine, entityA, entityB, physicsA, physicsB,
+                                       contact, *record, true};
+        struct ScopedSeparation {
+            Box2DSeparationContext* previous;
+            explicit ScopedSeparation(Box2DSeparationContext& context)
+                : previous(g_box2dSeparation) { g_box2dSeparation = &context; }
+            ~ScopedSeparation() { g_box2dSeparation = previous; }
+        } scoped(context);
+        invoke(entityA, entityB, "onEntitySeparate");
+        context.firstSide = false;
+        invoke(entityB, entityA, "onEntitySeparate");
+    }
+
+    void dispatchPairs() {
+        using Pair = std::pair<Box2DWorldBridge::Id, Box2DWorldBridge::Id>;
+        std::vector<std::pair<Pair, Box2DWorldBridge::EntityPair>> pairs;
+        for (const auto& pair : bridge.entityPairs()) pairs.push_back(pair);
+        std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+            return a.second.sequence < b.second.sequence;
+        });
+        for (const auto& [key, state] : pairs) {
+            if (!bridge.entityPairs().contains(key)) continue;
+            auto* a = entity(key.first);
+            auto* b = entity(key.second);
+            const char* method = state.beganFrame == g_currentTick ? "onEntityCollide" : "onEntityTouch";
+            invoke(a, b, method);
+            invoke(b, a, method);
+        }
+    }
+};
+
+void box2dRetireBody(gmMachine& machine, gmTableObject* body) {
+    if (!g_box2dProbe || !box2dProbeEnabled() || !body ||
+        fieldFloat(machine.GetGlobals(), &machine, "__ss_physicsStepping", 0) != 0) return;
+    const gmVariable session = machine.GetGlobals()->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable id = body->Get(&machine, "_hostBox2DIdentity");
+    const gmVariable saved = machine.GetGlobals()->Get(&machine, "__ss_box2dEntities");
+    if (session.m_type != GM_INT || session.m_value.m_int != g_box2dProbe->session ||
+        id.m_type != GM_INT || id.m_value.m_int <= 0 || saved.m_type != GM_TABLE) return;
+    auto& bridge = g_box2dProbe->bridge;
+    if (!bridge.body(id.m_value.m_int)) return;
+    auto* entities = (gmTableObject*)GM_MOBJECT(&machine, saved.m_value.m_ref);
+    HostContactEvents events(machine);
+    Box2DHostContactListener listener(machine, events, bridge, entities);
+    struct RetirementScope {
+        gmMachine& machine;
+        Box2DWorldBridge& bridge;
+        RetirementScope(gmMachine& machine, Box2DWorldBridge& bridge, b2ContactListener* listener)
+            : machine(machine), bridge(bridge) {
+            machine.GetGlobals()->Set(&machine, "__ss_physicsStepping", gmVariable(1));
+            bridge.setContactListener(listener);
+        }
+        ~RetirementScope() {
+            bridge.clearUserData();
+            machine.GetGlobals()->Set(&machine, "__ss_physicsStepping", gmVariable(0));
+        }
+    } scope(machine, bridge, &listener);
+    if (bridge.retireBody(id.m_value.m_int))
+        g_box2dProbe->managed.erase(id.m_value.m_int);
+}
+#endif
+
 std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTableObject* all, float dtMs,
-                                                   HostContactEvents& events) {
+                                                   HostContactEvents& events,
+                                                   const std::function<void()>& beforeFallback = {}) {
     auto* registry = jointRegistry(&machine);
-    if (registry->Count() == 0) return {};
+    bool experimentalWorld = false;
+#ifdef SS_BOX2D_EXPERIMENT
+    experimentalWorld = box2dProbeEnabled();
+#endif
+    if (registry->Count() == 0 && !experimentalWorld) {
+#ifdef SS_BOX2D_EXPERIMENT
+        resetBox2DProbe(machine);
+#endif
+        return {};
+    }
     struct Body {
         gmTableObject* table;
         gmTableObject* entity;
@@ -22484,12 +23517,21 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         auto* b = bv.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, bv.m_value.m_ref) : nullptr;
         if (!a) continue;
         // Joints between static or sleeping bodies are skipped below; avoid the owner scan for them.
-        if ((fieldFloat(a, &machine, "mass", 0) <= 0 || fieldFloat(a, &machine, "_hostSleeping", 0) != 0) &&
+        bool managed = false;
+#ifdef SS_BOX2D_EXPERIMENT
+        managed = experimentalWorld;
+#endif
+        if (!managed && (fieldFloat(a, &machine, "mass", 0) <= 0 || fieldFloat(a, &machine, "_hostSleeping", 0) != 0) &&
             (!b || fieldFloat(b, &machine, "mass", 0) <= 0 || fieldFloat(b, &machine, "_hostSleeping", 0) != 0)) continue;
         jointBodies.insert(a);
         if (b) jointBodies.insert(b);
     }
-    if (jointBodies.empty()) return {};
+    if (jointBodies.empty() && !experimentalWorld) {
+#ifdef SS_BOX2D_EXPERIMENT
+        resetBox2DProbe(machine);
+#endif
+        return {};
+    }
     std::unordered_map<gmTableObject*, gmTableObject*> owners;
     // A body belongs to the PhysicsData recorded on it; resolve that owner through the
     // registry index and fall back to a full registry scan when it cannot be confirmed.
@@ -22534,6 +23576,9 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
     std::vector<Body> bodies;
     std::vector<Joint> joints;
     std::unordered_map<gmTableObject*, int> indices;
+#ifdef SS_BOX2D_EXPERIMENT
+    bool unrepresentedJoint = false;
+#endif
     auto addBody = [&](gmTableObject* body) {
         if (!body) return -1;
         const auto found = indices.find(body);
@@ -22553,14 +23598,28 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         const gmVariable av = joint->Get(&machine, "_a"), bv = joint->Get(&machine, "_b");
         auto* a = av.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, av.m_value.m_ref) : nullptr;
         auto* b = bv.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(&machine, bv.m_value.m_ref) : nullptr;
-        if (!a || !owners.contains(a) || (b && !owners.contains(b))) continue;
-        if ((fieldFloat(a, &machine, "mass", 0) <= 0 || fieldFloat(a, &machine, "_hostSleeping", 0) != 0) &&
+        if (!a || !owners.contains(a) || (b && !owners.contains(b))) {
+#ifdef SS_BOX2D_EXPERIMENT
+            if (experimentalWorld) unrepresentedJoint = true;
+#endif
+            continue;
+        }
+        bool managed = false;
+#ifdef SS_BOX2D_EXPERIMENT
+        managed = experimentalWorld;
+#endif
+        if (!managed && (fieldFloat(a, &machine, "mass", 0) <= 0 || fieldFloat(a, &machine, "_hostSleeping", 0) != 0) &&
             (!b || fieldFloat(b, &machine, "mass", 0) <= 0 ||
              fieldFloat(b, &machine, "_hostSleeping", 0) != 0)) continue;
         joints.push_back({joint, addBody(a), addBody(b)});
     }
     std::unordered_set<gmTableObject*> integrated;
-    if (joints.empty()) return integrated;
+    if (joints.empty() && !experimentalWorld) {
+#ifdef SS_BOX2D_EXPERIMENT
+        resetBox2DProbe(machine);
+#endif
+        return integrated;
+    }
     // A world pin through a body's own centre leaves it no translational freedom. Solving that as an
     // infinitely stiff constraint avoids light anchors absorbing the corrections meant for heavy bodies.
     for (const auto& joint : joints) {
@@ -22585,6 +23644,362 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
         if (groundGeometry(machine, (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref), ground, false))
             grounds.push_back(std::move(ground));
     }
+#ifdef SS_BOX2D_EXPERIMENT
+    const bool box2dWorldSupported = experimentalWorld && !unrepresentedJoint &&
+        std::all_of(joints.begin(), joints.end(), [&](const Joint& joint) {
+            const int type = (int)fieldFloat(joint.table, &machine, "type", -1);
+            return (joint.b >= 0 && (type == 1 || type == kDistanceJointType ||
+                                     type == kRelativeJointType)) ||
+                (joint.b < 0 && type == kPinJointType);
+        });
+    const size_t jointBodyCount = bodies.size();
+    if (box2dWorldSupported) {
+        using Bridge = Box2DWorldBridge;
+        struct Binding {
+            Bridge::Id id;
+            gmTableObject* entity;
+            std::vector<std::pair<Bridge::Id, gmTableObject*>> fixtures;
+        };
+        std::vector<Bridge::Body> boxBodies;
+        std::vector<Bridge::Joint> boxJoints;
+        std::vector<Binding> bindings;
+        std::unordered_map<gmTableObject*, Bridge::Id> bodyIds;
+        for (int i = 0; i < all->Count(); ++i) {
+            const gmVariable value = all->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
+            const gmVariable physics = entity->Get(&machine, "PhysicsData");
+            if (physics.m_type != GM_TABLE) continue;
+            auto* list = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
+            for (int j = 0; j < list->Count(); ++j) {
+                const gmVariable value = list->Get(j);
+                if (value.m_type != GM_TABLE) continue;
+                auto* body = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+                const float mass = fieldFloat(body, &machine, "mass", 0);
+                if (indices.contains(body) || mass <= 0 ||
+                    fieldFloat(body, &machine, "_hostRetired", 0) != 0) continue;
+                indices[body] = (int)bodies.size();
+                bodies.push_back({body, entity, 1 / mass, bodyInverseInertia(&machine, body),
+                                  entityIsVehicle(entity, &machine)});
+            }
+        }
+        auto makeFixture = [&](const HostShape& hostShape, Bridge::Id id) {
+            Bridge::Fixture fixture;
+            fixture.id = id;
+            fixture.sensor = hostShape.sensor;
+            fixture.friction = fieldFloat(hostShape.fixture, &machine, "friction",
+                fieldFloat(hostShape.body, &machine, "friction", 0.2f));
+            fixture.frictionForPlayer = fieldFloat(hostShape.fixture, &machine, "frictionForPlayer", 0.3f);
+            fixture.restitution = fieldFloat(hostShape.fixture, &machine, "restitution",
+                fieldFloat(hostShape.body, &machine, "restitution", 0));
+            fixture.category = (uint16)shapeFilter(&machine, hostShape, "category", 1);
+            fixture.mask = (uint16)shapeFilter(&machine, hostShape, "collideWith", 65535);
+            fixture.group = shapeCollisionGroup(&machine, hostShape);
+            fixture.disableRestitution = fieldFloat(hostShape.fixture, &machine, "_hostDisableRestitution", 0) != 0;
+            if (hostShape.body && fieldFloat(hostShape.body, &machine, "collidable", 1) == 0) {
+                fixture.category = fixture.mask = 0;
+                fixture.group = 0;
+            }
+            fixture.x = hostShape.x;
+            fixture.y = hostShape.y;
+            fixture.radius = hostShape.radius;
+            fixture.vertices = hostShape.polygon;
+            if (fixture.vertices.size() >= 3) {
+                float area = 0;
+                for (size_t i = 0; i < fixture.vertices.size(); ++i) {
+                    const auto& a = fixture.vertices[i];
+                    const auto& b = fixture.vertices[(i + 1) % fixture.vertices.size()];
+                    area += a.first * b.second - a.second * b.first;
+                }
+                if (area < 0) std::reverse(fixture.vertices.begin(), fixture.vertices.end());
+            }
+            return fixture;
+        };
+        auto addFixture = [&](Bridge::Body& body, Binding& binding, const HostShape& shape) {
+            const Bridge::Id id = shape.id >= 0 ?
+                (Bridge::Id{1} << 32) | (uint32_t)shape.id : body.fixtures.size() + 1;
+            auto fixture = makeFixture(shape, id);
+            fixture.player = entityHasPlayerFlag(&machine, binding.entity);
+            body.fixtures.push_back(std::move(fixture));
+            binding.fixtures.emplace_back(id, shape.fixture);
+        };
+        for (const auto& body : bodies) {
+            gmTableObject* table = body.table;
+            Bridge::Body spec;
+            spec.id = box2dIdentity(machine, table);
+            spec.x = fieldFloat(table, &machine, "x", 0);
+            spec.y = fieldFloat(table, &machine, "y", 0);
+            spec.angle = fieldFloat(table, &machine, "ang", 0);
+            spec.vx = fieldFloat(table, &machine, "vx", 0);
+            spec.vy = fieldFloat(table, &machine, "vy", 0);
+            spec.omega = fieldFloat(table, &machine, "rotateVel", 0);
+            spec.fixedRotation = fieldFloat(table, &machine, "rotationResponse", 1) == 0;
+            spec.allowSleep = fieldFloat(table, &machine, "_hostAllowSleeping", 1) != 0;
+            spec.sleeping = fieldFloat(table, &machine, "_hostSleeping", 0) != 0;
+            spec.bullet = fieldFloat(table, &machine, "_hostBullet", 0) != 0;
+            spec.mass = fieldFloat(table, &machine, "mass", 0);
+            spec.centerX = fieldFloat(table, &machine, "_hostMassCenterX", 0);
+            spec.centerY = fieldFloat(table, &machine, "_hostMassCenterY", 0);
+            const float inverseInertia = bodyInverseInertia(&machine, table, true);
+            const float centralInertia = inverseInertia > 0 ? 1.0f / inverseInertia : 0.0f;
+            spec.inertia = centralInertia > 0 ? centralInertia + spec.mass *
+                (spec.centerX * spec.centerX + spec.centerY * spec.centerY) : 0;
+            Binding binding{spec.id, body.entity, {}};
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, table, shapes, true, true);
+            for (const auto& shape : shapes) addFixture(spec, binding, shape);
+            bodyIds.emplace(table, spec.id);
+            boxBodies.push_back(std::move(spec));
+            bindings.push_back(std::move(binding));
+        }
+        std::unordered_set<gmTableObject*> addedStaticBodies;
+        std::unordered_set<gmTableObject*> entitiesWithStaticBodies;
+        auto addStaticBody = [&](gmTableObject* body, gmTableObject* entity) {
+            if (!body || indices.contains(body) || fieldFloat(body, &machine, "mass", 0) > 0) return false;
+            if (addedStaticBodies.contains(body)) return true;
+            std::vector<HostShape> shapes;
+            bodyShapes(&machine, body, shapes, true, true);
+            if (shapes.empty()) return false;
+            Bridge::Body spec;
+            spec.id = box2dIdentity(machine, body);
+            spec.x = fieldFloat(body, &machine, "x", 0);
+            spec.y = fieldFloat(body, &machine, "y", 0);
+            spec.angle = fieldFloat(body, &machine, "ang", 0);
+            spec.fixedRotation = fieldFloat(body, &machine, "rotationResponse", 1) == 0;
+            spec.bullet = fieldFloat(body, &machine, "_hostBullet", 0) != 0;
+            Binding binding{spec.id, entity, {}};
+            for (const auto& shape : shapes) addFixture(spec, binding, shape);
+            addedStaticBodies.insert(body);
+            entitiesWithStaticBodies.insert(entity);
+            boxBodies.push_back(std::move(spec));
+            bindings.push_back(std::move(binding));
+            return true;
+        };
+        for (int i = 0; i < all->Count(); ++i) {
+            const gmVariable value = all->Get(i);
+            if (value.m_type != GM_TABLE) continue;
+            auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
+            if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0) continue;
+            const gmVariable physics = entity->Get(&machine, "PhysicsData");
+            if (physics.m_type != GM_TABLE) continue;
+            auto* list = physicsBodyList(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref));
+            for (int j = 0; j < list->Count(); ++j) {
+                const gmVariable body = list->Get(j);
+                if (body.m_type == GM_TABLE)
+                    addStaticBody((gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref), entity);
+            }
+        }
+        for (const auto& ground : grounds) {
+            if (std::any_of(bodies.begin(), bodies.end(), [&](const Body& body) {
+                    return body.entity == ground.entity;
+                }))
+                continue;
+            Bridge::Body spec;
+            spec.id = box2dIdentity(machine, ground.entity);
+            Binding binding{spec.id, ground.entity, {}};
+            if (ground.polygon.size() >= 2 && (ground.polygonBody || !entitiesWithStaticBodies.contains(ground.entity)) &&
+                !addStaticBody(ground.polygonBody, ground.entity)) {
+                HostShape polygon;
+                polygon.body = ground.polygonBody;
+                polygon.fixture = ground.polygonBody ? polygonFilterShape(&machine, ground.polygonBody).fixture : nullptr;
+                polygon.polygon = ground.polygon;
+                addFixture(spec, binding, polygon);
+            }
+            for (const auto& shape : ground.shapes)
+                if (!addStaticBody(shape.body, ground.entity)) addFixture(spec, binding, shape);
+            if (!spec.fixtures.empty()) {
+                boxBodies.push_back(std::move(spec));
+                bindings.push_back(std::move(binding));
+            }
+        }
+        const gmVariable main = levelMain(&machine);
+        if (main.m_type == GM_TABLE) {
+            const gmVariable wall = ((gmTableObject*)GM_MOBJECT(&machine, main.m_value.m_ref))->Get(&machine, "wallEntity");
+            if (wall.m_type == GM_TABLE) {
+                auto* entity = behaviorForEntityShell(&machine, (gmTableObject*)GM_MOBJECT(&machine, wall.m_value.m_ref));
+                std::vector<HostShape> wallShapes;
+                screenWallShapes(&machine, entity, wallShapes);
+                for (const auto& shape : wallShapes) addStaticBody(shape.body, entity);
+            }
+        }
+        for (const auto& joint : joints) {
+            Bridge::Joint spec;
+            spec.id = box2dIdentity(machine, joint.table);
+            spec.a = bodyIds.at(bodies[joint.a].table);
+            spec.b = joint.b >= 0 ? bodyIds.at(bodies[joint.b].table) : 0;
+            const int type = (int)fieldFloat(joint.table, &machine, "type", -1);
+            if (type == kDistanceJointType) {
+                spec.type = Bridge::Joint::Type::Distance;
+                spec.length = fieldFloat(joint.table, &machine, "_distance", -1);
+            } else if (type == kPinJointType) {
+                spec.type = Bridge::Joint::Type::Pin;
+            } else if (type == kRelativeJointType) {
+                spec.type = Bridge::Joint::Type::Relative;
+                spec.hasPreviousVelocity = true;
+                spec.previousVx = fieldFloat(joint.table, &machine, "_hostRelativePreviousVX", 0);
+                spec.previousVy = fieldFloat(joint.table, &machine, "_hostRelativePreviousVY", 0);
+                spec.relativeVx = fieldFloat(joint.table, &machine, "_hostRelativeVX", 0);
+                spec.relativeVy = fieldFloat(joint.table, &machine, "_hostRelativeVY", 0);
+            }
+            spec.ax = fieldFloat(joint.table, &machine, "_ax", 0);
+            spec.ay = fieldFloat(joint.table, &machine, "_ay", 0);
+            spec.bx = fieldFloat(joint.table, &machine, "_bx", 0);
+            spec.by = fieldFloat(joint.table, &machine, "_by", 0);
+            spec.reference = fieldFloat(joint.table, &machine, "_reference", 0);
+            spec.limit = fieldFloat(joint.table, &machine, "_hostLiveAngularConstraint",
+                fieldFloat(joint.table, &machine, "angularConstraint", 0)) != 0;
+            spec.lower = fieldFloat(joint.table, &machine, "_hostLiveLower",
+                fieldFloat(joint.table, &machine, "lower", 0));
+            spec.upper = fieldFloat(joint.table, &machine, "_hostLiveUpper",
+                fieldFloat(joint.table, &machine, "upper", 0));
+            spec.collideConnected = fieldFloat(joint.table, &machine, "bodiesCollidable", 0) != 0;
+            spec.motor = fieldFloat(joint.table, &machine, "_hostLivePinMotorEnabled",
+                fieldFloat(joint.table, &machine, "_hostPinMotorEnabled", 0)) != 0;
+            spec.motorSpeed = fieldFloat(joint.table, &machine, "_hostLivePinMotorSpeed",
+                fieldFloat(joint.table, &machine, "_hostPinMotorSpeed", 0));
+            spec.maxMotorTorque = fieldFloat(joint.table, &machine, "_hostLivePinMotorTorque",
+                fieldFloat(joint.table, &machine, "_hostPinMotorTorque", 0));
+            spec.highAccuracy = fieldFloat(joint.table, &machine, "_hostLiveHighAccuracy",
+                fieldFloat(joint.table, &machine, "needsHighAccuracy", 0)) != 0;
+            boxJoints.push_back(spec);
+        }
+        const int session = box2dIdentity(machine, machine.GetGlobals());
+        if (!g_box2dProbe || g_box2dProbe->session != session)
+            g_box2dProbe = std::make_unique<Box2DProbeState>(session);
+        for (size_t i = 0; i < boxBodies.size(); ++i)
+            if (bindings[i].entity) boxBodies[i].entity = box2dIdentity(machine, bindings[i].entity);
+        if (session) {
+            Bridge& bridge = g_box2dProbe->bridge;
+            bridge.setFrame(g_currentTick);
+            gmVariable savedEntities = machine.GetGlobals()->Get(&machine, "__ss_box2dEntities");
+            auto* entities = savedEntities.m_type == GM_TABLE ?
+                (gmTableObject*)GM_MOBJECT(&machine, savedEntities.m_value.m_ref) : machine.AllocTableObject();
+            machine.GetGlobals()->Set(&machine, "__ss_box2dEntities", gmVariable(entities));
+            auto* nextEntities = machine.AllocTableObject();
+            machine.GetGlobals()->Set(&machine, "__ss_box2dNextEntities", gmVariable(nextEntities));
+            for (size_t i = 0; i < bindings.size(); ++i) {
+                if (!boxBodies[i].entity || !bindings[i].entity) continue;
+                entities->Set(&machine, (int)boxBodies[i].entity, gmVariable(bindings[i].entity));
+                nextEntities->Set(&machine, (int)boxBodies[i].entity, gmVariable(bindings[i].entity));
+            }
+            Box2DHostContactListener listener(machine, events, bridge, entities);
+            bridge.setContactListener(&listener);
+            struct ScopedBindings {
+                Bridge& bridge;
+                gmMachine& machine;
+                ~ScopedBindings() {
+                    bridge.clearUserData();
+                    machine.GetGlobals()->Set(&machine, "__ss_box2dNextEntities", gmVariable(GM_NULL, 0));
+                }
+            } scopedBindings{bridge, machine};
+            if (bridge.sync(boxBodies, boxJoints)) {
+            b2World& world = bridge.world();
+            Box2DActiveFixtures activeFixtures{&machine, &world, {}, {}};
+            g_box2dProbe->managed.clear();
+            for (const auto& body : bodies) g_box2dProbe->managed.insert(bodyIds.at(body.table));
+            for (const auto& binding : bindings) {
+                bridge.body(binding.id)->SetUserData(binding.entity);
+                for (const auto& [id, fixture] : binding.fixtures) {
+                    b2Fixture* native = bridge.fixture(binding.id, id);
+                    native->SetUserData(fixture);
+                    if (fixture) {
+                        activeFixtures.fixtures.emplace(fixture, native);
+                        if (fieldFloat(fixture, &machine, "_hostDisableRestitution", 0) != 0)
+                            activeFixtures.armed.insert(fixture);
+                    }
+                }
+            }
+            for (const auto& body : bodies) {
+                const float fx = fieldFloat(body.table, &machine, "_hostForceX", 0);
+                const float fy = fieldFloat(body.table, &machine, "_hostForceY", 0);
+                const float torque = fieldFloat(body.table, &machine, "_hostTorque", 0);
+                if (fx == 0 && fy == 0 && torque == 0) continue;
+                b2Body* native = bridge.body(bodyIds.at(body.table));
+                if (native->IsDynamic()) {
+                    native->ApplyForce(b2Vec2(fx, fy), native->GetWorldCenter());
+                    native->ApplyTorque(torque);
+                }
+                for (const char* key : {"_hostForceX", "_hostForceY", "_hostTorque"})
+                    body.table->Set(&machine, key, gmVariable(0.0f));
+            }
+            {
+                struct ScopedActiveFixtures {
+                    Box2DActiveFixtures* previous;
+                    explicit ScopedActiveFixtures(Box2DActiveFixtures& active)
+                        : previous(g_box2dActiveFixtures) { g_box2dActiveFixtures = &active; }
+                    ~ScopedActiveFixtures() { g_box2dActiveFixtures = previous; }
+                } activeScope(activeFixtures);
+                world.Step(dtMs, 2, 2);
+            }
+            for (const auto& binding : bindings)
+                for (const auto& [id, fixture] : binding.fixtures)
+                    if (fixture && activeFixtures.armed.contains(fixture) &&
+                        !bridge.fixture(binding.id, id)->IsRestitutionDisabled())
+                        fixture->Set(&machine, "_hostDisableRestitution", gmVariable(0));
+            for (const auto& body : bodies) {
+                const b2Body* boxBody = bridge.body(bodyIds.at(body.table));
+                if (fieldFloat(body.table, &machine, "_hostPendingPositionRef", 0) != 0) {
+                    b2Body* mutableBody = bridge.body(bodyIds.at(body.table));
+                    mutableBody->SetTransform(b2Vec2(fieldFloat(body.table, &machine, "x", 0),
+                                                     fieldFloat(body.table, &machine, "y", 0)),
+                                              mutableBody->GetAngle());
+                    mutableBody->WakeUp();
+                    body.table->Set(&machine, "_hostPendingPositionRef", gmVariable(0));
+                }
+                const b2Vec2 position = boxBody->GetPosition();
+                const b2Vec2 velocity = boxBody->GetLinearVelocity();
+                body.table->Set(&machine, "x", gmVariable(position.x));
+                body.table->Set(&machine, "y", gmVariable(position.y));
+                body.table->Set(&machine, "ang", gmVariable(boxBody->GetAngle()));
+                body.table->Set(&machine, "vx", gmVariable(velocity.x));
+                body.table->Set(&machine, "vy", gmVariable(velocity.y));
+                body.table->Set(&machine, "rotateVel", gmVariable(boxBody->GetAngularVelocity()));
+                body.table->Set(&machine, "_hostSleeping", gmVariable(boxBody->IsSleeping() ? 1 : 0));
+                integrated.insert(body.table);
+            }
+            if (physicsIgnoreFrames(machine) <= 0) listener.dispatchPairs();
+            machine.GetGlobals()->Set(&machine, "__ss_box2dEntities", gmVariable(nextEntities));
+            return integrated;
+            }
+        }
+    }
+    resetBox2DProbe(machine);
+    if (bodies.size() != jointBodyCount) {
+        bodies.resize(jointBodyCount);
+        indices.clear();
+        for (size_t i = 0; i < bodies.size(); ++i) indices[bodies[i].table] = (int)i;
+    }
+    if (beforeFallback) beforeFallback();
+    if (box2dProbeEnabled()) {
+        std::erase_if(joints, [&](const Joint& joint) {
+            auto inactive = [&](int index) {
+                return index < 0 || fieldFloat(bodies[index].table, &machine, "mass", 0) <= 0 ||
+                    fieldFloat(bodies[index].table, &machine, "_hostSleeping", 0) != 0;
+            };
+            return inactive(joint.a) && inactive(joint.b);
+        });
+        if (joints.empty()) return integrated;
+        std::vector<Body> remaining;
+        std::unordered_map<int, int> remap;
+        auto keep = [&](int old) {
+            if (old < 0) return -1;
+            auto found = remap.find(old);
+            if (found != remap.end()) return found->second;
+            const int index = (int)remaining.size();
+            remap.emplace(old, index);
+            remaining.push_back(bodies[old]);
+            return index;
+        };
+        for (auto& joint : joints) {
+            joint.a = keep(joint.a);
+            joint.b = keep(joint.b);
+        }
+        bodies = std::move(remaining);
+        indices.clear();
+        for (size_t i = 0; i < bodies.size(); ++i) indices[bodies[i].table] = (int)i;
+    }
+#endif
     std::vector<std::array<float, 4>> groundBounds;
     for (const auto& ground : grounds) {
         std::array<float, 4> bounds{INFINITY, INFINITY, -INFINITY, -INFINITY};
@@ -22784,10 +24199,14 @@ std::unordered_set<gmTableObject*> stepJointedMotion(gmMachine& machine, gmTable
     return integrated;
 }
 
-void stepBodyPrePhysics(gmMachine& machine, gmTableObject* body) {
+void stepBodyPrePhysics(gmMachine& machine, gmTableObject* body, float dtMs) {
     if (fieldFloat(body, &machine, "_hostSleeping", 0) != 0) return;
+    float controlInterval = 0.01f;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dProbeEnabled()) controlInterval = dtMs;
+#endif
     const float decay = fieldFloat(body, &machine, "_hostVelocityDecay", 1);
-    const float thrust = fieldFloat(body, &machine, "_hostPendingThrust", 0) * 0.01f;
+    const float thrust = fieldFloat(body, &machine, "_hostPendingThrust", 0) * controlInterval;
     float vx = fieldFloat(body, &machine, "vx", 0) * decay;
     float vy = fieldFloat(body, &machine, "vy", 0) * decay;
     if (thrust != 0) {
@@ -22800,7 +24219,7 @@ void stepBodyPrePhysics(gmMachine& machine, gmTableObject* body) {
         const float maximum = fieldFloat(body, &machine, "maxSpeed", 9999999.0f);
         float limited = speed - std::max(0.0f, speed - maximum);
         if (fieldFloat(body, &machine, "_hostBrake", 0) != 0)
-            limited = std::max(0.0f, limited - fieldFloat(body, &machine, "_hostBrakeAcc", 999) * 0.01f);
+            limited = std::max(0.0f, limited - fieldFloat(body, &machine, "_hostBrakeAcc", 999) * controlInterval);
         const float scale = limited / speed;
         if (decay != 1 || thrust != 0 || scale != 1) {
             body->Set(&machine, "vx", gmVariable(vx * scale));
@@ -22815,7 +24234,7 @@ void stepBodyPrePhysics(gmMachine& machine, gmTableObject* body) {
     const float maximum = fieldFloat(body, &machine, "maxRotateSpeed", 9999999.0f);
     float rotated = angular * rotationDecay;
     rotated -= std::max(0.0f, rotated - maximum);
-    rotated += fieldFloat(body, &machine, "_hostPendingRotate", 0) * 0.01f;
+    rotated += fieldFloat(body, &machine, "_hostPendingRotate", 0) * controlInterval;
     if (std::fabs(rotated) > maximum) rotated = rotated >= 0 ? maximum : -maximum;
     if (rotated != angular) body->Set(&machine, "rotateVel", gmVariable(rotated));
     for (const char* key : {"_hostThrust", "_hostReverseThrust", "_hostBrake",
@@ -22823,7 +24242,7 @@ void stepBodyPrePhysics(gmMachine& machine, gmTableObject* body) {
         if (fieldFloat(body, &machine, key, 0) != 0) body->Set(&machine, key, gmVariable(0));
 }
 
-void stepEntityPrePhysics(gmMachine& machine, gmTableObject* entity) {
+void stepEntityPrePhysics(gmMachine& machine, gmTableObject* entity, float dtMs) {
     if (fieldFloat(entityFlagOwner(&machine, entity), &machine, "_hostNoPhysicsUpdate", 0) != 0) return;
     const gmVariable physics = entity->Get(&machine, "PhysicsData");
     if (physics.m_type != GM_TABLE) return;
@@ -22832,7 +24251,7 @@ void stepEntityPrePhysics(gmMachine& machine, gmTableObject* entity) {
         const gmVariable value = bodies->Get(i);
         if (value.m_type != GM_TABLE) continue;
         auto* body = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
-        if (fieldFloat(body, &machine, "_hostRetired", 0) == 0) stepBodyPrePhysics(machine, body);
+        if (fieldFloat(body, &machine, "_hostRetired", 0) == 0) stepBodyPrePhysics(machine, body, dtMs);
     }
 }
 
@@ -22872,6 +24291,9 @@ void updateSleepingIslands(gmMachine& machine, gmTableObject* all, float dtMs, H
             if (fieldFloat(body, &machine, "_hostPendingThrust", 0) != 0 ||
                 fieldFloat(body, &machine, "_hostPendingRotate", 0) != 0)
                 wakeBody(&machine, body);
+#ifdef SS_BOX2D_EXPERIMENT
+            if (box2dManagedBody(machine, body)) continue;
+#endif
             indices[body] = bodies.size();
             owned.push_back(bodies.size());
             parents.push_back(bodies.size());
@@ -23084,7 +24506,7 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     for (size_t k = 0; k < enabled.size(); ++k) {
         if (inert(k)) continue;
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, enabled[k].m_value.m_ref);
-        stepEntityPrePhysics(machine, entity);
+        stepEntityPrePhysics(machine, entity, dtMs);
         // Kicked Craig boxes are free Box2D bodies steered only through setVel: they need
         // contact friction and rolling, not the frictionless kinematic carrier path.
         // Every reader also requires mass > 0, which makes an entity non-inert.
@@ -23131,7 +24553,8 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         }
         return out;
     };
-    if (fieldFloat(machine.GetGlobals(), &machine, "__ss_hasForces", 0) != 0) {
+    auto consumeHostForces = [&]() {
+        if (fieldFloat(machine.GetGlobals(), &machine, "__ss_hasForces", 0) == 0) return;
         for (const gmVariable value : enabled) {
             auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
             if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0 || entityMotionInert(machine, entity)) continue;
@@ -23160,7 +24583,14 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
             }
         }
         machine.GetGlobals()->Set(&machine, "__ss_hasForces", gmVariable(0));
-    }
+    };
+#ifdef SS_BOX2D_EXPERIMENT
+    const bool earlyJointStep = box2dProbeEnabled();
+    std::unordered_set<gmTableObject*> earlyJointedBodies;
+    if (earlyJointStep)
+        earlyJointedBodies = stepJointedMotion(machine, all, dtMs, events, consumeHostForces);
+#endif
+    consumeHostForces();
     std::vector<HostShape> walls;
     std::unordered_map<gmTableObject*, std::pair<float, float>> carriedVelocity;
     std::unordered_map<gmTableObject*, gmTableObject*> bodyCarriers;
@@ -23180,6 +24610,9 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
         const gmVariable primary = entity->Get(&machine, "mainpb");
         if (primary.m_type != GM_TABLE) continue;
         auto* body = (gmTableObject*)GM_MOBJECT(&machine, primary.m_value.m_ref);
+#ifdef SS_BOX2D_EXPERIMENT
+        if (g_box2dProbe && earlyJointedBodies.contains(body)) continue;
+#endif
         const gmVariable carrier = body->Get(&machine, "_hostCarrierBody");
         const gmVariable owner = body->Get(&machine, "_hostCarrierEntity");
         if (carrier.m_type != GM_TABLE || owner.m_type != GM_TABLE ||
@@ -23209,6 +24642,9 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
                 constrainedBodies.insert((gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref));
         }
     }
+#ifdef SS_BOX2D_EXPERIMENT
+    if (g_box2dProbe) constrainedBodies.insert(earlyJointedBodies.begin(), earlyJointedBodies.end());
+#endif
     // Scripted carriers report Box2D begin contacts once; persisting overlap is a touch.
     static std::set<std::pair<int, int>> previousCarrierContacts;
     std::set<std::pair<int, int>> carrierContacts;
@@ -23457,7 +24893,12 @@ void stepHostMotionStep(gmMachine& machine, float dtMs, HostContactEvents& event
     for (const auto& key : previousCarrierContacts)
         if (!steppedCarriers.contains(key.first)) carrierContacts.insert(key);
     previousCarrierContacts = std::move(carrierContacts);
+#ifdef SS_BOX2D_EXPERIMENT
+    const auto jointedBodies = earlyJointStep ? std::move(earlyJointedBodies) :
+        stepJointedMotion(machine, all, dtMs, events);
+#else
     const auto jointedBodies = stepJointedMotion(machine, all, dtMs, events);
+#endif
     for (const gmVariable value : std::vector<gmVariable>(motionActive())) {
         auto* entity = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         if (fieldFloat(entity, &machine, "_hostEnabled", 1) == 0 || entityMotionInert(machine, entity)) continue;
@@ -23842,6 +25283,9 @@ void dispatchCraigCatTouches(gmMachine& machine) {
         gmVariable who = cat->Get(&machine, "Entity");
         if (who.m_type != GM_TABLE) who = gmVariable(cat);
         for (auto* controller : controllers) {
+#ifdef SS_BOX2D_EXPERIMENT
+            if (box2dControlsEntityPair(&machine, cat, controller)) continue;
+#endif
             if (!fillShapeContacts(&machine, (gmTableObject*)GM_MOBJECT(&machine, physics.m_value.m_ref),
                 controller, nullptr, (gmTableObject*)GM_MOBJECT(&machine, body.m_value.m_ref), nullptr, true)) continue;
             callMethod(machine, gmVariable(controller), "onEntityCollide", &who, 1, nullptr);
@@ -23958,6 +25402,9 @@ void dispatchPlayerTouches(gmMachine& machine) {
         auto* table = (gmTableObject*)GM_MOBJECT(&machine, value.m_value.m_ref);
         if (table == player || table == skip) continue;
         if (fieldFloat(table, &machine, "_hostEnabled", 1) == 0) continue;
+#ifdef SS_BOX2D_EXPERIMENT
+        if (box2dControlsEntityPair(&machine, player, table)) continue;
+#endif
         const gmVariable entityPhysics = table->Get(&machine, "PhysicsData");
         const gmVariable playerPhysics = player->Get(&machine, "PhysicsData");
         if (entityPhysics.m_type != GM_TABLE || playerPhysics.m_type != GM_TABLE || playerPB.m_type != GM_TABLE ||
@@ -23997,6 +25444,9 @@ void dispatchPlayerTouches(gmMachine& machine) {
             scanActor(controller, controllerWho, false, player);
         }
     for (const auto& prev : previous) {
+#ifdef SS_BOX2D_EXPERIMENT
+        if (box2dControlsEntityPair(&machine, prev.first, prev.second)) continue;
+#endif
         bool still = false;
         for (const auto& cur : now) {
             if (cur.first == prev.first && cur.second == prev.second) {
@@ -24033,7 +25483,11 @@ int GM_CDECL gm_physicsFlush(gmThread* thread) {
     auto& machine = *thread->GetMachine();
     if (fieldFloat(machine.GetGlobals(), &machine, "__ss_physicsStepping", 0) != 0) return GM_OK;
     const ScopedHostContactSnapshot live(machine);
-    stepHostMotion(machine, 10.0f, true);
+    float interval = 10.0f;
+#ifdef SS_BOX2D_EXPERIMENT
+    if (box2dProbeEnabled()) interval = 0.01f;
+#endif
+    stepHostMotion(machine, interval, true);
     dispatchCraigCatTouches(machine);
     dispatchPlayerTouches(machine);
     return GM_OK;
@@ -33826,6 +35280,7 @@ int main(int argc, char** argv) {
     machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_PIN", gmVariable(9));
     machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_REVOLUTE", gmVariable(1));
     machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_DISTANCE", gmVariable(kDistanceJointType));
+    machine.GetGlobals()->Set(&machine, "PHYSICSJOINTTYPE_RELATIVE", gmVariable(kRelativeJointType));
     machine.RegisterLibraryFunction("runProcess", gm_runProcess, "GameSystem");
     machine.RegisterLibraryFunction("getProcess", gm_getProcess, "GameSystem");
     machine.RegisterLibraryFunction("vector2D", gm_vector2D);
