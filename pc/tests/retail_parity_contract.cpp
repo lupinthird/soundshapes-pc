@@ -57,6 +57,12 @@ bool placed = false;
 bool carPlayerDrawn = false;
 bool carBoostDown = false;
 bool carBoostRolling = false;
+#ifdef SS_BOX2D_EXPERIMENT
+Box2DWorldBridge::Id carBoxBodyId = 0;
+b2Body* carBoxBody = nullptr;
+uint64_t carBoxGeneration = 0;
+int carBoxPersistentFrames = 0;
+#endif
 float startX = 0;
 int bubbleTouchFrames = 0;
 bool selected = false;
@@ -2654,6 +2660,21 @@ void stepFixture() {
             !drawListTriangles(drawListIndex((gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref))).empty();
     }
     if (fixture == "car") {
+#ifdef SS_BOX2D_EXPERIMENT
+        if (std::getenv("SS_BOX2D_ASSERT_PERSISTENCE")) {
+            auto* chassis = tableField(machine, controller, "mainpb");
+            const gmVariable id = chassis ? chassis->Get(&machine, "_hostBox2DIdentity") : gmVariable(GM_NULL, 0);
+            b2Body* current = id.m_type == GM_INT && g_box2dProbe ?
+                g_box2dProbe->bridge.body((Box2DWorldBridge::Id)id.m_value.m_int) : nullptr;
+            const uint64_t generation = g_box2dProbe ? g_box2dProbe->generation : 0;
+            if (current && generation == carBoxGeneration &&
+                carBoxBodyId == (Box2DWorldBridge::Id)id.m_value.m_int && carBoxBody == current)
+                ++carBoxPersistentFrames;
+            carBoxBody = current;
+            carBoxGeneration = generation;
+            carBoxBodyId = id.m_type == GM_INT ? (Box2DWorldBridge::Id)id.m_value.m_int : 0;
+        }
+#endif
         carBoostDown = std::getenv("SS_CAR_THRUST") && elapsed >= 20 && elapsed < driveEnd;
         hostPadButton(SDL_GAMEPAD_BUTTON_WEST, carBoostDown);
         if (carBoostDown && elapsed >= 25)
@@ -2795,6 +2816,10 @@ int main(int argc, char** argv) {
         std::filesystem::copy_file("saves/eula.json", std::string(directory) + "/eula.json");
         args = {argv[0], "--frames", "1320", "--save-dir", directory};
     }
+    if (const char* display = std::getenv("SS_PARITY_DISPLAY")) {
+        args.push_back("--display");
+        args.push_back(display);
+    }
     if (std::getenv("SS_FIXTURE_PROFILE")) args.push_back("--profile");
     std::vector<char*> pointers;
     for (auto& arg : args) pointers.push_back(arg.data());
@@ -2803,6 +2828,12 @@ int main(int argc, char** argv) {
                  fixture.c_str(), entered, sustained, moved, returned, selected, placed, edited, played, saved, reloaded, g_scriptExceptions);
     if (fixture == "car")
         std::fprintf(stderr, "car player: drawn=%d boostRolling=%d\n", carPlayerDrawn, carBoostRolling);
+#ifdef SS_BOX2D_EXPERIMENT
+    if (fixture == "car" && std::getenv("SS_BOX2D_ASSERT_PERSISTENCE")) {
+        std::fprintf(stderr, "car persistent Box2D frames=%d\n", carBoxPersistentFrames);
+        if (carBoxPersistentFrames < 2) return 1;
+    }
+#endif
     std::filesystem::remove_all(directory);
     if (fixture == "results") return result || g_scriptExceptions;
     if (fixture == "editor-palette") return result || g_scriptExceptions || paletteThumbnails != 3;

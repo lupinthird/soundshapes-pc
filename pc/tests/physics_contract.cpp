@@ -1111,24 +1111,24 @@ bool bodyControlsContract(gmMachine& machine) {
     if (!invoke(multi, "thrust") || !invoke(multi, "thrust") ||
         !invoke(multi, "brake") || !invoke(multi, "brake") ||
         !invoke(multi, "rotateLeft") || !invoke(multi, "rotateLeft")) return false;
-    stepBodyPrePhysics(machine, a);
+    stepBodyPrePhysics(machine, a, 16.666666f);
     if (std::fabs(fieldFloat(a, &machine, "vx", 0)) > 0.0001f ||
         std::fabs(fieldFloat(a, &machine, "vy", 0) - 0.5f) > 0.0001f ||
         std::fabs(fieldFloat(a, &machine, "rotateVel", 0) - 0.5f) > 0.0001f ||
         fieldFloat(b, &machine, "vy", 0) != 0) return false;
-    stepBodyPrePhysics(machine, a);
+    stepBodyPrePhysics(machine, a, 16.666666f);
     if (std::fabs(fieldFloat(a, &machine, "vy", 0) - 0.5f) > 0.0001f ||
         std::fabs(fieldFloat(a, &machine, "rotateVel", 0) - 0.5f) > 0.0001f) return false;
     if (!invoke(body, "thrust") || !invoke(multi, "reverseThrust") ||
         !invoke(multi, "rotateRight") || !invoke(multi, "rotateLeft")) return false;
-    stepBodyPrePhysics(machine, a);
+    stepBodyPrePhysics(machine, a, 16.666666f);
     if (std::fabs(fieldFloat(a, &machine, "vy", 0) - 0.5f) > 0.0001f ||
         std::fabs(fieldFloat(a, &machine, "rotateVel", 0) - 0.5f) > 0.0001f) return false;
     if (!invoke(body, "rotate", {gmVariable(-100)}) || !invoke(body, "rotateLeft")) return false;
-    stepBodyPrePhysics(machine, a);
+    stepBodyPrePhysics(machine, a, 16.666666f);
     if (std::fabs(fieldFloat(a, &machine, "rotateVel", 0)) > 0.0001f) return false;
     if (!invoke(body, "reverseThrust") || !invoke(body, "brake")) return false;
-    stepBodyPrePhysics(machine, a);
+    stepBodyPrePhysics(machine, a, 16.666666f);
     return std::fabs(fieldFloat(a, &machine, "vy", 0) + 0.25f) < 0.0001f;
 }
 
@@ -2407,11 +2407,11 @@ int main(int argc, char** argv) {
     table->Set(&machine, "vx", gmVariable(9.0f));
     table->Set(&machine, "vy", gmVariable(12.0f));
     table->Set(&machine, "rotateVel", gmVariable(1.0f));
-    stepEntityPrePhysics(machine, earlyBehavior);
+    stepEntityPrePhysics(machine, earlyBehavior, 16.666666f);
     if (fieldFloat(table, &machine, "vx", 0) != 9 || fieldFloat(table, &machine, "vy", 0) != 12 ||
         fieldFloat(table, &machine, "rotateVel", 0) != 1) return 1;
     normalBehavior->Set(&machine, "PhysicsData", gmVariable(testPhysics));
-    stepEntityPrePhysics(machine, normalBehavior);
+    stepEntityPrePhysics(machine, normalBehavior, 16.666666f);
     if (std::fabs(fieldFloat(table, &machine, "vx", 0) - 1.2f) > 0.0001f ||
         std::fabs(fieldFloat(table, &machine, "vy", 0) - 1.6f) > 0.0001f ||
         std::fabs(fieldFloat(table, &machine, "rotateVel", 0) - std::exp(-1.0f)) > 0.0001f) {
@@ -2423,12 +2423,12 @@ int main(int argc, char** argv) {
     if (failed(callMethod(machine, body, "setRotationDecayRate", &noDecay, 1, nullptr)) ||
         failed(callMethod(machine, body, "setMaxRotateSpeed", &angularLimit, 1, nullptr))) return 1;
     table->Set(&machine, "rotateVel", gmVariable(-1.0f));
-    stepBodyPrePhysics(machine, table);
+    stepBodyPrePhysics(machine, table, 16.666666f);
     if (fieldFloat(table, &machine, "rotateVel", 0) != -0.25f) return 1;
     const gmVariable negativeAngularLimit(-0.25f);
     if (failed(callMethod(machine, body, "setMaxRotateSpeed", &negativeAngularLimit, 1, nullptr))) return 1;
     table->Set(&machine, "rotateVel", gmVariable(1.0f));
-    stepBodyPrePhysics(machine, table);
+    stepBodyPrePhysics(machine, table, 16.666666f);
     if (fieldFloat(table, &machine, "rotateVel", 0) != 0.25f) return 1;
     const gmVariable negativeRate(-1.0f);
     const gmVariable negativeMax(-2.0f);
@@ -2436,12 +2436,12 @@ int main(int argc, char** argv) {
         failed(callMethod(machine, body, "setMaxSpeed", &negativeMax, 1, nullptr))) return 1;
     table->Set(&machine, "vx", gmVariable(3.0f));
     table->Set(&machine, "vy", gmVariable(4.0f));
-    stepBodyPrePhysics(machine, table);
+    stepBodyPrePhysics(machine, table, 16.666666f);
     if (std::fabs(fieldFloat(table, &machine, "vx", 0) + 1.2f) > 0.0001f ||
         std::fabs(fieldFloat(table, &machine, "vy", 0) + 1.6f) > 0.0001f) return 1;
     const gmVariable strongDecay(100.0f);
     if (failed(callMethod(machine, body, "setVelocityDecayRate", &strongDecay, 1, nullptr))) return 1;
-    stepBodyPrePhysics(machine, table);
+    stepBodyPrePhysics(machine, table, 16.666666f);
     if (fieldFloat(table, &machine, "vx", 1) != 0 || fieldFloat(table, &machine, "vy", 1) != 0) return 1;
     table->Set(&machine, "vx", gmVariable(0.0f));
     table->Set(&machine, "vy", gmVariable(0.0f));

@@ -399,19 +399,118 @@ Observed by the user; outstanding confirmations are noted below:
 | Simulation step | Main loop 0x18a33c: fixed 16.6667 ms steps, accumulator capped at 50 ms (≤3 catch-up steps), time scale at game+3688 | `ScaledFramePacer` | partial: loading, presentation and nonfinite values |
 | Sequencer step | 0x16c8b8: `msPerStep = 1000/(bpm/60) × 0.125`; bpm int at +76, steps per pattern at +84 | both sequencers use native float32 operation order; service uses simulation rather than native elapsed time | partial |
 | Mixer rate | 48000 Hz (0x27a40); 44100/22050 appear in sample decoding | `audio.hpp` `outRate_ = 48000` | match |
-| Physics engine | Box2D (`Box2d BlockAllocator`, code about 0x150000–0x166000) | custom native physics | different engine; motion parity accepted |
+| Physics engine | Modified Box2D 2.1.0 (`Box2d BlockAllocator`, code about 0x150000–0x166000) | custom solver by default; `SS_BOX2D_JOINTS=1` enables the experimental persistent Box2D world | baseline parity not established |
 | Box2D version | Modified **2.1.0**; see the version note below | — | record only |
 | Physics tick | frame loop 0x18aab8 → manager virtual slot +0x18 → 0x35d28 → `b2World::Step(16.666666 ms, velIters 2, posIters 2)` | fixed 16.667 ms; custom joint solver uses substeps and more iterations | timestep matches; solver differs |
-| Physics flush | `GM_PHYSICS_flush` → 0x36d00 → `b2World::Step(0.01, velIters 2, posIters 2)` in the same units as the frame interval | explicit 10 ms host flush | mismatch: native interval is 0.01 ms |
+| Physics flush | `GM_PHYSICS_flush` → 0x36d00 → `b2World::Step(0.01, velIters 2, posIters 2)` in the same units as the frame interval | 0.01 ms with the Box2D probe; 10 ms with the default solver | probe timing matches; default differs |
+| Body control interval | `0x35d28` → `0x2e860` → `0x31f20` passes the world-step interval to thrust, braking and angular acceleration before the world step | uses that interval with the Box2D probe; default solver retains its fixed 0.01 multiplier | probe interval matches; other pre-step behavior still needs auditing |
+| Force integration | `GM_PHYSICSBODY_applyForce` accumulates force and torque; contact updates precede island integration and clearing at `0x157bd8` | the Box2D probe transfers queued forces and forwards callback-time forces to its live bodies; the custom solver pre-applies forces | probe timing covered; full callback lifecycle remains incomplete |
 | Gravity | `b2World` built at 0x35848 with gravity (0,0), doSleep = 1; scripts apply gravity | no blanket host gravity | match |
 | Box2D tolerances | linearSlop 0.005, angularSlop 2° (0.0349), Baumgarte 0.2 | — | record only |
-| Contact position solver | 0x15c2a8: `C = clamp(0.2 × (separation + 0.005), -20, 0)`; maxLinearCorrection is effectively 20 in this build | scripted carriers remove approach overlap fully and correct pre-existing overlap by `(pen − 0.005)(1 − 0.8²)` once per tick | partial |
-| Joint enum | REVOLUTE = 1, DISTANCE = 3 | same | match |
+| Box2D motion and sleep | island solver `0x157bd8`: maximum translation 200 units/step, sleep after 100 ms below linear speed 0.00001 and angular speed 0.0000349066; contact initialization `0x15b4c8`: restitution threshold 0.0005 | vendored Box2D uses these values; custom solver remains default | Box2D probe only |
+| Contact position solver | 0x15c350: `C = clamp(0.2 × (separation + 0.005), -20, 0)` | scripted carriers remove approach overlap fully and correct pre-existing overlap by `(pen − 0.005)(1 − 0.8²)` once per tick | Box2D probe only |
+| Joint enum | REVOLUTE = 1, DISTANCE = 3, PIN = 9, RELATIVE = 10 | same | match |
 | GM debug mode | host calls `SetDebugMode(true)` | | performance candidate (see tier 2) |
 
 The native 0.01 step is specific to `Physics.flush`; the normal step passes
 the 16.666666 ms frame interval directly to the same wrapper. The earlier
 interpretation of the flush constant as 0.01 seconds was incorrect.
+
+The vendored 2.1.0 source and version/joint contract are under
+`pc/third_party/box2d-2.1.0` and `pc/tests/box2d_compat_contract.cpp`. The
+opt-in path is only a probe. `pc/src/box2d_world_bridge.hpp` now retains
+its Box2D world, bodies, fixtures, joints, contacts, impulses and sleep state
+across motion calls, using stable identities and transient GM callback data.
+Revolute and distance joints, including non-vehicle joints, and type-9 pins can
+coexist in that world; pins map to revolute joints against a persistent world
+anchor, using angular limits and motor settings captured at setup. This mapping is not proof
+of solver parity with the retail custom pin joint. Type-10 relative joints use
+an ELF-derived custom Box2D joint, not a standard revolute or distance joint.
+Its constructor records body A's linear velocity;
+the type-specific method at `0x1631dc` adds the change since that snapshot to
+body B's linear velocity, then refreshes the snapshot. Its vtable slot `+0x1c`
+is called for each velocity iteration of the island solver (`0x157bd8`).
+`setRelativeVel` (`0x3507c` → `0x163240`) writes a separate vector at
+`+0x6c/+0x70`; its role is not established by that solver method, which does
+not read it. The accessors at `0x163390` and `0x1633d0` belong to a different
+joint's vtable. The host snapshots the first body's velocity at script setup,
+even when its Box2D joint is created at the next synchronization; the stored
+snapshot persists inside the joint across iterations and steps. No retail
+script use of the relative-joint API was found in the base and patch audit.
+As with other probe joints, delayed creation, destruction and fallback
+transitions are not yet fully native. The world
+also runs without joints. Enabled scene entities' dynamic bodies
+participate alongside static bodies and separate screen-wall bodies, using live
+local fixtures and transforms, including sensors. Managed dynamic bodies are
+not integrated a second time by the custom motion passes. The bridge tracks
+touching fixture pairs by body/fixture identity, including compound and sensor
+contacts, and removes them on native end or fixture retirement. For represented
+bodies, collision predicates, entity iteration and collision-info queries use
+that map and the native world manifold; fallback geometry still uses the host
+queries. For represented fixture pairs, `onEntityCollidePreSolve` runs on
+native BeginContact, including sensors; the Box2D PreSolve listener does
+nothing. During that callback the first side sees the new contact before the
+second side does, as in the ELF. Represented entity pairs dispatch collision on
+their first game frame, touch on subsequent frames, and separation on their
+last fixture's EndContact, including retirement during synchronization.
+Separation queries preserve each side's staged contact visibility. Exact
+post-step pair ordering and callback-time retirement are still unverified.
+The host still handles moving static bodies outside the Box2D step.
+Unsupported snapshots or joint sets fall back to the custom solver. This is not
+a complete native world or a Box2D trajectory parity baseline. Do not tune from
+it or compare trajectories before matching the world lifecycle and synchronized
+initial states.
+
+Retail EndContact (0x376a0) removes each fixture contact from the entity maps
+through 0x31308. When the last contact for a pair disappears, 0x31308 invokes
+the entity's +0x5c virtual method, resolved to `onEntitySeparate` (0x5d5a0),
+before removing the pair record. The probe implements that timing for represented
+pairs, although callback-time destruction and fallback transitions remain incomplete.
+
+Retail `PhysicsData.removeBody` (`0x9291c` → `0x2edd8`) selects a nonnegative
+argument by the body's object ID, not its position in the body list; any
+negative argument removes all bodies. Its body destructor (`0x31af0`) retires
+attached joints and calls Box2D body destruction (`0x158cf4`) immediately when
+the world is unlocked. The host treats the argument as a list index outside the
+opt-in probe; the probe selects by object ID and accepts any negative argument
+to remove all. For represented bodies outside a physics step, the probe now
+destroys the native body immediately, dispatching staged separation callbacks
+before retiring host geometry. Reentrant destruction and physics stepping are
+guarded while those callbacks run; retirements requested during the step or
+that callback still wait for synchronization. Retail `removeShape`
+(`0x92ce4` → `0x2f180` → `0x324a8`) selects a fixture by index and calls
+Box2D fixture destruction (`0x156410`), also subject to the world lock. These
+API and callback-lifecycle differences remain open; the host does not yet bind
+`removeShape`. Locked wrapper teardown must be audited separately rather than
+assuming deferred destruction matches it.
+
+Retail fixture creation (`0x1562a0`) appends to the body's fixture list rather
+than prepending as in upstream Box2D 2.1.0. The probe's vendored Box2D now
+preserves creation order, matching the indexed fixture traversal at `0x32470`.
+
+The retail world body list (Ghidra `FUN_00158a4c`/`FUN_00158f3c`; subtract
+0x10000 for `disasm.py` addresses) is doubly linked with head at `world+0x210`
+(`next` at `+0x68`) and tail at `+0x214` (`prev` at `+100`). New bodies are
+prepended at the head. When mass changes a body's static/dynamic type, it is
+unlinked and re-inserted at the head if static or the tail if dynamic, so
+dynamics are contiguous at the tail. The island solver
+seeds from the tail via `prev`, stopping at the first static body (the
+world Solve function near export line 186972).
+The vendored world now keeps a tail pointer, reorders on type change
+(`b2World::ReorderBody`) and seeds islands from the tail. The earlier
+handoff's "create at tail" was a misreading; creation matches upstream.
+Other whole-list traversals (flag clears, synchronization, continuous
+collision) still use head order and have not been audited.
+
+The retail body velocity setters directly mutate live Box2D velocity; transforms
+and mass changes are rejected while the world is locked (0x1565a0/0x156720).
+The probe forwards represented bodies' setters and exposes live values during
+contact callbacks, while rejecting locked transforms and mass updates. Retail
+`setSpeed` (0x32c00) can assign velocity without waking a sleeping body; the
+probe preserves that state instead of discarding the persistent world. Mutable
+`getPosRef`/`getVelRef` writes now update live represented bodies; a position
+reference changed during a locked callback is applied after the step unlocks.
+Fixed-rotation behavior and full custom-joint solver parity still require audit.
 
 **Box2D version.** The executable is stripped, so it has no Box2D class names
 or version string. The version was identified from the code instead, by
@@ -438,12 +537,53 @@ The game uses a modified build, not stock 2.1.0:
   `+0x34` from the definition, a 32-bit field at `+0x40` after the filter
   shorts, flags at `+0x45`/`+0x46`, and `m_isSensor`/`m_userData` at
   `+0x44`/`+0x48`. They also store a fixture back-pointer at `shape+0x14`.
+  The native sensor setter (`0x1572e8`) wakes the owner and updates each
+  associated contact's sensor flag from **both** fixtures. The filter setter
+  (`0x1573d0` → `0x157388`) flags existing contacts for filtering; it does not
+  itself buffer a broadphase proxy. How stationary overlaps re-enter after a
+  filter change remains to be verified across the complete native call path.
+- **Fixture materials:** the definition reset (`0x38068`) defaults friction to
+  0.2, player friction to 0.3 and restitution to zero. The contact solver
+  (`0x15b4c8`) mixes the ordinary friction coefficients, except that a
+  player's opposite fixture uses its player-friction coefficient. If both are
+  players, the solver selects fixture A's player friction and fixture B's
+  ordinary friction. Either fixture's one-shot flag suppresses restitution
+  and both flags are cleared when the solver initializes that contact.
+  `disableRestitutionThisFrame` (`0x34084`) sets every existing fixture's flag;
+  it remains set until a contact is solved. Collision groups are signed
+  32-bit values. The Box2D probe implements these rules; its player flag
+  mapping from host entity ownership still needs full lifecycle verification.
 - **Polygons** are 0x30 bytes. Their centroid is at `+0x18`, and they hold
-  heap pointers to vertex and normal arrays (`+0x24`, `+0x28`) with the count
-  at `+0x2c`. Stock polygons have fixed arrays limited to
-  `b2_maxPolygonVertices` (8).
+  heap pointers to vertex and normal arrays with a stored count. Stock
+  polygons have fixed arrays limited to `b2_maxPolygonVertices` (8). The
+  vendored port now uses dynamically sized arrays, with a provisional 256
+  vertex limit imposed by its byte-sized contact and distance-cache indices.
 - **Position correction:** the maximum is effectively 20 (see the contact
-  position solver row), whereas stock `b2_maxLinearCorrection` is 0.2.
+  position solver row), with the clamp applied after multiplying by Baumgarte.
+  Stock 2.1.0 clamps before multiplying, so changing only the shared
+  `b2_maxLinearCorrection` would not reproduce the native contact solver.
+  The distance-joint position solver (`0x15d5b0`) also clamps to ±20.
+- **Motion, sleep and restitution:** `0x157bd8` caps translation at 200 per
+  step and sleeps after 100 ms with linear/angular speed below 0.00001 and
+  0.0000349066. `0x15b4c8` uses a 0.0005 restitution velocity threshold.
+  These replace stock 2.1.0's 2, 0.5, 0.01, 0.0349066 and 1 respectively.
+- **High-accuracy islands:** `setIsNeedsHighAccuracy` (`0x97250` → `0x353ac`)
+  sets the joint definition flag unconditionally, regardless of its argument;
+  `0x15e3d8` copies it into the joint. During normal island solving
+  (`0x157bd8`), any flagged joint selects 60 velocity and 81 position
+  iterations, still allowing the position solver to exit early. The Box2D
+  probe now passes that flag through; other host motion still uses its own
+  solver.
+- **Joint mutations:** `setRevoluteAngularConstraint` (`0x96620` → `0x350f0`)
+  writes the joint definition; `setupJoint` (`0x95c88` → `0x348fc`) creates the
+  live joint from it. Changing that definition afterwards does not update an
+  existing joint. `setPinAngularConstraint` (`0x3517c`) and `setPinMotor`
+  (`0x34e00`) likewise change only their definition. The one-argument motor
+  overload writes zero speed and torque. `setIsNeedsHighAccuracy` also writes the definition,
+  while `setIsBodiesCollidable` (`0x9600c` → `0x34c44`) changes the live
+  joint when one already exists. The probe snapshots the definition at setup,
+  even when setters are called before the first physics step; collision changes
+  also reach an existing joint immediately.
 
 A host port should therefore start from 2.1.0 and reapply these differences.
 2.1.2's TOI solver and contact flags must not be substituted.
@@ -584,6 +724,13 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      are no-ops. Broader solver parity remains open.
    - `createBody` accepts `fixedRotation` in its definition and initializes
      rotation response accordingly (0x92578–0x92714/0x156990).
+   - Body `setIsBullet`/`isBullet` write and read the native bullet bit
+     (0x90cd0/0x8ff6c); the setter tests the raw GM value word, and the getter
+     returns a float. The Box2D probe synchronizes this bit on creation and
+     live changes, including during callbacks; it enables continuous
+     dynamic-versus-dynamic collision handling. The default host solver does
+     not implement that behavior, and the probe does not yet include all
+     dynamic bodies.
    - shape introspection: body `getShapeRadius` returns a circle's radius or
      a polygon's larger local-axis extent, including box rotation (ELF
      0x8f8ec, shape methods 0x153b28 and 0x154c48). Invalid indices return
@@ -749,9 +896,13 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      behavior. The replacement registry is rooted while being populated.
      Focused contracts cover multiple joints, ID lookup retirement, retained
      handles across collection, both wake states, velocity preservation and
-     empty deletion. Bulk requests during a host physics step are ignored as
-     a locked-world safety policy, not proof of the native wrapper's behavior
-     when Box2D rejects destruction.
+     empty deletion. Outside physics stepping, the probe now destroys a
+     represented joint immediately and wakes its live Box2D endpoints, as
+     `0x347b4` → `0x158b20` does when the native world is unlocked. During
+     stepping, single-joint retirement remains deferred and bulk requests are
+     ignored as a safety policy, not proof of the native wrapper's behavior
+     when Box2D rejects destruction. Probe synchronization also prevents
+     reentrant native-joint destruction from invalidating its snapshots.
    - `Physics.raycastSimple` returns the nearest fractional distance, with
      `1.0` for no hit, rather than a Boolean (0x8ac5c–0x8adb0).
      Its two-point wrapper disables sensor/start-inside hits and supplies
@@ -774,11 +925,11 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      wrapper 0x89d40 calls 0x36d00, which supplies 0.01 to 0x35d28 and the
      Box2D step at 0x15a140. The normal frame loop passes 16.666666 to the
      same wrapper for a 16.666666 ms frame, so the flush interval is 0.01 ms,
-     not 10 ms. The host currently advances 10 ms, including pending
-     controls/forces and collision dispatch, even during loading; this remains
-     a mismatch to investigate independently. It does not advance the game
-     tick or change the normal host timestep. Reentrant flushes during a
-     physics step are safely ignored rather than attempting a nested solve.
+     not 10 ms. The default host advances 10 ms; the opt-in Box2D path uses
+     0.01 ms. Both process pending controls/forces and collision dispatch,
+     even during loading. A flush does not advance the game tick or change
+     the normal host timestep. Reentrant flushes during a physics step are
+     safely ignored rather than attempting a nested solve.
      These addresses match the current extracted `EBOOT.elf`; `EBOOT.elf.old`
      is a different build and has unrelated code at 0x35d28.
    - Spiral light-bulb physics have now been traced through the original
@@ -889,7 +1040,7 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
    - `MULTIBODYPHYSICSDATA.isColliding` accepts zero arguments for any
      contact or an entity for a specific contact (0x8b9c4). The host uses
      mask-filtered live shapes and event snapshots, including sensors and
-     entity shells. Native collision-map timing remains unimplemented.
+     entity shells; represented Box2D pairs use native contact records.
    - `COLLISIONINFO.isBodyCollidingWithBody` is bound against both orientations
      of host contact pairs, including sensors (ELF 0x2ddb8); full native
      contact-map lifecycle remains outstanding as noted above;
@@ -900,24 +1051,31 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      and sets bit 0 on each matching contact; 0x30f28/0x31204–0x31220 store
      the other ID there. Retail `Player.gm` passes a loop index instead, while
      `EntityBase.gm` passes a shape ID; retain this native quirk.
-     Host solvers dispatch both entities' `onEntityCollidePreSolve` callbacks
-     before response, following the callback registration/dispatch at
-     0x5d0f8–0x5d108/0x5d4f0. The bit `disableContact` sets is Box2D
+     Retail BeginContact (0x374e0) inserts each side's contact and invokes
+     its entity vtable slot +0x50, resolved to `onEntityCollidePreSolve`
+     (0x5d4f0); this happens for each entering fixture pair, including
+     sensors. Native Box2D PreSolve (0x2ffbd4) is a no-op. The experimental
+     Box2D path now dispatches the callbacks at BeginContact; the fallback
+     host solvers still use their earlier per-step approximation. The bit
+     `disableContact` sets is Box2D
      2.1.0's contact sensor flag: `b2Contact::Update` (0x15af88) clears only
      the per-step flag and skips PreSolve while bit 0 is set, and only
      `b2Fixture::SetSensor` (0x1572e8) recomputes it. A disabled pair
-     therefore stays non-solid, without further PreSolve calls, until its
+     therefore stays non-solid until its
      fixtures' fat AABBs (0.1 extension) stop overlapping, either fixture is
-     removed or changes sensor state; Begin/End events still fire. Pre-solve
-     flags reset each physics step, and internal substeps do not repeat an
-     already processed pair. Disabling one
+     removed or changes sensor state; Begin/End events still fire. The
+     fallback solver's pre-solve flags reset each physics step, and internal
+     substeps do not repeat an already processed pair. Disabling one
      compound contact leaves the other contacts active, and live geometry
      queries remain independent of solver suppression. Player support,
      platform carry, jointed and force-driven response honor these flags;
      disabled contacts also stay out of sleeping-island connections.
      Callback scopes retain scene tables, bodies and fixtures across collection
-     and rebuild geometry after mutations. Sensors, masks and retired fixtures
-     are checked before callbacks, including the reverse orientation.
+     and rebuild geometry after mutations. The fallback solver checks sensors,
+     masks and retired fixtures before callbacks, including the reverse
+     orientation. Focused Box2D contracts cover sensor and compound-fixture
+     entry, per-side visibility, persistent overlap, re-entry and live
+     callback-time mutation.
      Focused physics contracts exercise pass-through versus solid response,
      reverse callbacks, compound selection, the ID/index distinction, repeated
      and stationary contact, sensor/mask exclusion and body removal plus GC.
@@ -935,9 +1093,9 @@ Each item cites the PS3 native or constant and the scripts that need it. See the
      them out of one circle and back into another after the tolerance expired.
      The `vic4-cannons` fixture requires all four cannons' bullets to travel
      at least ten units before reclaim.
-     Native persistent-contact ordering and lifecycle are still not reproduced:
-     stationary pairs absent from a motion solver are checked during the final
-     contact/island pass, rather than Box2D's pre-solve phase.
+     Native persistent-contact ordering and entity-level lifecycle are still
+     not fully reproduced. The fallback solver checks stationary pairs absent
+     from a motion solver during the final contact/island pass.
    - `REALPOINT.vectorProjectOnto`/`dot`/`isZeroVector`: implemented, along
      with in-place `normalize`, following the ELF's exact zero checks;
    - `MATHUTIL_GetAngleRad360` and the positive/negative angle-distance helpers
