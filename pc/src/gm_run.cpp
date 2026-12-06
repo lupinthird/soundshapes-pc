@@ -930,6 +930,37 @@ struct ScaledFramePacer {
     }
 };
 
+// Retail scripts allocate close to 1MB per frame during ordinary play. GameMonkey
+// allocates black while tracing and destroys a cycle's garbage only after the next
+// trace, so under steady allocation usage swings about two cycles of allocation
+// above the soft limit. GM's auto-limits leave too small a soft-to-hard gap for that
+// (and shrink the soft limit after each full collection), so the hard limit forced a
+// stop-the-world FullCollect of ~25ms, a visible hitch about once a second. Size the
+// limits from the exact live heap a full collection leaves, with a generous gap, and
+// trace faster as usage nears the hard limit.
+struct ScriptGcPacer {
+    static constexpr int baseWork = 65536;
+    static constexpr int minSoft = 16 * 1024 * 1024;
+    static constexpr int minGap = 64 * 1024 * 1024;
+    int fullCollects = -1;
+
+    void beforeExecute(gmMachine& machine) {
+        if (machine.GetStatsGCNumFullCollects() != fullCollects) {
+            fullCollects = machine.GetStatsGCNumFullCollects();
+            const int live = machine.GetCurrentMemoryUsage();
+            const int soft = std::max(minSoft, live + live / 4);
+            machine.SetDesiredByteMemoryUsageSoft(soft);
+            machine.SetDesiredByteMemoryUsageHard(soft + std::max(minGap, live));
+        }
+        // Tracing continuously at the base rate keeps up with ordinary play; only
+        // speed up over the last quarter of the gap.
+        const double hard = machine.GetDesiredByteMemoryUsageHard();
+        const double ramp = (hard - machine.GetDesiredByteMemoryUsageSoft()) / 4;
+        const double pressure = std::clamp((machine.GetCurrentMemoryUsage() - (hard - ramp)) / ramp, 0.0, 1.0);
+        machine.GetGC()->SetWorkPerIncrement(baseWork + (int)(baseWork * 7 * pressure));
+    }
+};
+
 struct HostFrameProfile {
     bool enabled = false;
     bool detailEnabled = false;
@@ -13374,7 +13405,6 @@ int GM_CDECL gm_getCollisionInfo(gmThread* a_thread) {
         behaviorForEntityShell(machine, (gmTableObject*)GM_MOBJECT(machine, owner.m_value.m_ref)) : nullptr;
     const bool radioPlayer = entityBehaviorMatchesType(behavior, machine, "Platformer_EntityPacks_HappyAfricaKalimbaPinwheel") &&
         entityBehaviorMatchesType(otherTable, machine, "Platformer_Player");
-    // Radio pulses use this optional query as a predicate; other callers require an empty info object.
     if (self && otherTable && fillShapeContacts(machine, self, otherTable, contacts, nullptr, nullptr, radioPlayer) > 0) {
         const gmVariable first = contacts->Get(0);
         auto* contact = (gmTableObject*)GM_MOBJECT(machine, first.m_value.m_ref);
@@ -13384,10 +13414,11 @@ int GM_CDECL gm_getCollisionInfo(gmThread* a_thread) {
         cy = fieldFloat(contact, machine, "_cy", cy);
         hit = true;
         info->Set(machine, "_contacts", gmVariable(contacts));
-    } else if (!hit) {
-        info->Set(machine, "_contacts", gmVariable(contacts));
     }
-    if (!hit && radioPlayer) {
+    // Retail (ELF GM_MULTIBODYPHYSICSDATA_getCollisionInfo, 0x8bb5c) looks up the
+    // entity-pair contact record and pushes null when none exists. Craig drones
+    // rely on `!?getCollisionInfo(player)` before swapping to knockdown shapes.
+    if (!hit) {
         a_thread->PushNull();
         return GM_OK;
     }
@@ -27002,8 +27033,10 @@ int main(int argc, char** argv) {
         }
     }
     gmBindStringLib(&machine);
-    machine.GetGC()->SetWorkPerIncrement(65536);
+    machine.GetGC()->SetWorkPerIncrement(ScriptGcPacer::baseWork);
     machine.GetGC()->SetDestructPerIncrement(8192);
+    machine.SetAutoMemoryUsage(false);
+    ScriptGcPacer gcPacer;
     // Retail scripts use true/false as literals (see pc/src/gm.cpp). GameMonkey compiles them as globals.
     machine.GetGlobals()->Set(&machine, "true", gmVariable(1));
     machine.GetGlobals()->Set(&machine, "false", gmVariable(0));
@@ -27844,11 +27877,6 @@ int main(int argc, char** argv) {
             presentFrame = decision == ScaledFramePacer::Decision::Present;
         }
         const float dt = HostFramePacer::stepMS;
-        // Start incremental collection early enough to finish before the hard
-        // limit forces a stop-the-world pass through the retail asset tables.
-        const int softLimit = machine.GetDesiredByteMemoryUsageHard() / 10 * 7;
-        if (machine.GetDesiredByteMemoryUsageSoft() > softLimit)
-            machine.SetDesiredByteMemoryUsageSoft(softLimit);
         g_updateInterval = dt;
         if (startup.active()) {
             drawStartupScreen(machine, startup.index);
@@ -27871,6 +27899,7 @@ int main(int argc, char** argv) {
         profile.mark(0);
         ensureVideoLibrary(machine);
         if (!browsing) {
+            gcPacer.beforeExecute(machine);
             machine.Execute((gmuint32)dt);
             stepEntityManager(machine);
         }

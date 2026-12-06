@@ -442,6 +442,13 @@ still unverified, and the host still moves scripted static bodies outside the
 Box2D step. Do not tune or compare trajectories before matching the world
 lifecycle and synchronized initial states.
 
+`PhysicsData.getCollisionInfo(other)` (ELF `0x8bb5c`) looks up the entity-pair
+contact record and returns null when none exists; the host previously always
+returned an info table. Craig drones (`CRAIG_DRONE_ChangeToKnockdownPhysics`)
+swap their solid standing shape for the seated one only when
+`!?getCollisionInfo(player)`, so the knocked-down CraigBoardroomExec2 on craig1
+screen (3,0) kept an invisible standing hitbox that the player rested on.
+
 Retail EndContact (0x376a0) removes each fixture contact from the entity maps
 through 0x31308. When the last contact for a pair disappears, 0x31308 invokes
 the entity's +0x5c virtual method, resolved to `onEntitySeparate` (0x5d5a0),
@@ -780,6 +787,20 @@ semantics remain incomplete.
   refresh its candidates after any callback changes geometry (a checkpoint
   moves the player onto its vehicle within the same pass). Contact-event
   dispatch suspends GC for its lifetime instead of rooting physics tables.
+- Script GC pacing is a host-only concern: retail scripts never call the GC
+  natives. Scripts allocate about 0.9 MB per frame in ordinary play. GameMonkey
+  allocates black while tracing and destroys a cycle's garbage only after the
+  next trace, so usage swings by about two cycles of allocation. With GM's
+  auto-limits, the gap between the soft and hard limits was too small for that
+  swing. The hard limit then forced a ~25 ms `FullCollect` about once a second,
+  seen as a rolling stutter on craig1 (3,0).
+  `ScriptGcPacer` disables auto-limits and sets soft = 1.25 × the live heap
+  measured after each full collection (minimum 16 MB). It sets hard = soft +
+  max(64 MB, live heap). It speeds up tracing only over the last quarter of the
+  gap. Do not let the soft limit drift below the live heap: GC would then trace
+  the whole heap every few frames. Do not derive limits from post-reclaim usage
+  either: GM destroys garbage lazily while usage is above the soft limit, so
+  that feedback ratchets memory upward.
 - Entity update flags (`constructorSetNo*`) must apply to the corresponding
   update phases, not indiscriminately to drawing or collision geometry.
 - Large levels (for example, `carDLC_metal`: 5,215 entities, ~3,400 enabled)
