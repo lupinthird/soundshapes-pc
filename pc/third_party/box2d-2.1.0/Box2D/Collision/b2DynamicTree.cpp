@@ -24,7 +24,8 @@ b2DynamicTree::b2DynamicTree()
 {
 	m_root = b2_nullNode;
 
-	m_nodeCapacity = 16;
+	// PS3 ELF 0x152340: the pool starts with 0x20000 nodes (4 MiB), not 16.
+	m_nodeCapacity = 0x20000;
 	m_nodeCount = 0;
 	m_nodes = (b2DynamicTreeNode*)b2Alloc(m_nodeCapacity * sizeof(b2DynamicTreeNode));
 	memset(m_nodes, 0, m_nodeCapacity * sizeof(b2DynamicTreeNode));
@@ -120,13 +121,17 @@ void b2DynamicTree::DestroyProxy(int32 proxyId)
 	FreeNode(proxyId);
 }
 
+// PS3 ELF 0x152cd8: the containment test and the displacement side are fsel/
+// branch forms in which NaN keeps the proxy and extends the lower bound.
 bool b2DynamicTree::MoveProxy(int32 proxyId, const b2AABB& aabb, const b2Vec2& displacement)
 {
 	b2Assert(0 <= proxyId && proxyId < m_nodeCapacity);
 
 	b2Assert(m_nodes[proxyId].IsLeaf());
 
-	if (m_nodes[proxyId].aabb.Contains(aabb))
+	const b2AABB& fat = m_nodes[proxyId].aabb;
+	if (!(fat.lowerBound.x > aabb.lowerBound.x) && !(fat.lowerBound.y > aabb.lowerBound.y) &&
+		!(aabb.upperBound.x > fat.upperBound.x) && !(aabb.upperBound.y > fat.upperBound.y))
 	{
 		return false;
 	}
@@ -142,22 +147,22 @@ bool b2DynamicTree::MoveProxy(int32 proxyId, const b2AABB& aabb, const b2Vec2& d
 	// Predict AABB displacement.
 	b2Vec2 d = b2_aabbMultiplier * displacement;
 
-	if (d.x < 0.0f)
-	{
-		b.lowerBound.x += d.x;
-	}
-	else
+	if (d.x >= 0.0f)
 	{
 		b.upperBound.x += d.x;
 	}
-
-	if (d.y < 0.0f)
+	else
 	{
-		b.lowerBound.y += d.y;
+		b.lowerBound.x += d.x;
+	}
+
+	if (d.y >= 0.0f)
+	{
+		b.upperBound.y += d.y;
 	}
 	else
 	{
-		b.upperBound.y += d.y;
+		b.lowerBound.y += d.y;
 	}
 
 	m_nodes[proxyId].aabb = b;
@@ -166,6 +171,8 @@ bool b2DynamicTree::MoveProxy(int32 proxyId, const b2AABB& aabb, const b2Vec2& d
 	return true;
 }
 
+// PS3 ELF 0x152568: fused center deltas, fsel abs/min/max, and a sibling
+// choice that descends into child1 unless norm1 >= norm2 (NaN picks child1).
 void b2DynamicTree::InsertLeaf(int32 leaf)
 {
 	++m_insertionCount;
@@ -178,32 +185,26 @@ void b2DynamicTree::InsertLeaf(int32 leaf)
 	}
 
 	// Find the best sibling for this node.
-	b2Vec2 center = m_nodes[leaf].aabb.GetCenter();
+	const b2AABB& leafAABB = m_nodes[leaf].aabb;
+	b2Vec2 center((leafAABB.lowerBound.x + leafAABB.upperBound.x) * 0.5f,
+				  (leafAABB.lowerBound.y + leafAABB.upperBound.y) * 0.5f);
 	int32 sibling = m_root;
-	if (m_nodes[sibling].IsLeaf() == false)
+	while (m_nodes[sibling].IsLeaf() == false)
 	{
-		do 
+		int32 child1 = m_nodes[sibling].child1;
+		int32 child2 = m_nodes[sibling].child2;
+
+		float32 norm1 = b2TreePpuCenterNorm(m_nodes[child1].aabb, center);
+		float32 norm2 = b2TreePpuCenterNorm(m_nodes[child2].aabb, center);
+
+		if (norm1 >= norm2)
 		{
-			int32 child1 = m_nodes[sibling].child1;
-			int32 child2 = m_nodes[sibling].child2;
-
-			b2Vec2 delta1 = b2Abs(m_nodes[child1].aabb.GetCenter() - center);
-			b2Vec2 delta2 = b2Abs(m_nodes[child2].aabb.GetCenter() - center);
-
-			float32 norm1 = delta1.x + delta1.y;
-			float32 norm2 = delta2.x + delta2.y;
-
-			if (norm1 < norm2)
-			{
-				sibling = child1;
-			}
-			else
-			{
-				sibling = child2;
-			}
-
+			sibling = child2;
 		}
-		while(m_nodes[sibling].IsLeaf() == false);
+		else
+		{
+			sibling = child1;
+		}
 	}
 
 	// Create a parent for the siblings.
@@ -211,7 +212,7 @@ void b2DynamicTree::InsertLeaf(int32 leaf)
 	int32 node2 = AllocateNode();
 	m_nodes[node2].parent = node1;
 	m_nodes[node2].userData = NULL;
-	m_nodes[node2].aabb.Combine(m_nodes[leaf].aabb, m_nodes[sibling].aabb);
+	b2TreePpuCombine(&m_nodes[node2].aabb, m_nodes[leaf].aabb, m_nodes[sibling].aabb);
 
 	if (node1 != b2_nullNode)
 	{
@@ -231,12 +232,12 @@ void b2DynamicTree::InsertLeaf(int32 leaf)
 
 		do 
 		{
-			if (m_nodes[node1].aabb.Contains(m_nodes[node2].aabb))
+			if (b2TreePpuContains(m_nodes[node1].aabb, m_nodes[node2].aabb))
 			{
 				break;
 			}
 
-			m_nodes[node1].aabb.Combine(m_nodes[m_nodes[node1].child1].aabb, m_nodes[m_nodes[node1].child2].aabb);
+			b2TreePpuCombine(&m_nodes[node1].aabb, m_nodes[m_nodes[node1].child1].aabb, m_nodes[m_nodes[node1].child2].aabb);
 			node2 = node1;
 			node1 = m_nodes[node1].parent;
 		}
@@ -252,6 +253,7 @@ void b2DynamicTree::InsertLeaf(int32 leaf)
 	}
 }
 
+// PS3 ELF 0x152a70: fsel combine and the same NaN-tolerant containment test.
 void b2DynamicTree::RemoveLeaf(int32 leaf)
 {
 	if (leaf == m_root)
@@ -290,9 +292,9 @@ void b2DynamicTree::RemoveLeaf(int32 leaf)
 		while (node1 != b2_nullNode)
 		{
 			b2AABB oldAABB = m_nodes[node1].aabb;
-			m_nodes[node1].aabb.Combine(m_nodes[m_nodes[node1].child1].aabb, m_nodes[m_nodes[node1].child2].aabb);
+			b2TreePpuCombine(&m_nodes[node1].aabb, m_nodes[m_nodes[node1].child1].aabb, m_nodes[m_nodes[node1].child2].aabb);
 
-			if (oldAABB.Contains(m_nodes[node1].aabb))
+			if (b2TreePpuContains(oldAABB, m_nodes[node1].aabb))
 			{
 				break;
 			}
@@ -308,6 +310,7 @@ void b2DynamicTree::RemoveLeaf(int32 leaf)
 	}
 }
 
+// Not present in the PS3 ELF (no code or callers); kept for API completeness.
 void b2DynamicTree::Rebalance(int32 iterations)
 {
 	if (m_root == b2_nullNode)

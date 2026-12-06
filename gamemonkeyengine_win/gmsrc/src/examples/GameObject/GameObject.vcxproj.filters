@@ -293,8 +293,5 @@
     <None Include="ReadMe.txt">
       <Filter>Source Files</Filter>
     </None>
-    <None Include="TestGameObj.gm">
-      <Filter>Source Files</Filter>
-    </None>
   </ItemGroup>
 </Project>

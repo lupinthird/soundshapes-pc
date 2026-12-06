@@ -27,7 +27,7 @@
 
 #define GM_CDECL
 #ifdef _DEBUG
-  #define GM_ASSERT(A)           //TODO(A)
+  #define GM_ASSERT(A)
 #else //_DEBUG
   #define GM_ASSERT(A)
 #endif //_DEBUG

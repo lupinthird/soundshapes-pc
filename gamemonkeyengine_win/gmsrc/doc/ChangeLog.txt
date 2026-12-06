@@ -56,7 +56,7 @@ o Remove GM_ASSERT from macro GM_CHECK_FLOAT_PARAM.  Was probably left in from s
 o gmMachine::Get/SetDesiredByteMemoryUsage() removed and replaced with Get/SetDesiredByteMemoryUsageHard() and Get/SetDesiredByteMemoryUsageSoft().
 o Changed behaviour of gmMachine::SetDesiredByteMemoryUsage***(). No longer sets auto-memory to false, also does not have auto-memory parameter.
 o New incremental garbage collection logic to govern the inc GC system.
-o New GC stats functions: TODO
+o New GC stats functions
 o Set gmConfig.h to use incremental GC by default.  Was using atomic GC.
 o Renamed machine bound function threadIds() to threadAllIds() to make it more different from threadId() and more consistent with other naming.
 

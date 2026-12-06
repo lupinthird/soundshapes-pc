@@ -147,7 +147,7 @@ def main():
         writer.writerow(dict(entry, host_candidates=";".join(sorted(hosts.get(entry["name"], ())))))
     print(f"{len(entries)} candidates in {len({entry['table_va'] for entry in entries})} contiguous runs. "
           "Names are conservative; singleton registrations may be excluded. "
-          "Host cross-references are lexical, include test bindings, and do not prove API coverage or semantic parity.",
+          "Host cross-references are lexical and do not prove API coverage or semantic parity.",
           file=sys.stderr)
 
 

@@ -358,7 +358,6 @@ int CChildView::OnCreate(LPCREATESTRUCT lpCreateStruct)
   #if 1
   // Show line numbers
   // Code based on Scite
-  // TODO, put markers to left of line numbers if possible
   {
     int lineCount = m_scintillaEdit.SendMessage(SCI_GETLINECOUNT,(WPARAM)0, (LPARAM)0);
     int lineNumWidth = 1;

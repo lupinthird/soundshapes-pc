@@ -236,7 +236,6 @@ namespace gmDebuggerNet
       return this;
     }
 
-    // TODO, something like this is needed for 64bit
     //public DebuggerSession UnpackIntPtr(out long a_value)
     //{
     //  if( Is64bitGM )

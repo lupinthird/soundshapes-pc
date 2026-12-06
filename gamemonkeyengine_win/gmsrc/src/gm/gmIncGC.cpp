@@ -694,7 +694,6 @@ int gmGarbageCollector::ReclaimSomeFreeObjects()
   //       wants to run continuously or is ready to start the next cycle.
 
 #if GM_GC_TURN_OFF_ABLE
-  //TODO enable this and test GM_ASSERT( m_gcTurnedOff == true );
 #endif //GM_GC_TURN_OFF_ABLE
 
   bool desiredState = m_gcTurnedOff;

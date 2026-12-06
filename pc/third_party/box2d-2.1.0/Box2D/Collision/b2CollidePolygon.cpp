@@ -43,7 +43,8 @@ static float32 b2EdgeSeparation(const b2PolygonShape* poly1, const b2Transform& 
 	for (int32 i = 0; i < count2; ++i)
 	{
 		float32 dot = b2Dot(vertices2[i], normal1);
-		if (dot < minDot)
+		// PS3 ELF 0x150530 branches on dot >= minDot, so NaN also updates.
+		if (!(dot >= minDot))
 		{
 			minDot = dot;
 			index = i;
@@ -74,7 +75,8 @@ static float32 b2FindMaxSeparation(int32* edgeIndex,
 	for (int32 i = 0; i < count1; ++i)
 	{
 		float32 dot = b2Dot(normals1[i], dLocal1);
-		if (dot > maxDot)
+		// PS3 ELF 0x1506e4 branches on dot <= maxDot, so NaN also updates.
+		if (!(dot <= maxDot))
 		{
 			maxDot = dot;
 			edge = i;
@@ -96,13 +98,13 @@ static float32 b2FindMaxSeparation(int32* edgeIndex,
 	int32 bestEdge;
 	float32 bestSeparation;
 	int32 increment;
-	if (sPrev > s && sPrev > sNext)
+	if (!(s >= sPrev) && !(sNext >= sPrev))
 	{
 		increment = -1;
 		bestEdge = prevEdge;
 		bestSeparation = sPrev;
 	}
-	else if (sNext > s)
+	else if (!(s >= sNext))
 	{
 		increment = 1;
 		bestEdge = nextEdge;
@@ -124,7 +126,9 @@ static float32 b2FindMaxSeparation(int32* edgeIndex,
 
 		s = b2EdgeSeparation(poly1, xf1, edge, poly2, xf2);
 
-		if (s > bestSeparation)
+		// PS3 addition (ELF 0x15080c, RPCS3 build 0x156d44): stop the local
+		// search once the improvement is within 1e-7, keeping the old edge.
+		if (!(bestSeparation >= s) && !((double)b2Abs(s - bestSeparation) <= 1e-7))
 		{
 			bestEdge = edge;
 			bestSeparation = s;
@@ -161,7 +165,8 @@ static void b2FindIncidentEdge(b2ClipVertex c[2],
 	for (int32 i = 0; i < count2; ++i)
 	{
 		float32 dot = b2Dot(normal1, normals2[i]);
-		if (dot < minDot)
+		// PS3 ELF 0x150944 branches on dot >= minDot, so NaN also updates.
+		if (!(dot >= minDot))
 		{
 			minDot = dot;
 			index = i;
@@ -215,7 +220,8 @@ void b2CollidePolygons(b2Manifold* manifold,
 	const float32 k_relativeTol = 0.98f;
 	const float32 k_absoluteTol = 0.001f;
 
-	if (separationB > k_relativeTol * separationA + k_absoluteTol)
+	// PS3 ELF 0x150b00 branches on <=, so NaN selects face B.
+	if (!(separationB <= k_relativeTol * separationA + k_absoluteTol))
 	{
 		poly1 = polyB;
 		poly2 = polyA;
@@ -262,7 +268,8 @@ void b2CollidePolygons(b2Manifold* manifold,
 
 	// Side offsets, extended by polytope skin thickness.
 	float32 sideOffset1 = -b2Dot(tangent, v11) + totalRadius;
-	float32 sideOffset2 = b2Dot(tangent, v12) + totalRadius;
+	// PS3 ELF 0x150d10/0x150d28: fast-math accumulates the radius first.
+	float32 sideOffset2 = totalRadius + tangent.x * v12.x + tangent.y * v12.y;
 
 	// Clip incident edge against extruded edge1 side edges.
 	b2ClipVertex clipPoints1[2];
@@ -292,7 +299,8 @@ void b2CollidePolygons(b2Manifold* manifold,
 	{
 		float32 separation = b2Dot(normal, clipPoints2[i].v) - frontOffset;
 
-		if (separation <= totalRadius)
+		// PS3 ELF 0x150dcc skips only when separation > totalRadius.
+		if (!(separation > totalRadius))
 		{
 			b2ManifoldPoint* cp = manifold->m_points + pointCount;
 			cp->m_localPoint = b2MulT(xf2, clipPoints2[i].v);

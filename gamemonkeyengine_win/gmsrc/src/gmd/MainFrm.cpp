@@ -135,7 +135,6 @@ BOOL CMainFrame::OnCmdMsg(UINT nID, int nCode, void* pExtra, AFX_CMDHANDLERINFO*
 void CMainFrame::OnClose() 
 {
   KillTimer(ID_TIMER_REFRESH);
-	// TODO: Add your message handler code here and/or call default
   gmMachineQuit(&m_wndView.m_session);
   Sleep(500); // wait for quit message to post (hack)
   m_wndView.Disconnect();

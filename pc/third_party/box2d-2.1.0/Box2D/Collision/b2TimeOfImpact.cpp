@@ -71,7 +71,7 @@ struct b2SeparationFunction
 			b2Vec2 pointB = b2Mul(transformB, localPointB);
 
 			float32 s = b2Dot(pointB - pointA, normal);
-			if (s < 0.0f)
+			if (!(s >= 0.0f))
 			{
 				m_axis = -m_axis;
 			}
@@ -92,7 +92,7 @@ struct b2SeparationFunction
 			b2Vec2 pointA = b2Mul(transformA, localPointA);
 
 			float32 s = b2Dot(pointA - pointB, normal);
-			if (s < 0.0f)
+			if (!(s >= 0.0f))
 			{
 				m_axis = -m_axis;
 			}
@@ -120,23 +120,25 @@ struct b2SeparationFunction
 			float32 b = b2Dot(dA, dB);
 			float32 denom = a * e - b * b;
 
-			float32 s = 0.0f;
-			if (denom != 0.0f)
+			// PS3 ELF (0x32d790): unconditional quotient, fsel clamps, and
+			// fsel(denom, fsel(-denom, 0, s), s) selecting zero only for +-0.
+			float32 s = b2PpuClamp01((b * f - c * e) / denom);
+			if (denom == 0.0f)
 			{
-				s = b2Clamp((b * f - c * e) / denom, 0.0f, 1.0f);
+				s = 0.0f;
 			}
 
 			float32 t = (b * s + f) / e;
 
-			if (t < 0.0f)
+			if (!(t >= 0.0f))
 			{
 				t = 0.0f;
-				s = b2Clamp(-c / a, 0.0f, 1.0f);
+				s = b2PpuClamp01(-c / a);
 			}
 			else if (t > 1.0f)
 			{
 				t = 1.0f;
-				s = b2Clamp((b - c) / a, 0.0f, 1.0f);
+				s = b2PpuClamp01((b - c) / a);
 			}
 
 			b2Vec2 localPointA = localPointA1 + s * (localPointA2 - localPointA1);
@@ -155,7 +157,7 @@ struct b2SeparationFunction
 				b2Vec2 pointB = b2Mul(transformB, localPointB);
 
 				float32 sgn = b2Dot(pointA - pointB, normal);
-				if (sgn < 0.0f)
+				if (!(sgn >= 0.0f))
 				{
 					m_axis = -m_axis;
 				}
@@ -173,7 +175,7 @@ struct b2SeparationFunction
 				b2Vec2 pointB = b2Mul(transformB, localPointB);
 
 				float32 sgn = b2Dot(pointB - pointA, normal);
-				if (sgn < 0.0f)
+				if (!(sgn >= 0.0f))
 				{
 					m_axis = -m_axis;
 				}
@@ -188,7 +190,7 @@ struct b2SeparationFunction
 		case e_points:
 			{
 				b2Vec2 axisA = b2MulT(transformA.R,  m_axis);
-				b2Vec2 axisB = b2MulT(transformB.R, -m_axis);
+				b2Vec2 axisB = b2PpuMulTNeg(transformB.R, m_axis);
 				b2Vec2 localPointA = m_proxyA->GetSupportVertex(axisA);
 				b2Vec2 localPointB = m_proxyB->GetSupportVertex(axisB);
 				b2Vec2 pointA = b2Mul(transformA, localPointA);
@@ -202,7 +204,7 @@ struct b2SeparationFunction
 				b2Vec2 normal = b2Mul(transformA.R, m_axis);
 				b2Vec2 pointA = b2Mul(transformA, m_localPoint);
 
-				b2Vec2 axisB = b2MulT(transformB.R, -normal);
+				b2Vec2 axisB = b2PpuMulTNeg(transformB.R, normal);
 
 				b2Vec2 localPointB = m_proxyB->GetSupportVertex(axisB);
 				b2Vec2 pointB = b2Mul(transformB, localPointB);
@@ -216,7 +218,7 @@ struct b2SeparationFunction
 				b2Vec2 normal = b2Mul(transformB.R, m_axis);
 				b2Vec2 pointB = b2Mul(transformB, m_localPoint);
 
-				b2Vec2 axisA = b2MulT(transformA.R, -normal);
+				b2Vec2 axisA = b2PpuMulTNeg(transformA.R, normal);
 
 				b2Vec2 localPointA = m_proxyA->GetSupportVertex(axisA);
 				b2Vec2 pointA = b2Mul(transformA, localPointA);
@@ -257,7 +259,9 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 
 	float32 alpha = 0.0f;
 
-	const int32 k_maxIterations = 1000;	// TODO_ERIN b2Settings
+	// PS3 ELF (0x1535fc): the shipped build caps both loops at 10 iterations.
+	const int32 k_maxIterations = 10;
+	const int32 k_maxRootIterations = 10;
 	int32 iter = 0;
 	float32 target = 0.0f;
 
@@ -281,7 +285,7 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 		b2DistanceOutput distanceOutput;
 		b2Distance(&distanceOutput, &cache, &distanceInput);
 
-		if (distanceOutput.distance <= 0.0f)
+		if (!(distanceOutput.distance > 0.0f))
 		{
 			alpha = 1.0f;
 			break;
@@ -291,7 +295,7 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 		fcn.Initialize(&cache, proxyA, xfA, proxyB, xfB);
 
 		float32 separation = fcn.Evaluate(xfA, xfB);
-		if (separation <= 0.0f)
+		if (!(separation > 0.0f))
 		{
 			alpha = 1.0f;
 			break;
@@ -302,17 +306,13 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 			// Compute a reasonable target distance to give some breathing room
 			// for conservative advancement. We take advantage of the shape radii
 			// to create additional clearance.
-			if (separation > radius)
-			{
-				target = b2Max(radius - tolerance, 0.75f * radius);
-			}
-			else
-			{
-				target = b2Max(separation - tolerance, 0.02f * radius);
-			}
+			// PS3 ELF (0x153258): fsel selections; NaN keeps the offset term.
+			float32 offsetTarget = b2PpuSel(radius - separation, separation - tolerance, radius - tolerance);
+			float32 scaledTarget = b2PpuSel(radius - separation, 0.02f * radius, 0.75f * radius);
+			target = b2PpuSel(scaledTarget - offsetTarget, scaledTarget, offsetTarget);
 		}
 
-		if (separation - target < 0.5f * tolerance)
+		if (!(separation - target >= 0.5f * tolerance))
 		{
 			if (iter == 0)
 			{
@@ -361,7 +361,7 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 			float32 f2 = fcn.Evaluate(xfA, xfB);
 
 			// If intervals don't overlap at t2, then we are done.
-			if (f2 >= target)
+			if (!(f2 < target))
 			{
 				alpha = 1.0f;
 				break;
@@ -389,14 +389,14 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 
 				float32 f = fcn.Evaluate(xfA, xfB);
 
-				if (b2Abs(f - target) < 0.025f * tolerance)
+				if (!(b2Abs(f - target) >= 0.025f * tolerance))
 				{
 					newAlpha = x;
 					break;
 				}
 
 				// Ensure we continue to bracket the root.
-				if (f > target)
+				if (!(f <= target))
 				{
 					x1 = x;
 					f1 = f;
@@ -410,7 +410,7 @@ float32 b2TimeOfImpact(const b2TOIInput* input)
 				++rootIterCount;
 				++b2_toiRootIters;
 
-				if (rootIterCount == 50)
+				if (rootIterCount == k_maxRootIterations)
 				{
 					break;
 				}

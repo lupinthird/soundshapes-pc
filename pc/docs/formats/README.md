@@ -68,15 +68,3 @@ with embedded PNG frames are not editable by this Aseprite handler; use
 `ss_assets level unpack/pack` converts between `.json.z` and readable JSON.
 `ss_assets psarc list/extract/pack` inspects and repacks PSARC archives.
 Repacked archives are checked through the host VFS before the command succeeds.
-
-Run the repeatable asset checks from `pc/`:
-
-```sh
-sh tools/ss_assets/tests/roundtrip.sh
-sh tools/aseprite/soundshapes/tests/run.sh
-```
-
-The first requires the retail archive. To include a retail FSA in the
-Aseprite round-trip smoke test, set `SS_FSA_TEST_FILE` to an extracted
-BCI-only FSA. Lua codec tests need Lua 5.4; the full extension smoke test also
-needs Aseprite in batch mode.

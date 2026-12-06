@@ -5,15 +5,6 @@ using System.Text;
 using System.Windows.Forms;
 using System.Drawing;
 
-// TODO
-//
-// o Handle 64bit GM builds, needs to unpack 64bit gmptr for some messages (which ones?)
-//   Probably need to send a machine info message to let us know what kind of GM machine we are connecting to.
-//
-// o This whole application is a C# .Net conversion from the original GMD and it inherits all the (terrible) existing behavior.
-//   A serious debugger needs to rework the connection method and greatly improve usability.
-//
-
 namespace gmDebuggerNet
 {
   // Central application logic class

@@ -28,6 +28,7 @@
 #include <Box2D/Collision/Shapes/b2CircleShape.h>
 #include <Box2D/Collision/Shapes/b2PolygonShape.h>
 #include <new>
+#include <vector>
 
 b2World::b2World(const b2Vec2& gravity, bool doSleep)
 {
@@ -54,13 +55,10 @@ b2World::b2World(const b2Vec2& gravity, bool doSleep)
 	m_contactManager.m_allocator = &m_blockAllocator;
 }
 
+// PS3 ELF 0x1589e4 only destroys the broad-phase and allocators: no bodies
+// are destroyed and no listener is called. All objects live in m_blockAllocator.
 b2World::~b2World()
 {
-	m_destructionListener = NULL;
-	b2ContactListener listener;
-	m_contactManager.m_contactListener = &listener;
-	while (m_bodyList)
-		DestroyBody(m_bodyList);
 }
 
 void b2World::SetDestructionListener(b2DestructionListener* listener)
@@ -121,12 +119,11 @@ void b2World::DestroyBody(b2Body* b)
 	}
 
 	// Delete the attached joints.
-	b2JointEdge* je = b->m_jointList;
-	while (je)
+	// Restart from the head after each joint: a single-body PIN joint (type 9)
+	// owns both of the body's edges, so caching je->next would read a freed edge.
+	// For ordinary joints this visits joints in the same order as stock.
+	while (b2JointEdge* je0 = b->m_jointList)
 	{
-		b2JointEdge* je0 = je;
-		je = je->next;
-
 		if (m_destructionListener)
 		{
 			m_destructionListener->SayGoodbye(je0->joint);
@@ -272,15 +269,20 @@ b2Joint* b2World::CreateJoint(const b2JointDef* def)
 	j->m_edgeB.joint = j;
 	j->m_edgeB.other = j->m_bodyA;
 	j->m_edgeB.prev = NULL;
-	j->m_edgeB.next = j->m_bodyB->m_jointList;
-	if (j->m_bodyB->m_jointList) j->m_bodyB->m_jointList->prev = &j->m_edgeB;
-	j->m_bodyB->m_jointList = &j->m_edgeB;
+	j->m_edgeB.next = NULL;
+	if (j->m_bodyB)
+	{
+		j->m_edgeB.next = j->m_bodyB->m_jointList;
+		if (j->m_bodyB->m_jointList) j->m_bodyB->m_jointList->prev = &j->m_edgeB;
+		j->m_bodyB->m_jointList = &j->m_edgeB;
+	}
 
 	b2Body* bodyA = def->body1;
 	b2Body* bodyB = def->body2;
 
+	// PS3 ELF 0x15900c: a NULL body2 counts as static and gets no edge.
 	bool staticA = bodyA->IsStatic();
-	bool staticB = bodyB->IsStatic();
+	bool staticB = bodyB == NULL || bodyB->IsStatic();
 
 	// If the joint prevents collisions, then flag any contacts for filtering.
 	if (def->collideConnected == false && (staticA == false || staticB == false))
@@ -341,9 +343,15 @@ void b2World::DestroyJoint(b2Joint* j)
 	b2Body* bodyA = j->m_bodyA;
 	b2Body* bodyB = j->m_bodyB;
 
-	// Wake up connected bodies.
-	bodyA->WakeUp();
-	bodyB->WakeUp();
+	// Wake up connected bodies. PS3 ELF 0x158b20 tolerates NULL bodies.
+	if (bodyA)
+	{
+		bodyA->WakeUp();
+	}
+	if (bodyB)
+	{
+		bodyB->WakeUp();
+	}
 
 	// Remove from body 1.
 	if (j->m_edgeA.prev)
@@ -375,7 +383,7 @@ void b2World::DestroyJoint(b2Joint* j)
 		j->m_edgeB.next->prev = j->m_edgeB.prev;
 	}
 
-	if (&j->m_edgeB == bodyB->m_jointList)
+	if (bodyB && &j->m_edgeB == bodyB->m_jointList)
 	{
 		bodyB->m_jointList = j->m_edgeB.next;
 	}
@@ -389,7 +397,7 @@ void b2World::DestroyJoint(b2Joint* j)
 	--m_jointCount;
 
 	// If the joint prevents collisions, then flag any contacts for filtering.
-	if (collideConnected == false)
+	if (bodyB && collideConnected == false)
 	{
 		b2ContactEdge* edge = bodyB->GetContactList();
 		while (edge)
@@ -416,9 +424,15 @@ void b2World::Solve(const b2TimeStep& step)
 					&m_stackAllocator,
 					m_contactManager.m_contactListener);
 
-	// Clear all the island flags.
-	for (b2Body* b = m_bodyList; b; b = b->m_next)
+	// Clear all the island flags. PS3 ELF 0x159db8: non-static bodies are
+	// kept at the list tail, so the walk goes tail->prev and stops at the
+	// first static body.
+	for (b2Body* b = m_bodyListTail; b; b = b->m_prev)
 	{
+		if (b->IsStatic())
+		{
+			break;
+		}
 		b->m_flags &= ~b2Body::e_islandFlag;
 	}
 	for (b2Contact* c = m_contactManager.m_contactList; c; c = c->m_next)
@@ -442,7 +456,7 @@ void b2World::Solve(const b2TimeStep& step)
 
 		if (seed->IsStatic())
 		{
-			continue;
+			break;
 		}
 
 		// Reset island and stack.
@@ -511,7 +525,7 @@ void b2World::Solve(const b2TimeStep& step)
 				je->joint->m_islandFlag = true;
 
 				b2Body* other = je->other;
-				if (other->m_flags & b2Body::e_islandFlag)
+				if (other == NULL || (other->m_flags & b2Body::e_islandFlag))
 				{
 					continue;
 				}
@@ -538,8 +552,9 @@ void b2World::Solve(const b2TimeStep& step)
 
 	m_stackAllocator.Free(stack);
 
-	// Synchronize fixtures, check for out of range bodies.
-	for (b2Body* b = m_bodyList; b; b = b->GetNext())
+	// Synchronize fixtures. PS3 ELF 0x15a0b0 walks tail->prev and stops at
+	// the first static body; this order feeds the broad-phase move buffer.
+	for (b2Body* b = m_bodyListTail; b; b = b->m_prev)
 	{
 		if (b->m_flags & b2Body::e_sleepFlag)
 		{
@@ -548,7 +563,7 @@ void b2World::Solve(const b2TimeStep& step)
 
 		if (b->IsStatic())
 		{
-			continue;
+			break;
 		}
 
 		// Update fixtures (for broad-phase).
@@ -559,9 +574,27 @@ void b2World::Solve(const b2TimeStep& step)
 	m_contactManager.FindNewContacts();
 }
 
-// Find TOI contacts and solve them.
+// |a - b| as compiled for the PPU: fsubs, then fsel on 0 - d.
+static inline float32 b2PpuAbsDiff(float32 a, float32 b)
+{
+	float32 d = a - b;
+	return b2PpuSel(-d, -d, d);
+}
+
+// Find TOI contacts and solve them. Ported from PS3 ELF 0x1591b0, which
+// differs from stock Box2D 2.1.0:
+// - bodies are not reset on entry. Every body whose sweep is advanced is
+//   recorded, and only recorded bodies get t0 = 0 and their island flag
+//   cleared on exit. Island flags left by Solve therefore persist here, so
+//   awake dynamic bodies are not pulled into another body's TOI island.
+// - a TOI within epsilon of the contact's start time t0 is neither
+//   interpolated nor selected (cached TOIs compare against t0 = 1).
+// - comparisons are NaN-inclusive and the interpolated TOI is clamped by fsel.
 void b2World::SolveTOI(const b2TimeStep& step)
 {
+	// The ELF keeps this in a function-local static vector (0xf68008).
+	static std::vector<b2Body*> advancedBodies;
+
 	// Reserve an island and a queue for TOI island solution.
 	b2Island island(m_bodyCount,
 					b2_maxTOIContactsPerIsland,
@@ -569,22 +602,8 @@ void b2World::SolveTOI(const b2TimeStep& step)
 					&m_stackAllocator,
 					m_contactManager.m_contactListener);
 
-	//Simple one pass queue
-	//Relies on the fact that we're only making one pass
-	//through and each body can only be pushed/popped once.
-	//To push: 
-	//  queue[queueStart+queueSize++] = newElement;
-	//To pop: 
-	//	poppedElement = queue[queueStart++];
-	//  --queueSize;
 	int32 queueCapacity = m_bodyCount;
 	b2Body** queue = (b2Body**)m_stackAllocator.Allocate(queueCapacity* sizeof(b2Body*));
-
-	for (b2Body* b = m_bodyList; b; b = b->m_next)
-	{
-		b->m_flags &= ~b2Body::e_islandFlag;
-		b->m_sweep.t0 = 0.0f;
-	}
 
 	for (b2Contact* c = m_contactManager.m_contactList; c; c = c->m_next)
 	{
@@ -612,9 +631,8 @@ void b2World::SolveTOI(const b2TimeStep& step)
 				continue;
 			}
 
-			// TODO_ERIN keep a counter on the contact, only respond to M TOIs per contact.
-
-			float32 toi = 1.0f;
+			float32 toi;
+			float32 t0 = 1.0f;
 			if (c->m_flags & b2Contact::e_toiFlag)
 			{
 				// This contact has a valid cached TOI.
@@ -634,39 +652,36 @@ void b2World::SolveTOI(const b2TimeStep& step)
 				}
 
 				// Put the sweeps onto the same time interval.
-				float32 t0 = b1->m_sweep.t0;
+				t0 = b1->m_sweep.t0;
 
-				if (b1->m_sweep.t0 < b2->m_sweep.t0)
+				if (!(b1->m_sweep.t0 >= b2->m_sweep.t0))
 				{
 					t0 = b2->m_sweep.t0;
 					b1->m_sweep.Advance(t0);
+					advancedBodies.push_back(b1);
 				}
 				else if (b2->m_sweep.t0 < b1->m_sweep.t0)
 				{
-					t0 = b1->m_sweep.t0;
 					b2->m_sweep.Advance(t0);
+					advancedBodies.push_back(b2);
 				}
-
-				b2Assert(t0 < 1.0f);
 
 				// Compute the time of impact.
 				toi = c->ComputeTOI(b1->m_sweep, b2->m_sweep);
 
-				b2Assert(0.0f <= toi && toi <= 1.0f);
-
 				// If the TOI is in range ...
-				if (0.0f < toi && toi < 1.0f)
+				if (!(toi <= 0.0f) && !(toi >= 1.0f) && !(b2PpuAbsDiff(toi, t0) <= B2_FLT_EPSILON))
 				{
 					// Interpolate on the actual range.
-					toi = b2Min((1.0f - toi) * t0 + toi, 1.0f);
+					toi = b2PpuFma(1.0f - toi, t0, toi);
+					toi = static_cast<double>(toi) - 1.0 >= 0.0 ? 1.0f : toi;
 				}
-
 
 				c->m_toi = toi;
 				c->m_flags |= b2Contact::e_toiFlag;
 			}
 
-			if (B2_FLT_EPSILON < toi && toi < minTOI)
+			if (B2_FLT_EPSILON < toi && toi < minTOI && !(b2PpuAbsDiff(toi, t0) <= B2_FLT_EPSILON))
 			{
 				// This is the minimum TOI found so far.
 				minContact = c;
@@ -691,6 +706,8 @@ void b2World::SolveTOI(const b2TimeStep& step)
 
 		b1->Advance(minTOI);
 		b2->Advance(minTOI);
+		advancedBodies.push_back(b1);
+		advancedBodies.push_back(b2);
 
 		// The TOI contact likely has some new contact points.
 		minContact->Update(m_contactManager.m_contactListener);
@@ -786,6 +803,7 @@ void b2World::SolveTOI(const b2TimeStep& step)
 				{
 					other->Advance(minTOI);
 					other->WakeUp();
+					advancedBodies.push_back(other);
 				}
 
 				b2Assert(queueStart + queueSize < queueCapacity);
@@ -812,7 +830,7 @@ void b2World::SolveTOI(const b2TimeStep& step)
 
 				b2Body* other = jEdge->other;
 
-				if (other->m_flags & b2Body::e_islandFlag)
+				if (other == NULL || (other->m_flags & b2Body::e_islandFlag))
 				{
 					continue;
 				}
@@ -821,6 +839,7 @@ void b2World::SolveTOI(const b2TimeStep& step)
 				{
 					other->Advance(minTOI);
 					other->WakeUp();
+					advancedBodies.push_back(other);
 				}
 
 				b2Assert(queueStart + queueSize < queueCapacity);
@@ -887,14 +906,21 @@ void b2World::SolveTOI(const b2TimeStep& step)
 		m_contactManager.FindNewContacts();
 	}
 
+	for (std::vector<b2Body*>::iterator it = advancedBodies.begin(); it != advancedBodies.end(); ++it)
+	{
+		(*it)->m_sweep.t0 = 0.0f;
+		(*it)->m_flags &= ~b2Body::e_islandFlag;
+	}
+	advancedBodies.clear();
+
 	m_stackAllocator.Free(queue);
 }
 
+// PS3 ELF 0x15a140. inv_dt is fsel(-dt, 0, 1/dt), so a NaN dt gives NaN;
+// Solve and the inv_dt0 update run unless dt <= 0 (NaN included), while
+// SolveTOI requires dt > 0.
 void b2World::Step(float32 dt, int32 velocityIterations, int32 positionIterations)
 {
-	int32 height;
-	height = m_contactManager.m_broadPhase.ComputeHeight();
-
 	// If new fixtures were added, we need to find the new contacts.
 	if (m_flags & e_newFixture)
 	{
@@ -908,14 +934,7 @@ void b2World::Step(float32 dt, int32 velocityIterations, int32 positionIteration
 	step.dt = dt;
 	step.velocityIterations	= velocityIterations;
 	step.positionIterations = positionIterations;
-	if (dt > 0.0f)
-	{
-		step.inv_dt = 1.0f / dt;
-	}
-	else
-	{
-		step.inv_dt = 0.0f;
-	}
+	step.inv_dt = b2PpuSel(-dt, 0.0f, 1.0f / dt);
 
 	step.dtRatio = m_inv_dt0 * dt;
 
@@ -925,7 +944,7 @@ void b2World::Step(float32 dt, int32 velocityIterations, int32 positionIteration
 	m_contactManager.Collide();
 
 	// Integrate velocities, solve velocity constraints, and integrate positions.
-	if (step.dt > 0.0f)
+	if (!(step.dt <= 0.0f))
 	{
 		Solve(step);
 	}
@@ -936,7 +955,7 @@ void b2World::Step(float32 dt, int32 velocityIterations, int32 positionIteration
 		SolveTOI(step);
 	}
 
-	if (step.dt > 0.0f)
+	if (!(step.dt <= 0.0f))
 	{
 		m_inv_dt0 = step.inv_dt;
 	}
@@ -988,8 +1007,11 @@ struct b2WorldRayCastWrapper
 
 		if (output.hit)
 		{
+			// PS3 ELF 0x15a714: fmadds((1 - f), p1, f * p2).
 			float32 fraction = output.fraction;
-			b2Vec2 point = (1.0f - fraction) * input.p1 + fraction * input.p2;
+			float32 u = 1.0f - fraction;
+			b2Vec2 point(b2PpuFma(u, input.p1.x, b2PpuRound(fraction * input.p2.x)),
+						 b2PpuFma(u, input.p1.y, b2PpuRound(fraction * input.p2.y)));
 			return callback->ReportFixture(fixture, point, output.normal, fraction);
 		}
 

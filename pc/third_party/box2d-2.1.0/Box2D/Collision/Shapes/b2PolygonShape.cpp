@@ -58,15 +58,23 @@ void b2PolygonShape::SetAsBox(float32 hx, float32 hy, const b2Vec2& center, floa
 	m_normals[3].Set(-1.0f, 0.0f);
 	m_centroid = center;
 
-	b2Transform xf;
-	xf.position = center;
-	xf.R.Set(angle);
-
-	// Transform vertices and normals.
+	// PS3 ELF 0x154234: cos then sin through libm _Sinx, followed by the
+	// compiler's fused transform order for vertices and normals.
+	const float32 c = b2PpuSinCos(angle, 1);
+	const float32 s = b2PpuSinCos(angle, 0);
 	for (int32 i = 0; i < m_vertexCount; ++i)
 	{
-		m_vertices[i] = b2Mul(xf, m_vertices[i]);
-		m_normals[i] = b2Mul(xf.R, m_normals[i]);
+		const b2Vec2 v = m_vertices[i];
+		const float32 ys = v.y * s;
+		const float32 xc = b2PpuFma(v.x, c, center.x);
+		m_vertices[i].y = b2PpuFma(v.y, c, b2PpuFma(v.x, s, center.y));
+		m_vertices[i].x = xc + -ys;
+
+		const b2Vec2 n = m_normals[i];
+		const float32 nys = n.y * s;
+		const float32 nyc = n.y * c;
+		m_normals[i].y = b2PpuFma(n.x, s, nyc);
+		m_normals[i].x = b2PpuFma(n.x, c, -nys);
 	}
 }
 
@@ -83,110 +91,64 @@ void b2PolygonShape::SetAsEdge(const b2Vec2& v1, const b2Vec2& v2)
 	m_normals[1] = -m_normals[0];
 }
 
+// PS3 ComputeCentroid (ELF 0x153f20). GCC fast-math folds the zero
+// reference point and 0.5*D/3 into D/6, fuses the accumulations, and the
+// assert is gone: degenerate polygons scale by the constant 2^22.
 static b2Vec2 ComputeCentroid(const b2Vec2* vs, int32 count)
 {
-	b2Assert(count >= 2);
-
 	b2Vec2 c; c.Set(0.0f, 0.0f);
-	float32 area = 0.0f;
 
 	if (count == 2)
 	{
-		c = 0.5f * (vs[0] + vs[1]);
+		c.x = (vs[0].x + vs[1].x) * 0.5f;
+		c.y = (vs[0].y + vs[1].y) * 0.5f;
 		return c;
 	}
 
-	// pRef is the reference point for forming triangles.
-	// It's location doesn't change the result (except for rounding error).
-	b2Vec2 pRef(0.0f, 0.0f);
-#if 0
-	// This code would put the reference point inside the polygon.
+	float32 area = 0.0f;
+	const float32 inv6 = 0.16666667f;
 	for (int32 i = 0; i < count; ++i)
 	{
-		pRef += vs[i];
-	}
-	pRef *= 1.0f / count;
-#endif
+		const b2Vec2& p2 = vs[i];
+		const b2Vec2& p3 = i + 1 < count ? vs[i+1] : vs[0];
 
-	const float32 inv3 = 1.0f / 3.0f;
-
-	for (int32 i = 0; i < count; ++i)
-	{
-		// Triangle vertices.
-		b2Vec2 p1 = pRef;
-		b2Vec2 p2 = vs[i];
-		b2Vec2 p3 = i + 1 < count ? vs[i+1] : vs[0];
-
-		b2Vec2 e1 = p2 - p1;
-		b2Vec2 e2 = p3 - p1;
-
-		float32 D = b2Cross(e1, e2);
-
-		float32 triangleArea = 0.5f * D;
-		area += triangleArea;
-
-		// Area weighted centroid
-		c += triangleArea * inv3 * (p1 + p2 + p3);
+		const float32 D = static_cast<float32>(std::fma(static_cast<double>(p2.x), static_cast<double>(p3.y),
+			-static_cast<double>(p2.y * p3.x)));
+		const float32 weight = D * inv6;
+		area = b2PpuFma(D, 0.5f, area);
+		c.x = b2PpuFma(p2.x + p3.x, weight, c.x);
+		c.y = b2PpuFma(p2.y + p3.y, weight, c.y);
 	}
 
-	// Centroid
-	b2Assert(area > B2_FLT_EPSILON);
-	c *= 1.0f / area;
+	const float32 scale = B2_FLT_EPSILON - area >= 0.0f ? 4194304.0f : 1.0f / area;
+	c.x *= scale;
+	c.y *= scale;
 	return c;
 }
 
+// PS3 b2PolygonShape::Set (ELF 0x154038) has no vertex-count limit and no
+// edge-length or convexity asserts; zero-length edges keep an unnormalized
+// normal because Normalize skips them.
 void b2PolygonShape::Set(const b2Vec2* vertices, int32 count)
 {
-	b2Assert(2 <= count && count <= b2_maxPolygonVertices);
 	m_vertexCount = count;
-	m_vertices.resize(count);
-	m_normals.resize(count);
+	m_vertices.resize(count > 0 ? count : 0);
+	m_normals.resize(count > 0 ? count : 0);
 
-	// Copy vertices.
 	for (int32 i = 0; i < m_vertexCount; ++i)
 	{
 		m_vertices[i] = vertices[i];
 	}
 
-	// Compute normals. Ensure the edges have non-zero length.
 	for (int32 i = 0; i < m_vertexCount; ++i)
 	{
 		int32 i1 = i;
 		int32 i2 = i + 1 < m_vertexCount ? i + 1 : 0;
 		b2Vec2 edge = m_vertices[i2] - m_vertices[i1];
-		b2Assert(edge.LengthSquared() > B2_FLT_EPSILON * B2_FLT_EPSILON);
 		m_normals[i] = b2Cross(edge, 1.0f);
 		m_normals[i].Normalize();
 	}
 
-#ifdef _DEBUG
-	// Ensure the polygon is convex and the interior
-	// is to the left of each edge.
-	for (int32 i = 0; i < m_vertexCount; ++i)
-	{
-		int32 i1 = i;
-		int32 i2 = i + 1 < m_vertexCount ? i + 1 : 0;
-		b2Vec2 edge = m_vertices[i2] - m_vertices[i1];
-
-		for (int32 j = 0; j < m_vertexCount; ++j)
-		{
-			// Don't check vertices on the current edge.
-			if (j == i1 || j == i2)
-			{
-				continue;
-			}
-			
-			b2Vec2 r = m_vertices[j] - m_vertices[i1];
-
-			// Your polygon is non-convex (it has an indentation) or
-			// has colinear edges.
-			float32 s = b2Cross(edge, r);
-			b2Assert(s > 0.0f);
-		}
-	}
-#endif
-
-	// Compute the polygon centroid.
 	m_centroid = ComputeCentroid(m_vertices.data(), m_vertexCount);
 }
 
@@ -288,97 +250,45 @@ void b2PolygonShape::ComputeAABB(b2AABB* aabb, const b2Transform& xf) const
 	aabb->upperBound = upper + r;
 }
 
+// PS3 ComputeMass (ELF 0x154a40): the stock integrals with the zero reference
+// point and 0.25/3 folded, multiply-adds fused in source order, and no area
+// assert (a degenerate polygon divides by its area).
 void b2PolygonShape::ComputeMass(b2MassData* massData, float32 density) const
 {
-	// Polygon mass, centroid, and inertia.
-	// Let rho be the polygon density in mass per unit area.
-	// Then:
-	// mass = rho * int(dA)
-	// centroid.x = (1/mass) * rho * int(x * dA)
-	// centroid.y = (1/mass) * rho * int(y * dA)
-	// I = rho * int((x*x + y*y) * dA)
-	//
-	// We can compute these integrals by summing all the integrals
-	// for each triangle of the polygon. To evaluate the integral
-	// for a single triangle, we make a change of variables to
-	// the (u,v) coordinates of the triangle:
-	// x = x0 + e1x * u + e2x * v
-	// y = y0 + e1y * u + e2y * v
-	// where 0 <= u && 0 <= v && u + v <= 1.
-	//
-	// We integrate u from [0,1-v] and then v from [0,1].
-	// We also need to use the Jacobian of the transformation:
-	// D = cross(e1, e2)
-	//
-	// Simplification: triangle centroid = (1/3) * (p1 + p2 + p3)
-	//
-	// The rest of the derivation is handled by computer algebra.
-
-	b2Assert(m_vertexCount >= 2);
-
-	// A line segment has zero mass.
 	if (m_vertexCount == 2)
 	{
-		massData->center = 0.5f * (m_vertices[0] + m_vertices[1]);
+		massData->center.x = (m_vertices[0].x + m_vertices[1].x) * 0.5f;
+		massData->center.y = (m_vertices[0].y + m_vertices[1].y) * 0.5f;
 		massData->mass = 0.0f;
 		massData->I = 0.0f;
 		return;
 	}
 
+	const float32 inv6 = 0.16666667f;
+	const float32 inv12 = 0.083333336f;
 	b2Vec2 center; center.Set(0.0f, 0.0f);
 	float32 area = 0.0f;
 	float32 I = 0.0f;
 
-	// pRef is the reference point for forming triangles.
-	// It's location doesn't change the result (except for rounding error).
-	b2Vec2 pRef(0.0f, 0.0f);
-#if 0
-	// This code would put the reference point inside the polygon.
 	for (int32 i = 0; i < m_vertexCount; ++i)
 	{
-		pRef += m_vertices[i];
-	}
-	pRef *= 1.0f / count;
-#endif
+		const b2Vec2& p2 = m_vertices[i];
+		const b2Vec2& p3 = i + 1 < m_vertexCount ? m_vertices[i+1] : m_vertices[0];
 
-	const float32 k_inv3 = 1.0f / 3.0f;
-
-	for (int32 i = 0; i < m_vertexCount; ++i)
-	{
-		// Triangle vertices.
-		b2Vec2 p1 = pRef;
-		b2Vec2 p2 = m_vertices[i];
-		b2Vec2 p3 = i + 1 < m_vertexCount ? m_vertices[i+1] : m_vertices[0];
-
-		b2Vec2 e1 = p2 - p1;
-		b2Vec2 e2 = p3 - p1;
-
-		float32 D = b2Cross(e1, e2);
-
-		float32 triangleArea = 0.5f * D;
-		area += triangleArea;
-
-		// Area weighted centroid
-		center += triangleArea * k_inv3 * (p1 + p2 + p3);
-
-		float32 px = p1.x, py = p1.y;
-		float32 ex1 = e1.x, ey1 = e1.y;
-		float32 ex2 = e2.x, ey2 = e2.y;
-
-		float32 intx2 = k_inv3 * (0.25f * (ex1*ex1 + ex2*ex1 + ex2*ex2) + (px*ex1 + px*ex2)) + 0.5f*px*px;
-		float32 inty2 = k_inv3 * (0.25f * (ey1*ey1 + ey2*ey1 + ey2*ey2) + (py*ey1 + py*ey2)) + 0.5f*py*py;
-
-		I += D * (intx2 + inty2);
+		const float32 D = static_cast<float32>(std::fma(static_cast<double>(p2.x), static_cast<double>(p3.y),
+			-static_cast<double>(p2.y * p3.x)));
+		const float32 sumY = b2PpuFma(p3.y, p3.y, b2PpuFma(p2.y, p2.y, p2.y * p3.y));
+		const float32 sumX = b2PpuFma(p3.x, p3.x, b2PpuFma(p2.x, p2.x, p2.x * p3.x));
+		const float32 weight = D * inv6;
+		area = b2PpuFma(D, 0.5f, area);
+		center.x = b2PpuFma(p2.x + p3.x, weight, center.x);
+		center.y = b2PpuFma(p2.y + p3.y, weight, center.y);
+		I = b2PpuFma(D, b2PpuFma(sumX, inv12, sumY * inv12), I);
 	}
 
-	// Total mass
-	massData->mass = density * area;
-
-	// Center of mass
-	b2Assert(area > B2_FLT_EPSILON);
-	center *= 1.0f / area;
-	massData->center = center;
-
-	// Inertia tensor relative to the local origin.
-	massData->I = density * I;
+	massData->mass = area * density;
+	const float32 invArea = 1.0f / area;
+	massData->center.x = invArea * center.x;
+	massData->center.y = invArea * center.y;
+	massData->I = I * density;
 }

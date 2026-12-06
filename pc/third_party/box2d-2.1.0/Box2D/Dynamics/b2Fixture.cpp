@@ -114,11 +114,27 @@ void b2Fixture::Synchronize(b2BroadPhase* broadPhase, const b2Transform& transfo
 	m_shape->ComputeAABB(&aabb1, transform1);
 	m_shape->ComputeAABB(&aabb2, transform2);
 	
-	m_aabb.Combine(aabb1, aabb2);
+	// PS3 ELF 0x1577a0: fsel combine; a NaN difference keeps aabb1.
+	m_aabb.lowerBound.x = b2PpuSel(aabb1.lowerBound.x - aabb2.lowerBound.x, aabb2.lowerBound.x, aabb1.lowerBound.x);
+	m_aabb.lowerBound.y = b2PpuSel(aabb1.lowerBound.y - aabb2.lowerBound.y, aabb2.lowerBound.y, aabb1.lowerBound.y);
+	m_aabb.upperBound.x = b2PpuSel(aabb2.upperBound.x - aabb1.upperBound.x, aabb2.upperBound.x, aabb1.upperBound.x);
+	m_aabb.upperBound.y = b2PpuSel(aabb2.upperBound.y - aabb1.upperBound.y, aabb2.upperBound.y, aabb1.upperBound.y);
 
 	b2Vec2 displacement = transform2.position - transform1.position;
 
 	broadPhase->MoveProxy(m_proxyId, m_aabb, displacement);
+}
+
+// PS3 ELF 0x157810: SetTransform's sync uses the new AABB and zero displacement.
+void b2Fixture::Synchronize(b2BroadPhase* broadPhase, const b2Transform& transform)
+{
+	if (m_proxyId == b2BroadPhase::e_nullProxy)
+	{
+		return;
+	}
+
+	m_shape->ComputeAABB(&m_aabb, transform);
+	broadPhase->MoveProxy(m_proxyId, m_aabb, b2Vec2(0.0f, 0.0f));
 }
 
 void b2Fixture::SetFilterData(const b2Filter& filter)

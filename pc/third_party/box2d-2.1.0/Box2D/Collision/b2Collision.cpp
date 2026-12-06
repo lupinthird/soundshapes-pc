@@ -34,7 +34,8 @@ void b2WorldManifold::Initialize(const b2Manifold* manifold,
 			b2Vec2 pointA = b2Mul(xfA, manifold->m_localPoint);
 			b2Vec2 pointB = b2Mul(xfB, manifold->m_points[0].m_localPoint);
 			b2Vec2 normal(1.0f, 0.0f);
-			if (b2DistanceSquared(pointA, pointB) > B2_FLT_EPSILON * B2_FLT_EPSILON)
+			// PS3 ELF 0x15110c skips only on <=, so NaN distances normalize.
+			if (!(b2DistanceSquared(pointA, pointB) <= B2_FLT_EPSILON * B2_FLT_EPSILON))
 			{
 				normal = pointB - pointA;
 				normal.Normalize();
@@ -262,12 +263,13 @@ int32 b2ClipSegmentToLine(b2ClipVertex vOut[2], const b2ClipVertex vIn[2],
 	float32 distance0 = b2Dot(normal, vIn[0].v) - offset;
 	float32 distance1 = b2Dot(normal, vIn[1].v) - offset;
 
-	// If the points are behind the plane
-	if (distance0 <= 0.0f) vOut[numOut++] = vIn[0];
-	if (distance1 <= 0.0f) vOut[numOut++] = vIn[1];
+	// If the points are behind the plane. PS3 ELF 0x150f40 branches on > and
+	// >=, so NaN distances behave like points behind the plane.
+	if (!(distance0 > 0.0f)) vOut[numOut++] = vIn[0];
+	if (!(distance1 > 0.0f)) vOut[numOut++] = vIn[1];
 
 	// If the points are on different sides of the plane
-	if (distance0 * distance1 < 0.0f)
+	if (!(distance0 * distance1 >= 0.0f))
 	{
 		// Find intersection point of edge and plane
 		float32 interp = distance0 / (distance0 - distance1);

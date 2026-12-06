@@ -188,9 +188,10 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 		if (b->IsStatic())
 			continue;
 
-		// Integrate velocities.
-		b->m_linearVelocity += step.dt * (gravity + b->m_invMass * b->m_force);
-		b->m_angularVelocity += step.dt * b->m_invI * b->m_torque;
+		// Integrate velocities (ELF 0x157bd8 operand order).
+		b->m_linearVelocity.x = std::fmaf(std::fmaf(b->m_invMass, b->m_force.x, gravity.x), step.dt, b->m_linearVelocity.x);
+		b->m_linearVelocity.y = std::fmaf(std::fmaf(b->m_invMass, b->m_force.y, gravity.y), step.dt, b->m_linearVelocity.y);
+		b->m_angularVelocity = std::fmaf(b2PpuRound(step.dt * b->m_invI), b->m_torque, b->m_angularVelocity);
 
 		// Reset forces.
 		b->m_force.Set(0.0f, 0.0f);
@@ -203,8 +204,9 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 		// v2 = exp(-c * dt) * v1
 		// Taylor expansion:
 		// v2 = (1.0f - c * dt) * v1
-		b->m_linearVelocity *= b2Clamp(1.0f - step.dt * b->m_linearDamping, 0.0f, 1.0f);
-		b->m_angularVelocity *= b2Clamp(1.0f - step.dt * b->m_angularDamping, 0.0f, 1.0f);
+		// PS3: fnmsubs then an fsel clamp, so a NaN damping factor becomes 0.
+		b->m_linearVelocity *= b2PpuClamp(b2PpuFnms(step.dt, b->m_linearDamping, 1.0f), 0.0f, 1.0f);
+		b->m_angularVelocity *= b2PpuClamp(b2PpuFnms(step.dt, b->m_angularDamping, 1.0f), 0.0f, 1.0f);
 	}
 
 	b2ContactSolver contactSolver(step, m_contacts, m_contactCount, m_allocator);
@@ -244,25 +246,18 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 		if (b->IsStatic())
 			continue;
 
-		// Check for large velocities.
+		// Check for large velocities. The PS3 limits are NaN-inclusive.
 		b2Vec2 translation = step.dt * b->m_linearVelocity;
-		if (b2Dot(translation, translation) > b2_maxTranslationSquared)
+		if (!(b2PpuFma(translation.x, translation.x, b2PpuRound(translation.y * translation.y)) <= b2_maxTranslationSquared))
 		{
 			translation.Normalize();
-			b->m_linearVelocity = (b2_maxTranslation * step.inv_dt) * translation;
+			b->m_linearVelocity = b2PpuRound(step.inv_dt * b2_maxTranslation) * translation;
 		}
 
 		float32 rotation = step.dt * b->m_angularVelocity;
-		if (rotation * rotation > b2_maxRotationSquared)
+		if (!(b2PpuRound(rotation * rotation) <= b2_maxRotationSquared))
 		{
-			if (rotation < 0.0)
-			{
-				b->m_angularVelocity = -step.inv_dt * b2_maxRotation;
-			}
-			else
-			{
-				b->m_angularVelocity = step.inv_dt * b2_maxRotation;
-			}
+			b->m_angularVelocity = step.inv_dt * (rotation >= 0.0 ? b2_maxRotation : -b2_maxRotation);
 		}
 
 		// Store positions for continuous collision.
@@ -270,8 +265,9 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 		b->m_sweep.a0 = b->m_sweep.a;
 
 		// Integrate
-		b->m_sweep.c += step.dt * b->m_linearVelocity;
-		b->m_sweep.a += step.dt * b->m_angularVelocity;
+		b->m_sweep.c.x = std::fmaf(step.dt, b->m_linearVelocity.x, b->m_sweep.c.x);
+		b->m_sweep.c.y = std::fmaf(step.dt, b->m_linearVelocity.y, b->m_sweep.c.y);
+		b->m_sweep.a = std::fmaf(step.dt, b->m_angularVelocity, b->m_sweep.a);
 
 		// Compute new transform
 		b->SynchronizeTransform();
@@ -307,7 +303,9 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 
 #ifndef TARGET_FLOAT32_IS_FIXED
 		const float32 linTolSqr = b2_linearSleepTolerance * b2_linearSleepTolerance;
-		const float32 angTolSqr = b2_angularSleepTolerance * b2_angularSleepTolerance;
+		// PS3 ELF 0x157bc8 stores 0x30a77719, 2 ulp above the folded square of
+		// b2_angularSleepTolerance.
+		const float32 angTolSqr = 0x1.4eee32p-30f;
 #endif
 
 		for (int32 i = 0; i < m_bodyCount; ++i)
@@ -331,7 +329,8 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 				b2Abs(b->m_linearVelocity.y) > b2_linearSleepTolerance)
 #else
 				b->m_angularVelocity * b->m_angularVelocity > angTolSqr ||
-				b2Dot(b->m_linearVelocity, b->m_linearVelocity) > linTolSqr)
+				!(b2PpuFma(b->m_linearVelocity.x, b->m_linearVelocity.x,
+					b2PpuRound(b->m_linearVelocity.y * b->m_linearVelocity.y)) <= linTolSqr))
 #endif
 			{
 				b->m_sleepTime = 0.0f;
@@ -340,11 +339,11 @@ void b2Island::Solve(const b2TimeStep& step, const b2Vec2& gravity, bool allowSl
 			else
 			{
 				b->m_sleepTime += step.dt;
-				minSleepTime = b2Min(minSleepTime, b->m_sleepTime);
+				minSleepTime = static_cast<double>(minSleepTime) - b->m_sleepTime >= 0.0 ? b->m_sleepTime : minSleepTime;
 			}
 		}
 
-		if (minSleepTime >= b2_timeToSleep)
+		if (!(minSleepTime < b2_timeToSleep))
 		{
 			for (int32 i = 0; i < m_bodyCount; ++i)
 			{
@@ -392,25 +391,18 @@ void b2Island::SolveTOI(b2TimeStep& subStep)
 		if (b->IsStatic())
 			continue;
 
-		// Check for large velocities.
+		// Check for large velocities (same PS3 forms as Solve).
 		b2Vec2 translation = subStep.dt * b->m_linearVelocity;
-		if (b2Dot(translation, translation) > b2_maxTranslationSquared)
+		if (!(b2PpuFma(translation.x, translation.x, b2PpuRound(translation.y * translation.y)) <= b2_maxTranslationSquared))
 		{
 			translation.Normalize();
-			b->m_linearVelocity = (b2_maxTranslation * subStep.inv_dt) * translation;
+			b->m_linearVelocity = b2PpuRound(subStep.inv_dt * b2_maxTranslation) * translation;
 		}
 
 		float32 rotation = subStep.dt * b->m_angularVelocity;
-		if (rotation * rotation > b2_maxRotationSquared)
+		if (!(b2PpuRound(rotation * rotation) <= b2_maxRotationSquared))
 		{
-			if (rotation < 0.0)
-			{
-				b->m_angularVelocity = -subStep.inv_dt * b2_maxRotation;
-			}
-			else
-			{
-				b->m_angularVelocity = subStep.inv_dt * b2_maxRotation;
-			}
+			b->m_angularVelocity = subStep.inv_dt * (rotation >= 0.0 ? b2_maxRotation : -b2_maxRotation);
 		}
 
 		// Store positions for continuous collision.
@@ -418,8 +410,9 @@ void b2Island::SolveTOI(b2TimeStep& subStep)
 		b->m_sweep.a0 = b->m_sweep.a;
 
 		// Integrate
-		b->m_sweep.c += subStep.dt * b->m_linearVelocity;
-		b->m_sweep.a += subStep.dt * b->m_angularVelocity;
+		b->m_sweep.c.x = std::fmaf(subStep.dt, b->m_linearVelocity.x, b->m_sweep.c.x);
+		b->m_sweep.c.y = std::fmaf(subStep.dt, b->m_linearVelocity.y, b->m_sweep.c.y);
+		b->m_sweep.a = std::fmaf(subStep.dt, b->m_angularVelocity, b->m_sweep.a);
 
 		// Compute new transform
 		b->SynchronizeTransform();

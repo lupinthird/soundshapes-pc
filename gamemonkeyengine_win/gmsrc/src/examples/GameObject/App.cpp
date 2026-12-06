@@ -40,17 +40,6 @@ bool App::Init()
   m_deltaTime = 0;
   m_lastTime = timeGetTime();
 
-  // Compile and run script
-  ScriptSys::Get()->ExecuteFile("TestGameObj.gm");
-
-//TEST REMOVE
-//  ClearScreen();
-//  SetColor(COLOR_YELLOW, COLOR_RED);
-//  SetCursor(10,10);
-//  Print("Hello");
-//  PrintAt(10,10,"Hello");
-
-
   return true;
 }
 
