@@ -128,6 +128,48 @@ private:
 	int32 m_insertionCount;
 };
 
+// PS3 ELF tree helpers (GCC 4.1.1 fsel forms; see 0x152568/0x152a70/0x15a450).
+// min(a, b) = (a - b >= 0) ? b : a and max(a, b) = (b - a >= 0) ? b : a, so a
+// NaN difference selects a; abs(a) = (0 - a >= 0) ? -a : a.
+inline float32 b2TreePpuMin(float32 a, float32 b)
+{
+	return b2PpuSel(a - b, b, a);
+}
+
+inline float32 b2TreePpuMax(float32 a, float32 b)
+{
+	return b2PpuSel(b - a, b, a);
+}
+
+inline float32 b2TreePpuAbs(float32 a)
+{
+	return b2PpuSel(0.0f - a, -a, a);
+}
+
+inline void b2TreePpuCombine(b2AABB* out, const b2AABB& a, const b2AABB& b)
+{
+	out->lowerBound.x = b2TreePpuMin(a.lowerBound.x, b.lowerBound.x);
+	out->lowerBound.y = b2TreePpuMin(a.lowerBound.y, b.lowerBound.y);
+	out->upperBound.x = b2TreePpuMax(a.upperBound.x, b.upperBound.x);
+	out->upperBound.y = b2TreePpuMax(a.upperBound.y, b.upperBound.y);
+}
+
+/// Ancestor containment in InsertLeaf/RemoveLeaf: the first three bounds are
+/// tested as "not greater" (NaN passes), the last as "<=" (NaN fails).
+inline bool b2TreePpuContains(const b2AABB& outer, const b2AABB& inner)
+{
+	return !(outer.lowerBound.x > inner.lowerBound.x) && !(outer.lowerBound.y > inner.lowerBound.y) &&
+		!(inner.upperBound.x > outer.upperBound.x) && inner.upperBound.y <= outer.upperBound.y;
+}
+
+/// |c(aabb) - center|_1 with the center delta fused as sum*0.5 - center.
+inline float32 b2TreePpuCenterNorm(const b2AABB& aabb, const b2Vec2& center)
+{
+	float32 dx = b2PpuFms(aabb.lowerBound.x + aabb.upperBound.x, 0.5f, center.x);
+	float32 dy = b2PpuFms(aabb.lowerBound.y + aabb.upperBound.y, 0.5f, center.y);
+	return b2TreePpuAbs(dx) + b2TreePpuAbs(dy);
+}
+
 inline void* b2DynamicTree::GetUserData(int32 proxyId) const
 {
 	b2Assert(0 <= proxyId && proxyId < m_nodeCapacity);
@@ -143,7 +185,8 @@ inline const b2AABB& b2DynamicTree::GetFatAABB(int32 proxyId) const
 template <typename T>
 inline void b2DynamicTree::Query(T* callback, const b2AABB& aabb) const
 {
-	const int32 k_stackSize = 128;
+	// PS3 ELF 0x32fb88/0x15a290: a shared static 1024-entry stack, unchecked.
+	const int32 k_stackSize = 1024;
 	int32 stack[k_stackSize];
 
 	int32 count = 0;
@@ -182,15 +225,21 @@ inline void b2DynamicTree::Query(T* callback, const b2AABB& aabb) const
 template <typename T>
 inline void b2DynamicTree::RayCast(T* callback, const b2RayCastInput& input) const
 {
+	// PS3 ELF 0x15a450 (inlined in b2World::RayCast): a zero-length segment
+	// returns without querying; fused separation axis and fsel bounds.
 	b2Vec2 p1 = input.p1;
 	b2Vec2 p2 = input.p2;
-	b2Vec2 r = p2 - p1;
-	b2Assert(r.LengthSquared() > 0.0f);
+	b2Vec2 d = p2 - p1;
+	if (b2PpuFma(d.x, d.x, d.y * d.y) <= 0.0f)
+	{
+		return;
+	}
+	b2Vec2 r = d;
 	r.Normalize();
 
 	// v is perpendicular to the segment.
 	b2Vec2 v = b2Cross(1.0f, r);
-	b2Vec2 abs_v = b2Abs(v);
+	b2Vec2 abs_v(b2TreePpuAbs(v.x), b2TreePpuAbs(v.y));
 
 	// Separating axis for segment (Gino, p80).
 	// |dot(v, p1 - c)| > dot(|v|, h)
@@ -200,12 +249,12 @@ inline void b2DynamicTree::RayCast(T* callback, const b2RayCastInput& input) con
 	// Build a bounding box for the segment.
 	b2AABB segmentAABB;
 	{
-		b2Vec2 t = p1 + maxFraction * (p2 - p1);
-		segmentAABB.lowerBound = b2Min(p1, t);
-		segmentAABB.upperBound = b2Max(p1, t);
+		b2Vec2 t(b2PpuFma(d.x, maxFraction, p1.x), b2PpuFma(d.y, maxFraction, p1.y));
+		segmentAABB.lowerBound.Set(b2TreePpuMin(p1.x, t.x), b2TreePpuMin(p1.y, t.y));
+		segmentAABB.upperBound.Set(b2TreePpuMax(p1.x, t.x), b2TreePpuMax(p1.y, t.y));
 	}
 
-	const int32 k_stackSize = 128;
+	const int32 k_stackSize = 1024;
 	int32 stack[k_stackSize];
 
 	int32 count = 0;
@@ -228,9 +277,14 @@ inline void b2DynamicTree::RayCast(T* callback, const b2RayCastInput& input) con
 
 		// Separating axis for segment (Gino, p80).
 		// |dot(v, p1 - c)| > dot(|v|, h)
-		b2Vec2 c = node->aabb.GetCenter();
-		b2Vec2 h = node->aabb.GetExtents();
-		float32 separation = b2Abs(b2Dot(v, p1 - c)) - b2Dot(abs_v, h);
+		const b2AABB& box = node->aabb;
+		float32 dx = b2PpuFnms(box.lowerBound.x + box.upperBound.x, 0.5f, p1.x);
+		float32 dy = b2PpuFnms(box.lowerBound.y + box.upperBound.y, 0.5f, p1.y);
+		float32 hx = (box.upperBound.x - box.lowerBound.x) * 0.5f;
+		float32 hy = (box.upperBound.y - box.lowerBound.y) * 0.5f;
+		float32 dot = b2PpuFma(v.y, dy, v.x * dx);
+		float32 extent = b2PpuFma(abs_v.x, hx, abs_v.y * hy);
+		float32 separation = b2TreePpuAbs(dot) - extent;
 		if (separation > 0.0f)
 		{
 			continue;
@@ -252,9 +306,9 @@ inline void b2DynamicTree::RayCast(T* callback, const b2RayCastInput& input) con
 
 			// Update segment bounding box.
 			{
-				b2Vec2 t = p1 + maxFraction * (p2 - p1);
-				segmentAABB.lowerBound = b2Min(p1, t);
-				segmentAABB.upperBound = b2Max(p1, t);
+				b2Vec2 t(b2PpuFma(d.x, maxFraction, p1.x), b2PpuFma(d.y, maxFraction, p1.y));
+				segmentAABB.lowerBound.Set(b2TreePpuMin(p1.x, t.x), b2TreePpuMin(p1.y, t.y));
+				segmentAABB.upperBound.Set(b2TreePpuMax(p1.x, t.x), b2TreePpuMax(p1.y, t.y));
 			}
 		}
 		else

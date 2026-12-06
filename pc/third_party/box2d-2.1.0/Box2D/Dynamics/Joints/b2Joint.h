@@ -37,6 +37,7 @@ enum b2JointType
 	e_gearJoint,
 	e_lineJoint,
     e_fixedJoint,
+	e_pinJoint = 9, // PS3 ELF factory 0x15e450
 	e_relativeJoint = 10
 };
 

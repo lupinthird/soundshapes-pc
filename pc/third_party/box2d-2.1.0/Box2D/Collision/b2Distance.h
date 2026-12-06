@@ -111,7 +111,8 @@ inline int32 b2DistanceProxy::GetSupport(const b2Vec2& d) const
 	for (int32 i = 1; i < m_count; ++i)
 	{
 		float32 value = b2Dot(m_vertices[i], d);
-		if (value > bestValue)
+		// PS3 ELF keeps the best only when bestValue >= value (NaN replaces).
+		if (!(bestValue >= value))
 		{
 			bestIndex = i;
 			bestValue = value;
@@ -128,7 +129,8 @@ inline const b2Vec2& b2DistanceProxy::GetSupportVertex(const b2Vec2& d) const
 	for (int32 i = 1; i < m_count; ++i)
 	{
 		float32 value = b2Dot(m_vertices[i], d);
-		if (value > bestValue)
+		// PS3 ELF keeps the best only when bestValue >= value (NaN replaces).
+		if (!(bestValue >= value))
 		{
 			bestIndex = i;
 			bestValue = value;

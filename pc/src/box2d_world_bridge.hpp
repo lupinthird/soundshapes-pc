@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Box2D/Box2D.h>
+#include <Box2D/Dynamics/Joints/b2PinJoint.h>
 
 #include <algorithm>
 #include <cmath>
@@ -18,9 +19,16 @@ public:
     using Point = std::pair<float, float>;
 
     struct Fixture {
+        // Exact kinds mirror the retail ShapeDef builders (ELF 0x3bc18 box,
+        // 0x3be9c polygon, 0x3bccc edges): PS3 passes their geometry to
+        // SetAsBox/Set/SetAsEdge without hulls, winding fixes or validation.
+        // Legacy fixtures are host-synthesized and keep CCW-convex checks.
+        enum class Kind { Legacy, Polygon, Edge, Box };
         Id id = 0;
+        Kind kind = Kind::Legacy;
         std::vector<Point> vertices;
         float x = 0, y = 0, radius = 0;
+        float halfWidth = 0, halfHeight = 0, angle = 0;
         float friction = 0.2f, frictionForPlayer = 0.3f, restitution = 0;
         std::uint16_t category = 1, mask = 65535;
         std::int32_t group = 0;
@@ -57,14 +65,15 @@ public:
 
     Box2DWorldBridge() : listener_(*this), world_(b2Vec2(0, 0), true) {
         world_.SetContactListener(&listener_);
-        b2BodyDef ground;
-        groundBody_ = world_.CreateBody(&ground);
     }
     Box2DWorldBridge(const Box2DWorldBridge&) = delete;
     Box2DWorldBridge& operator=(const Box2DWorldBridge&) = delete;
 
+    const std::string& lastRejection() const { return lastRejection_; }
+
     bool sync(const std::vector<Body>& bodies, const std::vector<Joint>& joints) {
         if (syncing_) return false;
+        lastRejection_.clear();
         struct SyncGuard {
             bool& syncing;
             explicit SyncGuard(bool& value) : syncing(value) { syncing = true; }
@@ -80,10 +89,18 @@ public:
                 body.mass < 0 || body.inertia < 0 ||
                 (body.inertia > 0 && body.inertia <= body.mass *
                     (body.centerX * body.centerX + body.centerY * body.centerY)) ||
-                !wantedBodies.emplace(body.id, &body).second) return false;
+                !wantedBodies.emplace(body.id, &body).second) {
+                lastRejection_ = "body " + std::to_string(body.id) + " has invalid mass/state or a duplicate id";
+                return false;
+            }
             std::unordered_set<Id> fixtures;
             for (const auto& fixture : body.fixtures)
-                if (!fixture.id || !fixtures.insert(fixture.id).second || !valid(fixture)) return false;
+                if (!fixture.id || !fixtures.insert(fixture.id).second || !valid(fixture)) {
+                    lastRejection_ = "body " + std::to_string(body.id) + " fixture " +
+                        std::to_string(fixture.id) + " is invalid (" + std::to_string(fixture.vertices.size()) +
+                        " vertices, radius " + std::to_string(fixture.radius) + ")";
+                    return false;
+                }
         }
         for (const auto& joint : joints) {
             const float values[] = {joint.ax, joint.ay, joint.bx, joint.by, joint.reference,
@@ -99,7 +116,10 @@ public:
                  joint.type != Joint::Type::Pin && joint.type != Joint::Type::Relative) ||
                 (joint.type == Joint::Type::Revolute && joint.lower > joint.upper) ||
                 (joint.type == Joint::Type::Distance && joint.length < 0) ||
-                joint.maxMotorTorque < 0) return false;
+                joint.maxMotorTorque < 0) {
+                lastRejection_ = "joint " + std::to_string(joint.id) + " is invalid";
+                return false;
+            }
         }
         std::unordered_set<Id> replaced;
         for (const auto& [id, record] : bodies_) {
@@ -216,18 +236,22 @@ public:
             auto existing = joints_.find(spec.id);
             if (existing != joints_.end()) {
                 existing->second.joint->SetCollideConnected(spec.collideConnected);
-                if (spec.type == Joint::Type::Revolute || spec.type == Joint::Type::Pin) {
-                    auto* revolute = static_cast<b2RevoluteJoint*>(existing->second.joint);
+                const auto updateAngular = [&](auto* joint) {
                     const Joint& previous = existing->second.spec;
-                    if (previous.limit != spec.limit) revolute->EnableLimit(spec.limit);
+                    if (previous.limit != spec.limit) joint->EnableLimit(spec.limit);
                     if (spec.limit &&
                         (previous.lower != spec.lower || previous.upper != spec.upper))
-                        revolute->SetLimits(spec.lower, spec.upper);
-                    if (previous.motor != spec.motor) revolute->EnableMotor(spec.motor);
+                        joint->SetLimits(spec.lower, spec.upper);
+                    if (previous.motor != spec.motor) joint->EnableMotor(spec.motor);
                     if (previous.motorSpeed != spec.motorSpeed)
-                        revolute->SetMotorSpeed(spec.motorSpeed);
+                        joint->SetMotorSpeed(spec.motorSpeed);
                     if (previous.maxMotorTorque != spec.maxMotorTorque)
-                        revolute->SetMaxMotorTorque(spec.maxMotorTorque);
+                        joint->SetMaxMotorTorque(spec.maxMotorTorque);
+                };
+                if (spec.type == Joint::Type::Revolute) {
+                    updateAngular(static_cast<b2RevoluteJoint*>(existing->second.joint));
+                } else if (spec.type == Joint::Type::Pin) {
+                    updateAngular(static_cast<b2PinJoint*>(existing->second.joint));
                 } else if (spec.type == Joint::Type::Relative) {
                     static_cast<b2RelativeJoint*>(existing->second.joint)->SetRelativeVelocity(
                         b2Vec2(spec.relativeVx, spec.relativeVy));
@@ -257,10 +281,30 @@ public:
                 auto* relative = static_cast<b2RelativeJoint*>(world_.CreateJoint(&def));
                 relative->SetRelativeVelocity(b2Vec2(spec.relativeVx, spec.relativeVy));
                 created = relative;
+            } else if (spec.type == Joint::Type::Pin) {
+                // PS3 ELF 0x15e450 type 9: a custom single-body joint pinned to the
+                // pose captured at creation, not a revolute joint to a ground body.
+                b2Body* body = bodies_.at(spec.a).body;
+                b2PinJointDef def;
+                def.body1 = body;
+                def.body2 = body;
+                def.localAnchor.Set(spec.ax, spec.ay);
+                // The retail def's reference is 0 at setup; offset it so a joint
+                // recreated after rotation still measures from the setup angle.
+                def.referenceAngle = body->GetAngle() + spec.reference;
+                def.enableLimit = spec.limit;
+                def.lowerAngle = spec.lower;
+                def.upperAngle = spec.upper;
+                def.enableMotor = spec.motor;
+                def.motorSpeed = spec.motorSpeed;
+                def.maxMotorTorque = spec.maxMotorTorque;
+                def.collideConnected = spec.collideConnected;
+                def.needsHighAccuracy = spec.highAccuracy;
+                created = world_.CreateJoint(&def);
             } else {
                 b2RevoluteJointDef def;
                 def.body1 = bodies_.at(spec.a).body;
-                def.body2 = spec.type == Joint::Type::Pin ? groundBody_ : bodies_.at(spec.b).body;
+                def.body2 = bodies_.at(spec.b).body;
                 def.localAnchor1.Set(spec.ax, spec.ay);
                 def.localAnchor2.Set(spec.bx, spec.by);
                 def.referenceAngle = spec.reference;
@@ -309,10 +353,13 @@ public:
             explicit MutationGuard(bool& value) : active(value) { active = true; }
             ~MutationGuard() { active = false; }
         } guard(syncing_);
+        // Destroy attached joints first: b2World::DestroyBody would free a
+        // single-body pin joint while still walking its second edge.
         for (auto joint = joints_.begin(); joint != joints_.end();) {
-            if (joint->second.spec.a == id || joint->second.spec.b == id)
+            if (joint->second.spec.a == id || joint->second.spec.b == id) {
+                world_.DestroyJoint(joint->second.joint);
                 joint = joints_.erase(joint);
-            else ++joint;
+            } else ++joint;
         }
         world_.DestroyBody(it->second.body);
         for (const auto& [fixtureId, fixture] : it->second.fixtures)
@@ -328,6 +375,7 @@ public:
     const Contact* endingContact() const { return endingContact_; }
     const std::map<std::pair<Id, Id>, EntityPair>& entityPairs() const { return entityPairs_; }
     void setFrame(std::uint32_t frame) { frame_ = frame; }
+    std::uint32_t frame() const { return frame_; }
     void setContactListener(b2ContactListener* listener) { listener_.forward = listener; }
     void clearUserData() {
         setContactListener(nullptr);
@@ -340,6 +388,7 @@ public:
 
 private:
     bool syncing_ = false;
+    std::string lastRejection_;
     struct FixtureRecord { b2Fixture* fixture; Fixture spec; };
     struct BodyRecord {
         b2Body* body = nullptr;
@@ -400,10 +449,18 @@ private:
         if (!std::isfinite(fixture.friction) || fixture.friction < 0 ||
             !std::isfinite(fixture.frictionForPlayer) || fixture.frictionForPlayer < 0 ||
             !std::isfinite(fixture.restitution) || fixture.restitution < 0) return false;
+        if (fixture.kind == Fixture::Kind::Box)
+            return std::isfinite(fixture.halfWidth) && std::isfinite(fixture.halfHeight) &&
+                std::isfinite(fixture.angle) && std::isfinite(fixture.x) && std::isfinite(fixture.y);
         if (fixture.vertices.empty()) return std::isfinite(fixture.radius) && fixture.radius > 0 &&
             std::isfinite(fixture.x) && std::isfinite(fixture.y);
         const auto& points = fixture.vertices;
-        if (points.size() < 2 || points.size() > b2_maxPolygonVertices) return false;
+        if (fixture.kind != Fixture::Kind::Legacy)
+            return (fixture.kind == Fixture::Kind::Edge ? points.size() == 2 : !points.empty()) &&
+                std::all_of(points.begin(), points.end(), [](const Point& point) {
+                    return std::isfinite(point.first) && std::isfinite(point.second);
+                });
+        if (points.size() < 2) return false;
         float winding = 0;
         for (size_t i = 0; i < points.size(); ++i) {
             const auto& a = points[i];
@@ -421,7 +478,9 @@ private:
         return points.size() == 2 || winding > 0;
     }
     static bool sameGeometry(const Fixture& a, const Fixture& b) {
-        return a.vertices == b.vertices && a.x == b.x && a.y == b.y && a.radius == b.radius;
+        return a.kind == b.kind && a.vertices == b.vertices && a.x == b.x && a.y == b.y &&
+            a.radius == b.radius && a.halfWidth == b.halfWidth && a.halfHeight == b.halfHeight &&
+            a.angle == b.angle;
     }
     static bool sameJoint(const Joint& a, const Joint& b) {
         return a.type == b.type && a.a == b.a && a.b == b.b && a.ax == b.ax && a.ay == b.ay &&
@@ -438,6 +497,14 @@ private:
         def.filter.categoryBits = fixture.category;
         def.filter.maskBits = fixture.mask;
         def.filter.groupIndex = fixture.group;
+        if (fixture.kind == Fixture::Kind::Box) {
+            b2PolygonShape box;
+            box.SetAsBox(fixture.halfWidth, fixture.halfHeight, b2Vec2(fixture.x, fixture.y), fixture.angle);
+            def.shape = &box;
+            b2Fixture* created = body->CreateFixture(&def);
+            created->SetRestitutionDisabled(fixture.disableRestitution);
+            return created;
+        }
         if (fixture.vertices.empty()) {
             b2CircleShape circle;
             circle.m_p.Set(fixture.x, fixture.y);
@@ -450,7 +517,9 @@ private:
         std::vector<b2Vec2> vertices;
         for (const auto& [x, y] : fixture.vertices) vertices.emplace_back(x, y);
         b2PolygonShape polygon;
-        if (vertices.size() == 2) polygon.SetAsEdge(vertices[0], vertices[1]);
+        if (fixture.kind == Fixture::Kind::Edge ||
+            (fixture.kind == Fixture::Kind::Legacy && vertices.size() == 2))
+            polygon.SetAsEdge(vertices[0], vertices[1]);
         else polygon.Set(vertices.data(), (int32)vertices.size());
         def.shape = &polygon;
         b2Fixture* created = body->CreateFixture(&def);
@@ -460,7 +529,6 @@ private:
 
     ContactListener listener_;
     b2World world_;
-    b2Body* groundBody_ = nullptr;
     std::unordered_map<Id, BodyRecord> bodies_;
     std::unordered_map<Id, JointRecord> joints_;
     std::unordered_map<b2Fixture*, FixtureIdentity> fixtureIdentities_;

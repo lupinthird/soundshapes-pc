@@ -91,7 +91,7 @@ struct b2Simplex
 		{
 			float32 metric1 = cache->metric;
 			float32 metric2 = GetMetric();
-			if (metric2 < 0.5f * metric1 || 2.0f * metric1 < metric2 || metric2 < B2_FLT_EPSILON)
+			if (metric2 < 0.5f * metric1 || 2.0f * metric1 < metric2 || !(metric2 >= B2_FLT_EPSILON))
 			{
 				// Reset the simplex.
 				m_count = 0;
@@ -135,8 +135,10 @@ struct b2Simplex
 		case 2:
 			{
 				b2Vec2 e12 = m_v2.w - m_v1.w;
-				float32 sgn = b2Cross(e12, -m_v1.w);
-				if (sgn > 0.0f)
+				// PS3 ELF: b2Cross(e12, -w1) with unfused negated products,
+				// and a NaN sign taking the left-hand direction.
+				float32 sgn = -b2PpuRound(e12.x * m_v1.w.y) - -b2PpuRound(e12.y * m_v1.w.x);
+				if (!(sgn <= 0.0f))
 				{
 					// Origin is left of e12.
 					return b2Cross(1.0f, e12);
@@ -191,12 +193,16 @@ struct b2Simplex
 			break;
 
 		case 2:
-			*pA = m_v1.a * m_v1.wA + m_v2.a * m_v2.wA;
-			*pB = m_v1.a * m_v1.wB + m_v2.a * m_v2.wB;
+			// PS3 ELF contraction order (note the reversed fusion for pB).
+			pA->Set(std::fmaf(m_v1.a, m_v1.wA.x, b2PpuRound(m_v2.a * m_v2.wA.x)),
+				std::fmaf(m_v1.a, m_v1.wA.y, b2PpuRound(m_v2.a * m_v2.wA.y)));
+			pB->Set(std::fmaf(m_v2.a, m_v2.wB.x, b2PpuRound(m_v1.a * m_v1.wB.x)),
+				std::fmaf(m_v2.a, m_v2.wB.y, b2PpuRound(m_v1.a * m_v1.wB.y)));
 			break;
 
 		case 3:
-			*pA = m_v1.a * m_v1.wA + m_v2.a * m_v2.wA + m_v3.a * m_v3.wA;
+			pA->Set(std::fmaf(m_v3.a, m_v3.wA.x, std::fmaf(m_v1.a, m_v1.wA.x, b2PpuRound(m_v2.a * m_v2.wA.x))),
+				std::fmaf(m_v3.a, m_v3.wA.y, std::fmaf(m_v1.a, m_v1.wA.y, b2PpuRound(m_v2.a * m_v2.wA.y))));
 			*pB = *pA;
 			break;
 
@@ -268,7 +274,8 @@ void b2Simplex::Solve2()
 
 	// w1 region
 	float32 d12_2 = -b2Dot(w1, e12);
-	if (d12_2 <= 0.0f)
+	// PS3 ELF 0x1517e8/0x151808 branch on >, so NaN regions clamp.
+	if (!(d12_2 > 0.0f))
 	{
 		// a2 <= 0, so we clamp it to 0
 		m_v1.a = 1.0f;
@@ -278,7 +285,7 @@ void b2Simplex::Solve2()
 
 	// w2 region
 	float32 d12_1 = b2Dot(w2, e12);
-	if (d12_1 <= 0.0f)
+	if (!(d12_1 > 0.0f))
 	{
 		// a1 <= 0, so we clamp it to 0
 		m_v2.a = 1.0f;
@@ -343,7 +350,8 @@ void b2Simplex::Solve3()
 	float32 d123_3 = n123 * b2Cross(w1, w2);
 
 	// w1 region
-	if (d12_2 <= 0.0f && d13_2 <= 0.0f)
+	// PS3 ELF 0x151508-0x1516d4 region tests, including NaN outcomes.
+	if (!(d12_2 > 0.0f) && !(d13_2 > 0.0f))
 	{
 		m_v1.a = 1.0f;
 		m_count = 1;
@@ -351,7 +359,7 @@ void b2Simplex::Solve3()
 	}
 
 	// e12
-	if (d12_1 > 0.0f && d12_2 > 0.0f && d123_3 <= 0.0f)
+	if (!(d12_1 <= 0.0f) && !(d12_2 <= 0.0f) && !(d123_3 > 0.0f))
 	{
 		float32 inv_d12 = 1.0f / (d12_1 + d12_2);
 		m_v1.a = d12_1 * inv_d12;
@@ -361,7 +369,7 @@ void b2Simplex::Solve3()
 	}
 
 	// e13
-	if (d13_1 > 0.0f && d13_2 > 0.0f && d123_2 <= 0.0f)
+	if (!(d13_1 <= 0.0f) && d13_2 > 0.0f && !(d123_2 > 0.0f))
 	{
 		float32 inv_d13 = 1.0f / (d13_1 + d13_2);
 		m_v1.a = d13_1 * inv_d13;
@@ -372,7 +380,7 @@ void b2Simplex::Solve3()
 	}
 
 	// w2 region
-	if (d12_1 <= 0.0f && d23_2 <= 0.0f)
+	if (!(d12_1 > 0.0f) && !(d23_2 > 0.0f))
 	{
 		m_v2.a = 1.0f;
 		m_count = 1;
@@ -381,7 +389,7 @@ void b2Simplex::Solve3()
 	}
 
 	// w3 region
-	if (d13_1 <= 0.0f && d23_1 <= 0.0f)
+	if (!(d13_1 > 0.0f) && !(d23_1 > 0.0f))
 	{
 		m_v3.a = 1.0f;
 		m_count = 1;
@@ -390,7 +398,7 @@ void b2Simplex::Solve3()
 	}
 
 	// e23
-	if (d23_1 > 0.0f && d23_2 > 0.0f && d123_1 <= 0.0f)
+	if (!(d23_1 <= 0.0f) && !(d23_2 <= 0.0f) && !(d123_1 > 0.0f))
 	{
 		float32 inv_d23 = 1.0f / (d23_1 + d23_2);
 		m_v2.a = d23_1 * inv_d23;
@@ -500,7 +508,7 @@ void b2Distance(b2DistanceOutput* output,
 
 		// Compute a tentative new simplex vertex using support points.
 		b2SimplexVertex* vertex = vertices + simplex.m_count;
-		vertex->indexA = proxyA->GetSupport(b2MulT(transformA.R, -d));
+		vertex->indexA = proxyA->GetSupport(b2PpuMulTNeg(transformA.R, d));
 		vertex->wA = b2Mul(transformA, proxyA->GetVertex(vertex->indexA));
 		b2Vec2 wBLocal;
 		vertex->indexB = proxyB->GetSupport(b2MulT(transformB.R, d));
@@ -548,7 +556,7 @@ void b2Distance(b2DistanceOutput* output,
 		float32 rA = proxyA->m_radius;
 		float32 rB = proxyB->m_radius;
 
-		if (output->distance > rA + rB && output->distance > B2_FLT_EPSILON)
+		if (!(output->distance <= rA + rB) && !(output->distance <= B2_FLT_EPSILON))
 		{
 			// Shapes are still no overlapped.
 			// Move the witness points to the outer surface.

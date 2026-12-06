@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cfloat>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 
 /// This function is used to ensure that a floating point number is
@@ -59,6 +61,169 @@ inline float32 b2InvSqrt(float32 x)
 
 #define	b2Sqrt(x)	sqrtf(x)
 #define	b2Atan2(y, x)	atan2f(y, x)
+
+/// PPU single-precision fused multiply-add (fmadds a*c+b) as executed by
+/// RPCS3 with accurate DFMA: a double fma rounded to single.
+inline float32 b2PpuFma(float32 a, float32 c, float32 b)
+{
+	return static_cast<float32>(std::fma(static_cast<double>(a), static_cast<double>(c), static_cast<double>(b)));
+}
+
+/// Rounds to single precision and blocks FMA contraction through this value.
+/// GCC 4.1 for the PPU leaves sums of negated products unfused, e.g.
+/// b2MulT(R, -v) and b2Cross(e, -w); ports of those sites use this barrier.
+inline float32 b2PpuRound(float32 x)
+{
+#if defined(__GNUC__) && (defined(__x86_64__) || (defined(__i386__) && defined(__SSE_MATH__)))
+	__asm__("" : "+x"(x));
+#elif defined(__GNUC__) && defined(__aarch64__)
+	__asm__("" : "+w"(x));
+#else
+	volatile float32 v = x;
+	x = v;
+#endif
+	return x;
+}
+
+/// PPU fsel: (a >= 0) ? ge : lt, selecting lt when a is NaN.
+inline float32 b2PpuSel(float32 a, float32 ge, float32 lt)
+{
+	return a >= 0.0f ? ge : lt;
+}
+
+/// PPU fmsubs: a*c - b with a single rounding.
+inline float32 b2PpuFms(float32 a, float32 c, float32 b)
+{
+	return std::fmaf(a, c, -b);
+}
+
+/// PPU fnmsubs: -(a*c - b), i.e. b - a*c with an exact zero becoming -0.
+inline float32 b2PpuFnms(float32 a, float32 c, float32 b)
+{
+	return -std::fmaf(a, c, -b);
+}
+
+/// PPU fnmadds: -(a*c + b).
+inline float32 b2PpuFnma(float32 a, float32 c, float32 b)
+{
+	return -std::fmaf(a, c, b);
+}
+
+/// b2Clamp(a, lo, hi) as compiled for the PPU: fsel on a - hi, then on m - lo.
+/// A NaN input yields lo.
+inline float32 b2PpuClamp(float32 a, float32 lo, float32 hi)
+{
+	float32 m = static_cast<double>(a) - hi >= 0.0 ? hi : a;
+	return static_cast<double>(m) - lo >= 0.0 ? m : lo;
+}
+
+/// b2Clamp(a, 0, 1) as compiled for the PPU (two fsels): NaN gives 0.
+inline float32 b2PpuClamp01(float32 a)
+{
+	float32 m = b2PpuSel(a - 1.0f, 1.0f, a);
+	return b2PpuSel(m, m, 0.0f);
+}
+
+/// Cell PPU frsqrte estimate (RPCS3 ppu_frsqrte_lut) for positive normals.
+inline double b2PpuRsqrte(double b)
+{
+	static const uint32_t mantissas[16] =
+	{
+		0x000f1000u, 0x000d8000u, 0x000c0000u, 0x000a8000u,
+		0x00098000u, 0x00088000u, 0x00080000u, 0x00070000u,
+		0x00060000u, 0x0004c000u, 0x0003c000u, 0x00030000u,
+		0x00020000u, 0x00018000u, 0x00010000u, 0x00008000u,
+	};
+	uint64_t bits;
+	std::memcpy(&bits, &b, sizeof bits);
+	const uint64_t i = bits >> 49;
+	const uint64_t expv = (i >> 3) & 0x7ff;
+	if ((i >> 14) != 0 || expv == 0 || expv == 0x7ff)
+	{
+		return 1.0 / std::sqrt(b);
+	}
+	const uint32_t exp = static_cast<uint32_t>(0x3fe00000ull - (((expv + 0x1c01) >> 1) << 20));
+	const uint64_t out = static_cast<uint64_t>(mantissas[8 ^ (i & 0xf)] | exp) << 32;
+	double result;
+	std::memcpy(&result, &out, sizeof result);
+	return result;
+}
+
+/// GCC 4.1.1 PPU fast-math 1/sqrt(x): frsqrte then three Newton steps
+/// y += (1 - x*y*y) * (0.5*y), each fused and rounded to single.
+inline float32 b2PpuRsqrt(float32 x)
+{
+	double y = b2PpuRsqrte(x);
+	for (int32 step = 0; step < 3; ++step)
+	{
+		const float32 t = static_cast<float32>(static_cast<double>(x) * y);
+		const float32 h = static_cast<float32>(y * 0.5);
+		const float32 e = static_cast<float32>(-std::fma(static_cast<double>(t), y, -1.0));
+		y = static_cast<float32>(std::fma(static_cast<double>(e), static_cast<double>(h), y));
+	}
+	return static_cast<float32>(y);
+}
+
+/// PS3 libm _Sinx (ELF 0x1dd1ac), behind every Box2D cosf/sinf: quadrant
+/// offset 0 is sinf, 1 is cosf. Arguments beyond +/-40.7 are first reduced
+/// with fmodf by the single-precision 2*pi; Cody-Waite pi/2 reduction and
+/// the minimax polynomials then use fused PPU multiply-adds.
+inline float32 b2PpuSinCos(float32 x, uint32_t qoff)
+{
+	auto bitsToFloat = [](uint32_t bits)
+	{
+		float32 value;
+		std::memcpy(&value, &bits, sizeof value);
+		return value;
+	};
+	uint32_t bits;
+	std::memcpy(&bits, &x, sizeof bits);
+	const uint32_t magnitude = bits & 0x7fffffffu;
+	if (magnitude >= 0x7f800000u)
+	{
+		return magnitude == 0x7f800000u ? bitsToFloat(0x7fc00000u) : x;
+	}
+	if (magnitude == 0)
+	{
+		return qoff != 0 ? 1.0f : x;
+	}
+	if (static_cast<double>(x) < -40.7 || static_cast<double>(x) > 40.7)
+	{
+		x = std::fmod(x, bitsToFloat(0x40c90fdbu));
+	}
+	const float32 g = x * bitsToFloat(0x3f22f983u);
+	const int32 quadrant = static_cast<int32>(g > 0.0f ? g + 0.5f : g - 0.5f);
+	const uint32_t q = (static_cast<uint32_t>(quadrant) & 3u) + qoff;
+	const float32 n = static_cast<float32>(quadrant);
+	float32 r = b2PpuFma(n, bitsToFloat(0xbfc90fdau), x);
+	r = b2PpuFma(n, bitsToFloat(0xb3a22169u), r);
+	const float32 epsilon = bitsToFloat(0x39800000u);
+	if (-epsilon < r && r < epsilon)
+	{
+		if (q & 1u)
+		{
+			r = 1.0f;
+		}
+	}
+	else
+	{
+		const float32 w = r * r;
+		if (q & 1u)
+		{
+			float32 p = b2PpuFma(w, bitsToFloat(0xbab24993u), bitsToFloat(0x3d2aa036u));
+			p = b2PpuFma(w, p, -bitsToFloat(0x3effffdfu));
+			r = b2PpuFma(w, p, 1.0f);
+		}
+		else
+		{
+			const float32 t = r * w;
+			float32 p = b2PpuFma(w, bitsToFloat(0xb94c8c6eu), bitsToFloat(0x3c088342u));
+			p = b2PpuFma(w, p, -bitsToFloat(0x3e2aaaa1u));
+			r = b2PpuFma(t, p, r);
+		}
+	}
+	return (q & 2u) ? -r : r;
+}
 
 inline float32 b2Abs(float32 a)
 {
@@ -127,14 +292,18 @@ struct b2Vec2
 	}
 
 	/// Convert this vector into a unit vector. Returns the length.
+	/// PS3: GCC 4.1.1 fast-math emits fsqrts for the epsilon test but scales
+	/// by frsqrte refined with three fused Newton steps (ELF 0x154150 and
+	/// all 21 other Box2D sites), not by 1/length.
 	float32 Normalize()
 	{
-		float32 length = Length();
+		float32 lengthSquared = b2PpuFma(x, x, y * y);
+		float32 length = std::sqrt(lengthSquared);
 		if (length < B2_FLT_EPSILON)
 		{
 			return 0.0f;
 		}
-		float32 invLength = 1.0f / length;
+		float32 invLength = b2PpuRsqrt(lengthSquared);
 		x *= invLength;
 		y *= invLength;
 
@@ -214,7 +383,7 @@ struct b2Mat22
 	explicit b2Mat22(float32 angle)
 	{
 		// TODO_ERIN compute sin+cos together.
-		float32 c = cosf(angle), s = sinf(angle);
+		float32 c = b2PpuSinCos(angle, 1), s = b2PpuSinCos(angle, 0);
 		col1.x = c; col2.x = -s;
 		col1.y = s; col2.y = c;
 	}
@@ -230,7 +399,7 @@ struct b2Mat22
 	/// an orthonormal rotation matrix.
 	void Set(float32 angle)
 	{
-		float32 c = cosf(angle), s = sinf(angle);
+		float32 c = b2PpuSinCos(angle, 1), s = b2PpuSinCos(angle, 0);
 		col1.x = c; col2.x = -s;
 		col1.y = s; col2.y = c;
 	}
@@ -422,6 +591,14 @@ inline b2Vec2 b2MulT(const b2Mat22& A, const b2Vec2& v)
 	return b2Vec2(b2Dot(v, A.col1), b2Dot(v, A.col2));
 }
 
+/// b2MulT(A, -v) as compiled for the PPU: the negated products are rounded
+/// and summed without fusion (ELF b2Distance, b2SeparationFunction::Evaluate).
+inline b2Vec2 b2PpuMulTNeg(const b2Mat22& A, const b2Vec2& v)
+{
+	return b2Vec2(b2PpuRound(-v.x * A.col1.x) + b2PpuRound(-v.y * A.col1.y),
+		b2PpuRound(-v.x * A.col2.x) + b2PpuRound(-v.y * A.col2.y));
+}
+
 /// Add two vectors component-wise.
 inline b2Vec2 operator + (const b2Vec2& a, const b2Vec2& b)
 {
@@ -604,14 +781,21 @@ inline void b2Sweep::GetTransform(b2Transform* xf, float32 alpha) const
 	xf->position -= b2Mul(xf->R, localCenter);
 }
 
+// PS3 ELF 0x330380 / 0x1593f8: NaN-inclusive guards, c0 = fma(1-alpha, c0, round(alpha*c)).
 inline void b2Sweep::Advance(float32 t)
 {
-	if (t0 < t && 1.0f - t0 > B2_FLT_EPSILON)
+	if (!(t0 >= t))
 	{
-		float32 alpha = (t - t0) / (1.0f - t0);
-		c0 = (1.0f - alpha) * c0 + alpha * c;
-		a0 = (1.0f - alpha) * a0 + alpha * a;
-		t0 = t;
+		float32 span = 1.0f - t0;
+		if (!(span <= B2_FLT_EPSILON))
+		{
+			float32 alpha = (t - t0) / span;
+			float32 beta = 1.0f - alpha;
+			c0.x = b2PpuFma(beta, c0.x, b2PpuRound(alpha * c.x));
+			c0.y = b2PpuFma(beta, c0.y, b2PpuRound(alpha * c.y));
+			a0 = b2PpuFma(beta, a0, b2PpuRound(alpha * a));
+			t0 = t;
+		}
 	}
 }
 

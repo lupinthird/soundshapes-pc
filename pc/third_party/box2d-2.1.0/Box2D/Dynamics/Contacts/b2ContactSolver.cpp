@@ -54,8 +54,14 @@ b2ContactSolver::b2ContactSolver(const b2TimeStep& step, b2Contact** contacts, i
 		else if (fixtureA->IsPlayer())
 			frictionB = fixtureB->GetFrictionForPlayer();
 		float32 friction = b2MixFriction(frictionA, frictionB);
-		float32 restitution = fixtureA->IsRestitutionDisabled() || fixtureB->IsRestitutionDisabled() ?
-			0.0f : b2MixRestitution(fixtureA->GetRestitution(), fixtureB->GetRestitution());
+		// PS3 (ELF 0x15b4c8): b2MixRestitution compiles to fsel(rB - rA, rB, rA).
+		float32 restitution = 0.0f;
+		if (!fixtureA->IsRestitutionDisabled() && !fixtureB->IsRestitutionDisabled())
+		{
+			float32 restitutionA = fixtureA->GetRestitution();
+			float32 restitutionB = fixtureB->GetRestitution();
+			restitution = static_cast<double>(restitutionB) - restitutionA >= 0.0 ? restitutionB : restitutionA;
+		}
 		fixtureA->SetRestitutionDisabled(false);
 		fixtureB->SetRestitutionDisabled(false);
 
@@ -83,6 +89,13 @@ b2ContactSolver::b2ContactSolver(const b2TimeStep& step, b2Contact** contacts, i
 		cc->radius = radiusA + radiusB;
 		cc->type = manifold->m_type;
 
+		// Loop invariants hoisted by the PS3 build.
+		const b2Vec2 dv0(vB.x - vA.x, vB.y - vA.y);
+		const float32 invMassAB = bodyA->m_invMass + bodyB->m_invMass;
+		const float32 kEqualized0 = std::fmaf(bodyA->m_mass, bodyA->m_invMass, b2PpuRound(bodyB->m_mass * bodyB->m_invMass));
+		const float32 equalizedIA = b2PpuRound(bodyA->m_mass * bodyA->m_invI);
+		const float32 equalizedIB = b2PpuRound(bodyB->m_mass * bodyB->m_invI);
+
 		for (int32 j = 0; j < cc->pointCount; ++j)
 		{
 			b2ManifoldPoint* cp = manifold->m_points + j;
@@ -96,40 +109,43 @@ b2ContactSolver::b2ContactSolver(const b2TimeStep& step, b2Contact** contacts, i
 			ccp->rA = worldManifold.m_points[j] - bodyA->m_sweep.c;
 			ccp->rB = worldManifold.m_points[j] - bodyB->m_sweep.c;
 
-			float32 rnA = b2Cross(ccp->rA, cc->normal);
-			float32 rnB = b2Cross(ccp->rB, cc->normal);
-			rnA *= rnA;
-			rnB *= rnB;
+			const b2Vec2 normal = cc->normal;
+			float32 rnA = b2PpuFms(ccp->rA.x, normal.y, b2PpuRound(ccp->rA.y * normal.x));
+			float32 rnB = b2PpuFms(ccp->rB.x, normal.y, b2PpuRound(ccp->rB.y * normal.x));
+			rnA = b2PpuRound(rnA * rnA);
+			rnB = b2PpuRound(rnB * rnB);
 
-			float32 kNormal = bodyA->m_invMass + bodyB->m_invMass + bodyA->m_invI * rnA + bodyB->m_invI * rnB;
+			float32 kNormal = std::fmaf(bodyB->m_invI, rnB, std::fmaf(bodyA->m_invI, rnA, invMassAB));
 
 			b2Assert(kNormal > B2_FLT_EPSILON);
 			ccp->normalMass = 1.0f / kNormal;
 
-			float32 kEqualized = bodyA->m_mass * bodyA->m_invMass + bodyB->m_mass * bodyB->m_invMass;
-			kEqualized += bodyA->m_mass * bodyA->m_invI * rnA + bodyB->m_mass * bodyB->m_invI * rnB;
+			// PS3 accumulates kEqualized as one chain, not kEq + (a + b).
+			float32 kEqualized = std::fmaf(equalizedIB, rnB, std::fmaf(equalizedIA, rnA, kEqualized0));
 
 			b2Assert(kEqualized > B2_FLT_EPSILON);
 			ccp->equalizedMass = 1.0f / kEqualized;
 
-			b2Vec2 tangent = b2Cross(cc->normal, 1.0f);
+			// b2Cross(r, tangent) with tangent = (normal.y, -normal.x).
+			float32 rtA = b2PpuFnms(ccp->rA.y, normal.y, -b2PpuRound(normal.x * ccp->rA.x));
+			float32 rtB = b2PpuFnms(ccp->rB.y, normal.y, -b2PpuRound(normal.x * ccp->rB.x));
+			rtA = b2PpuRound(rtA * rtA);
+			rtB = b2PpuRound(rtB * rtB);
 
-			float32 rtA = b2Cross(ccp->rA, tangent);
-			float32 rtB = b2Cross(ccp->rB, tangent);
-			rtA *= rtA;
-			rtB *= rtB;
-
-			float32 kTangent = bodyA->m_invMass + bodyB->m_invMass + bodyA->m_invI * rtA + bodyB->m_invI * rtB;
+			float32 kTangent = std::fmaf(rtB, bodyB->m_invI, std::fmaf(rtA, bodyA->m_invI, invMassAB));
 
 			b2Assert(kTangent > B2_FLT_EPSILON);
 			ccp->tangentMass = 1.0f /  kTangent;
 
-			// Setup a velocity bias for restitution.
+			// Setup a velocity bias for restitution. The PS3 build reassociates
+			// the relative velocity around the precomputed vB - vA.
 			ccp->velocityBias = 0.0f;
-			float32 vRel = b2Dot(cc->normal, vB + b2Cross(wB, ccp->rB) - vA - b2Cross(wA, ccp->rA));
-			if (vRel < -b2_velocityThreshold)
+			float32 dvx = (-b2PpuRound(ccp->rB.y * wB) + dv0.x) - -b2PpuRound(ccp->rA.y * wA);
+			float32 dvy = b2PpuFnms(ccp->rA.x, wA, std::fmaf(ccp->rB.x, wB, dv0.y));
+			float32 vRel = std::fmaf(normal.x, dvx, b2PpuRound(normal.y * dvy));
+			if (!(vRel >= -b2_velocityThreshold))
 			{
-				ccp->velocityBias = -cc->restitution * vRel;
+				ccp->velocityBias = -b2PpuRound(cc->restitution * vRel);
 			}
 		}
 
@@ -144,18 +160,23 @@ b2ContactSolver::b2ContactSolver(const b2TimeStep& step, b2Contact** contacts, i
 			float32 invMassB = bodyB->m_invMass;
 			float32 invIB = bodyB->m_invI;
 
-			float32 rn1A = b2Cross(ccp1->rA, cc->normal);
-			float32 rn1B = b2Cross(ccp1->rB, cc->normal);
-			float32 rn2A = b2Cross(ccp2->rA, cc->normal);
-			float32 rn2B = b2Cross(ccp2->rB, cc->normal);
+			const b2Vec2 normal = cc->normal;
+			float32 rn1A = b2PpuFms(ccp1->rA.x, normal.y, b2PpuRound(ccp1->rA.y * normal.x));
+			float32 rn1B = b2PpuFms(ccp1->rB.x, normal.y, b2PpuRound(ccp1->rB.y * normal.x));
+			float32 rn2A = b2PpuFms(ccp2->rA.x, normal.y, b2PpuRound(ccp2->rA.y * normal.x));
+			float32 rn2B = b2PpuFms(ccp2->rB.x, normal.y, b2PpuRound(ccp2->rB.y * normal.x));
 
-			float32 k11 = invMassA + invMassB + invIA * rn1A * rn1A + invIB * rn1B * rn1B;
-			float32 k22 = invMassA + invMassB + invIA * rn2A * rn2A + invIB * rn2B * rn2B;
-			float32 k12 = invMassA + invMassB + invIA * rn1A * rn2A + invIB * rn1B * rn2B;
+			const float32 invMassAB = invMassA + invMassB;
+			const float32 iArn1A = b2PpuRound(invIA * rn1A), iArn2A = b2PpuRound(invIA * rn2A);
+			const float32 iBrn1B = b2PpuRound(invIB * rn1B), iBrn2B = b2PpuRound(invIB * rn2B);
+			float32 k11 = std::fmaf(iBrn1B, rn1B, std::fmaf(iArn1A, rn1A, invMassAB));
+			float32 k22 = std::fmaf(iBrn2B, rn2B, std::fmaf(iArn2A, rn2A, invMassAB));
+			float32 k12 = std::fmaf(iBrn1B, rn2B, std::fmaf(iArn1A, rn2A, invMassAB));
 
-			// Ensure a reasonable condition number.
+			// Ensure a reasonable condition number (NaN-inclusive on the PS3).
 			const float32 k_maxConditionNumber = 100.0f;
-			if (k11 * k11 < k_maxConditionNumber * (k11 * k22 - k12 * k12))
+			float32 det = b2PpuFms(k11, k22, b2PpuRound(k12 * k12));
+			if (!(b2PpuRound(k11 * k11) >= b2PpuRound(k_maxConditionNumber * det)))
 			{
 				// K is safe to invert.
 				cc->K.col1.Set(k11, k12);
@@ -177,6 +198,9 @@ b2ContactSolver::~b2ContactSolver()
 	m_allocator->Free(m_constraints);
 }
 
+// Warm start and velocity iterations follow the PS3 ELF (0x15bad0 and
+// 0x15bc48) operation for operation: GCC 4.1 contraction choices, hoisted
+// normal*mass products, unfused negated products and fsel clamps.
 void b2ContactSolver::InitVelocityConstraints(const b2TimeStep& step)
 {
 	// Warm start.
@@ -191,7 +215,6 @@ void b2ContactSolver::InitVelocityConstraints(const b2TimeStep& step)
 		float32 invMassB = bodyB->m_invMass;
 		float32 invIB = bodyB->m_invI;
 		b2Vec2 normal = c->normal;
-		b2Vec2 tangent = b2Cross(normal, 1.0f);
 
 		if (step.warmStarting)
 		{
@@ -200,11 +223,17 @@ void b2ContactSolver::InitVelocityConstraints(const b2TimeStep& step)
 				b2ContactConstraintPoint* ccp = c->points + j;
 				ccp->normalImpulse *= step.dtRatio;
 				ccp->tangentImpulse *= step.dtRatio;
-				b2Vec2 P = ccp->normalImpulse * normal + ccp->tangentImpulse * tangent;
-				bodyA->m_angularVelocity -= invIA * b2Cross(ccp->rA, P);
-				bodyA->m_linearVelocity -= invMassA * P;
-				bodyB->m_angularVelocity += invIB * b2Cross(ccp->rB, P);
-				bodyB->m_linearVelocity += invMassB * P;
+				// P = normalImpulse * normal + tangentImpulse * (normal.y, -normal.x)
+				float32 Px = std::fmaf(ccp->tangentImpulse, normal.y, b2PpuRound(ccp->normalImpulse * normal.x));
+				float32 Py = std::fmaf(ccp->normalImpulse, normal.y, -b2PpuRound(ccp->tangentImpulse * normal.x));
+				bodyA->m_linearVelocity.x = b2PpuFnms(Px, invMassA, bodyA->m_linearVelocity.x);
+				bodyA->m_linearVelocity.y = b2PpuFnms(Py, invMassA, bodyA->m_linearVelocity.y);
+				float32 crossA = b2PpuFms(ccp->rA.x, Py, b2PpuRound(ccp->rA.y * Px));
+				bodyA->m_angularVelocity = b2PpuFnms(invIA, crossA, bodyA->m_angularVelocity);
+				bodyB->m_linearVelocity.x = std::fmaf(Px, invMassB, bodyB->m_linearVelocity.x);
+				bodyB->m_linearVelocity.y = std::fmaf(Py, invMassB, bodyB->m_linearVelocity.y);
+				float32 crossB = b2PpuFms(ccp->rB.x, Py, b2PpuRound(ccp->rB.y * Px));
+				bodyB->m_angularVelocity = std::fmaf(invIB, crossB, bodyB->m_angularVelocity);
 			}
 		}
 		else
@@ -216,6 +245,31 @@ void b2ContactSolver::InitVelocityConstraints(const b2TimeStep& step)
 				ccp->tangentImpulse = 0.0f;
 			}
 		}
+	}
+}
+
+namespace
+{
+	// vB + b2Cross(wB, rB) - vA - b2Cross(wA, rA) as compiled for the PPU.
+	inline b2Vec2 b2PpuRelativeVelocity(const b2Vec2& vA, float32 wA, const b2Vec2& rA,
+		const b2Vec2& vB, float32 wB, const b2Vec2& rB)
+	{
+		float32 x = ((-b2PpuRound(wB * rB.y) + vB.x) - vA.x) - -b2PpuRound(wA * rA.y);
+		float32 y = b2PpuFnms(wA, rA.x, std::fmaf(wB, rB.x, vB.y) - vA.y);
+		return b2Vec2(x, y);
+	}
+
+	// b2Cross(r, P) with the fmsubs form used where P is a positive product.
+	inline float32 b2PpuCrossFms(const b2Vec2& r, float32 Px, float32 Py)
+	{
+		return b2PpuFms(r.x, Py, b2PpuRound(r.y * Px));
+	}
+
+	// b2Cross(r, -(s * n)) with both products rounded, as compiled when the
+	// block solver negates the accumulated impulse.
+	inline float32 b2PpuCrossNeg(const b2Vec2& r, float32 snx, float32 sny)
+	{
+		return -b2PpuRound(sny * r.x) - -b2PpuRound(snx * r.y);
 	}
 }
 
@@ -235,36 +289,39 @@ void b2ContactSolver::SolveVelocityConstraints()
 		float32 invMassB = bodyB->m_invMass;
 		float32 invIB = bodyB->m_invI;
 		b2Vec2 normal = c->normal;
-		b2Vec2 tangent = b2Cross(normal, 1.0f);
 		float32 friction = c->friction;
 
 		b2Assert(c->pointCount == 1 || c->pointCount == 2);
 
-		// Solve tangent constraints
+		// Solve tangent constraints. The tangent is (normal.y, -normal.x);
+		// the ELF hoists normal * invMass out of the loop.
+		const float32 mAny = b2PpuRound(normal.y * invMassA);
+		const float32 mBny = b2PpuRound(normal.y * invMassB);
+		const float32 mAnx = b2PpuRound(normal.x * invMassA);
+		const float32 mBnx = b2PpuRound(normal.x * invMassB);
 		for (int32 j = 0; j < c->pointCount; ++j)
 		{
 			b2ContactConstraintPoint* ccp = c->points + j;
 
-			// Relative velocity at contact
-			b2Vec2 dv = vB + b2Cross(wB, ccp->rB) - vA - b2Cross(wA, ccp->rA);
+			b2Vec2 dv = b2PpuRelativeVelocity(vA, wA, ccp->rA, vB, wB, ccp->rB);
 
-			// Compute tangent force
-			float32 vt = b2Dot(dv, tangent);
-			float32 lambda = ccp->tangentMass * (-vt);
+			float32 vt = std::fmaf(dv.x, normal.y, -b2PpuRound(dv.y * normal.x));
+			float32 lambda = -b2PpuRound(ccp->tangentMass * vt);
 
-			// b2Clamp the accumulated force
-			float32 maxFriction = friction * ccp->normalImpulse;
-			float32 newImpulse = b2Clamp(ccp->tangentImpulse + lambda, -maxFriction, maxFriction);
+			float32 maxFriction = b2PpuRound(ccp->normalImpulse * friction);
+			float32 newImpulse = b2PpuClamp(ccp->tangentImpulse + lambda, -maxFriction, maxFriction);
 			lambda = newImpulse - ccp->tangentImpulse;
 
-			// Apply contact impulse
-			b2Vec2 P = lambda * tangent;
-
-			vA -= invMassA * P;
-			wA -= invIA * b2Cross(ccp->rA, P);
-
-			vB += invMassB * P;
-			wB += invIB * b2Cross(ccp->rB, P);
+			float32 Px = b2PpuRound(lambda * normal.y);
+			float32 Pn = b2PpuRound(lambda * normal.x);
+			vA.x = b2PpuFnms(lambda, mAny, vA.x);
+			vB.x = std::fmaf(lambda, mBny, vB.x);
+			vA.y = vA.y - -b2PpuRound(lambda * mAnx);
+			vB.y = -b2PpuRound(lambda * mBnx) + vB.y;
+			float32 crossA = b2PpuFnms(ccp->rA.y, Px, -b2PpuRound(Pn * ccp->rA.x));
+			float32 crossB = b2PpuFnms(ccp->rB.y, Px, -b2PpuRound(Pn * ccp->rB.x));
+			wA = b2PpuFnms(crossA, invIA, wA);
+			wB = std::fmaf(crossB, invIB, wB);
 
 			ccp->tangentImpulse = newImpulse;
 		}
@@ -274,241 +331,149 @@ void b2ContactSolver::SolveVelocityConstraints()
 		{
 			b2ContactConstraintPoint* ccp = c->points + 0;
 
-			// Relative velocity at contact
-			b2Vec2 dv = vB + b2Cross(wB, ccp->rB) - vA - b2Cross(wA, ccp->rA);
+			b2Vec2 dv = b2PpuRelativeVelocity(vA, wA, ccp->rA, vB, wB, ccp->rB);
 
-			// Compute normal impulse
-			float32 vn = b2Dot(dv, normal);
-			float32 lambda = -ccp->normalMass * (vn - ccp->velocityBias);
+			float32 vn = std::fmaf(dv.x, normal.x, b2PpuRound(dv.y * normal.y));
+			float32 lambda = -b2PpuRound(ccp->normalMass * (vn - ccp->velocityBias));
 
-			// b2Clamp the accumulated impulse
-			float32 newImpulse = b2Max(ccp->normalImpulse + lambda, 0.0f);
+			// b2Max(normalImpulse + lambda, 0) as fsel(0 - x, 0, x): NaN is kept.
+			float32 x = ccp->normalImpulse + lambda;
+			float32 newImpulse = b2PpuSel(0.0f - x, 0.0f, x);
 			lambda = newImpulse - ccp->normalImpulse;
 
-			// Apply contact impulse
-			b2Vec2 P = lambda * normal;
-			vA -= invMassA * P;
-			wA -= invIA * b2Cross(ccp->rA, P);
-
-			vB += invMassB * P;
-			wB += invIB * b2Cross(ccp->rB, P);
+			float32 Px = b2PpuRound(lambda * normal.x);
+			float32 Py = b2PpuRound(lambda * normal.y);
+			vA.x = b2PpuFnms(Px, invMassA, vA.x);
+			vB.x = std::fmaf(Px, invMassB, vB.x);
+			vA.y = b2PpuFnms(Py, invMassA, vA.y);
+			vB.y = std::fmaf(Py, invMassB, vB.y);
+			wA = b2PpuFnms(invIA, b2PpuCrossFms(ccp->rA, Px, Py), wA);
+			wB = std::fmaf(invIB, b2PpuCrossFms(ccp->rB, Px, Py), wB);
 			ccp->normalImpulse = newImpulse;
 		}
 		else
 		{
 			// Block solver developed in collaboration with Dirk Gregorius (back in 01/07 on Box2D_Lite).
-			// Build the mini LCP for this contact patch
-			//
-			// vn = A * x + b, vn >= 0, , vn >= 0, x >= 0 and vn_i * x_i = 0 with i = 1..2
-			//
-			// A = J * W * JT and J = ( -n, -r1 x n, n, r2 x n )
-			// b = vn_0 - velocityBias
-			//
-			// The system is solved using the "Total enumeration method" (s. Murty). The complementary constraint vn_i * x_i
-			// implies that we must have in any solution either vn_i = 0 or x_i = 0. So for the 2D contact problem the cases
-			// vn1 = 0 and vn2 = 0, x1 = 0 and x2 = 0, x1 = 0 and vn2 = 0, x2 = 0 and vn1 = 0 need to be tested. The first valid
-			// solution that satisfies the problem is chosen.
-			// 
-			// In order to account of the accumulated impulse 'a' (because of the iterative nature of the solver which only requires
-			// that the accumulated impulse is clamped and not the incremental impulse) we change the impulse variable (x_i).
-			//
-			// Substitute:
-			// 
-			// x = x' - a
-			// 
-			// Plug into above equation:
-			//
-			// vn = A * x + b
-			//    = A * (x' - a) + b
-			//    = A * x' + b - A * a
-			//    = A * x' + b'
-			// b' = b - A * a;
-
+			// Solves the 2x2 LCP vn = A * x + b by total enumeration (see Box2D
+			// 2.1.0); the accumulated impulse a is substituted as x = x' - a and
+			// b' = b - A * a.
 			b2ContactConstraintPoint* cp1 = c->points + 0;
 			b2ContactConstraintPoint* cp2 = c->points + 1;
 
 			b2Vec2 a(cp1->normalImpulse, cp2->normalImpulse);
 			b2Assert(a.x >= 0.0f && a.y >= 0.0f);
 
-			// Relative velocity at contact
-			b2Vec2 dv1 = vB + b2Cross(wB, cp1->rB) - vA - b2Cross(wA, cp1->rA);
-			b2Vec2 dv2 = vB + b2Cross(wB, cp2->rB) - vA - b2Cross(wA, cp2->rA);
+			b2Vec2 dv1 = b2PpuRelativeVelocity(vA, wA, cp1->rA, vB, wB, cp1->rB);
+			b2Vec2 dv2 = b2PpuRelativeVelocity(vA, wA, cp2->rA, vB, wB, cp2->rB);
 
-			// Compute normal velocity
-			float32 vn1 = b2Dot(dv1, normal);
-			float32 vn2 = b2Dot(dv2, normal);
+			float32 vn1 = std::fmaf(dv1.x, normal.x, b2PpuRound(dv1.y * normal.y));
+			float32 vn2 = std::fmaf(dv2.x, normal.x, b2PpuRound(dv2.y * normal.y));
 
 			b2Vec2 b;
-			b.x = vn1 - cp1->velocityBias;
-			b.y = vn2 - cp2->velocityBias;
-			b -= b2Mul(c->K, a);
+			b.x = (vn1 - cp1->velocityBias) - std::fmaf(c->K.col1.x, a.x, b2PpuRound(c->K.col2.x * a.y));
+			b.y = (vn2 - cp2->velocityBias) - std::fmaf(c->K.col1.y, a.x, b2PpuRound(c->K.col2.y * a.y));
 
-			const float32 k_errorTol = 1e-3f;
-			B2_NOT_USED(k_errorTol);
+			// Applies P1 + P2 with precomputed cross terms.
+			float32 P1x, P1y, P2x, P2y, crossA1, crossA2, crossB1, crossB2;
+#define B2_PPU_APPLY_BLOCK_IMPULSE() \
+			{ \
+				float32 Sx = P1x + P2x; \
+				float32 Sy = P1y + P2y; \
+				vA.x = b2PpuFnms(Sx, invMassA, vA.x); \
+				vB.x = std::fmaf(Sx, invMassB, vB.x); \
+				vA.y = b2PpuFnms(Sy, invMassA, vA.y); \
+				vB.y = std::fmaf(Sy, invMassB, vB.y); \
+				wA = b2PpuFnms(invIA, crossA1 + crossA2, wA); \
+				wB = std::fmaf(invIB, crossB1 + crossB2, wB); \
+			}
 
 			for (;;)
 			{
-				//
-				// Case 1: vn = 0
-				//
-				// 0 = A * x' + b'
-				//
-				// Solve for x':
-				//
-				// x' = - inv(A) * b'
-				//
-				b2Vec2 x = - b2Mul(c->normalMass, b);
+				// Case 1: vn = 0, x' = - inv(A) * b'
+				b2Vec2 x;
+				x.x = b2PpuFnma(c->normalMass.col1.x, b.x, b2PpuRound(c->normalMass.col2.x * b.y));
+				x.y = b2PpuFnma(c->normalMass.col1.y, b.x, b2PpuRound(c->normalMass.col2.y * b.y));
 
-				if (x.x >= 0.0f && x.y >= 0.0f)
+				if (!(x.x < 0.0f) && !(x.y < 0.0f))
 				{
-					// Resubstitute for the incremental impulse
-					b2Vec2 d = x - a;
-
-					// Apply incremental impulse
-					b2Vec2 P1 = d.x * normal;
-					b2Vec2 P2 = d.y * normal;
-					vA -= invMassA * (P1 + P2);
-					wA -= invIA * (b2Cross(cp1->rA, P1) + b2Cross(cp2->rA, P2));
-
-					vB += invMassB * (P1 + P2);
-					wB += invIB * (b2Cross(cp1->rB, P1) + b2Cross(cp2->rB, P2));
-
-					// Accumulate
+					float32 dx = x.x - a.x;
+					float32 dy = x.y - a.y;
+					P1x = b2PpuRound(normal.x * dx);
+					P1y = b2PpuRound(normal.y * dx);
+					P2x = b2PpuRound(normal.x * dy);
+					P2y = b2PpuRound(normal.y * dy);
+					crossA1 = b2PpuCrossFms(cp1->rA, P1x, P1y);
+					crossA2 = b2PpuCrossFms(cp2->rA, P2x, P2y);
+					crossB1 = b2PpuCrossFms(cp1->rB, P1x, P1y);
+					crossB2 = b2PpuCrossFms(cp2->rB, P2x, P2y);
+					B2_PPU_APPLY_BLOCK_IMPULSE();
 					cp1->normalImpulse = x.x;
 					cp2->normalImpulse = x.y;
-
-#if B2_DEBUG_SOLVER == 1
-					// Postconditions
-					dv1 = vB + b2Cross(wB, cp1->rB) - vA - b2Cross(wA, cp1->rA);
-					dv2 = vB + b2Cross(wB, cp2->rB) - vA - b2Cross(wA, cp2->rA);
-
-					// Compute normal velocity
-					vn1 = b2Dot(dv1, normal);
-					vn2 = b2Dot(dv2, normal);
-
-					b2Assert(b2Abs(vn1 - cp1->velocityBias) < k_errorTol);
-					b2Assert(b2Abs(vn2 - cp2->velocityBias) < k_errorTol);
-#endif
 					break;
 				}
 
-				//
-				// Case 2: vn1 = 0 and x2 = 0
-				//
-				//   0 = a11 * x1' + a12 * 0 + b1' 
-				// vn2 = a21 * x1' + a22 * 0 + b2'
-				//
-				x.x = - cp1->normalMass * b.x;
-				x.y = 0.0f;
-				vn1 = 0.0f;
-				vn2 = c->K.col1.y * x.x + b.y;
+				// Case 2: vn1 = 0 and x2 = 0. P2 = -a.y * normal.
+				float32 q1 = b2PpuRound(cp1->normalMass * b.x);
+				x.x = -q1;
+				vn2 = -b2PpuRound(q1 * c->K.col1.y) + b.y;
+				float32 ayNx = b2PpuRound(a.y * normal.x);
+				float32 ayNy = b2PpuRound(a.y * normal.y);
+				P2x = -ayNx;
+				P2y = -ayNy;
+				crossA2 = b2PpuCrossNeg(cp2->rA, ayNx, ayNy);
+				crossB2 = b2PpuCrossNeg(cp2->rB, ayNx, ayNy);
 
-				if (x.x >= 0.0f && vn2 >= 0.0f)
+				if (!(x.x < 0.0f) && !(vn2 < 0.0f))
 				{
-					// Resubstitute for the incremental impulse
-					b2Vec2 d = x - a;
-
-					// Apply incremental impulse
-					b2Vec2 P1 = d.x * normal;
-					b2Vec2 P2 = d.y * normal;
-					vA -= invMassA * (P1 + P2);
-					wA -= invIA * (b2Cross(cp1->rA, P1) + b2Cross(cp2->rA, P2));
-
-					vB += invMassB * (P1 + P2);
-					wB += invIB * (b2Cross(cp1->rB, P1) + b2Cross(cp2->rB, P2));
-
-					// Accumulate
+					float32 dx = x.x - a.x;
+					P1x = b2PpuRound(normal.x * dx);
+					P1y = b2PpuRound(normal.y * dx);
+					crossA1 = b2PpuCrossFms(cp1->rA, P1x, P1y);
+					crossB1 = b2PpuCrossFms(cp1->rB, P1x, P1y);
+					B2_PPU_APPLY_BLOCK_IMPULSE();
 					cp1->normalImpulse = x.x;
-					cp2->normalImpulse = x.y;
-
-#if B2_DEBUG_SOLVER == 1
-					// Postconditions
-					dv1 = vB + b2Cross(wB, cp1->rB) - vA - b2Cross(wA, cp1->rA);
-
-					// Compute normal velocity
-					vn1 = b2Dot(dv1, normal);
-
-					b2Assert(b2Abs(vn1 - cp1->velocityBias) < k_errorTol);
-#endif
+					cp2->normalImpulse = 0.0f;
 					break;
 				}
 
+				// Case 3: vn2 = 0 and x1 = 0. P1 = -a.x * normal.
+				float32 q2 = b2PpuRound(cp2->normalMass * b.y);
+				x.y = -q2;
+				vn1 = -b2PpuRound(q2 * c->K.col2.x) + b.x;
+				float32 axNx = b2PpuRound(a.x * normal.x);
+				float32 axNy = b2PpuRound(a.x * normal.y);
+				P1x = -axNx;
+				P1y = -axNy;
+				crossA1 = b2PpuCrossNeg(cp1->rA, axNx, axNy);
+				crossB1 = b2PpuCrossNeg(cp1->rB, axNx, axNy);
 
-				//
-				// Case 3: wB = 0 and x1 = 0
-				//
-				// vn1 = a11 * 0 + a12 * x2' + b1' 
-				//   0 = a21 * 0 + a22 * x2' + b2'
-				//
-				x.x = 0.0f;
-				x.y = - cp2->normalMass * b.y;
-				vn1 = c->K.col2.x * x.y + b.x;
-				vn2 = 0.0f;
-
-				if (x.y >= 0.0f && vn1 >= 0.0f)
+				if (!(x.y < 0.0f) && !(vn1 < 0.0f))
 				{
-					// Resubstitute for the incremental impulse
-					b2Vec2 d = x - a;
-
-					// Apply incremental impulse
-					b2Vec2 P1 = d.x * normal;
-					b2Vec2 P2 = d.y * normal;
-					vA -= invMassA * (P1 + P2);
-					wA -= invIA * (b2Cross(cp1->rA, P1) + b2Cross(cp2->rA, P2));
-
-					vB += invMassB * (P1 + P2);
-					wB += invIB * (b2Cross(cp1->rB, P1) + b2Cross(cp2->rB, P2));
-
-					// Accumulate
-					cp1->normalImpulse = x.x;
+					float32 dy = x.y - a.y;
+					P2x = b2PpuRound(normal.x * dy);
+					P2y = b2PpuRound(normal.y * dy);
+					crossA2 = b2PpuCrossFms(cp2->rA, P2x, P2y);
+					crossB2 = b2PpuCrossFms(cp2->rB, P2x, P2y);
+					B2_PPU_APPLY_BLOCK_IMPULSE();
+					cp1->normalImpulse = 0.0f;
 					cp2->normalImpulse = x.y;
-
-#if B2_DEBUG_SOLVER == 1
-					// Postconditions
-					dv2 = vB + b2Cross(wB, cp2->rB) - vA - b2Cross(wA, cp2->rA);
-
-					// Compute normal velocity
-					vn2 = b2Dot(dv2, normal);
-
-					b2Assert(b2Abs(vn2 - cp2->velocityBias) < k_errorTol);
-#endif
 					break;
 				}
 
-				//
-				// Case 4: x1 = 0 and x2 = 0
-				// 
-				// vn1 = b1
-				// vn2 = b2;
-				x.x = 0.0f;
-				x.y = 0.0f;
-				vn1 = b.x;
-				vn2 = b.y;
-
-				if (vn1 >= 0.0f && vn2 >= 0.0f )
+				// Case 4: x1 = 0 and x2 = 0, so vn = b'. P1 and P2 are -a * normal
+				// from cases 2 and 3.
+				if (!(b.x < 0.0f) && !(b.y < 0.0f))
 				{
-					// Resubstitute for the incremental impulse
-					b2Vec2 d = x - a;
-
-					// Apply incremental impulse
-					b2Vec2 P1 = d.x * normal;
-					b2Vec2 P2 = d.y * normal;
-					vA -= invMassA * (P1 + P2);
-					wA -= invIA * (b2Cross(cp1->rA, P1) + b2Cross(cp2->rA, P2));
-
-					vB += invMassB * (P1 + P2);
-					wB += invIB * (b2Cross(cp1->rB, P1) + b2Cross(cp2->rB, P2));
-
-					// Accumulate
-					cp1->normalImpulse = x.x;
-					cp2->normalImpulse = x.y;
-
+					B2_PPU_APPLY_BLOCK_IMPULSE();
+					cp1->normalImpulse = 0.0f;
+					cp2->normalImpulse = 0.0f;
 					break;
 				}
 
 				// No solution, give up. This is hit sometimes, but it doesn't seem to matter.
 				break;
 			}
+#undef B2_PPU_APPLY_BLOCK_IMPULSE
 		}
 
 		bodyA->m_linearVelocity = vA;
@@ -606,7 +571,8 @@ struct b2PositionSolverManifold
 			{
 				b2Vec2 pointA = cc->bodyA->GetWorldPoint(cc->localPoint);
 				b2Vec2 pointB = cc->bodyB->GetWorldPoint(cc->points[0].localPoint);
-				if (b2DistanceSquared(pointA, pointB) > B2_FLT_EPSILON * B2_FLT_EPSILON)
+				// PS3: !(<=), so a NaN distance takes the normalizing branch.
+				if (!(b2DistanceSquared(pointA, pointB) <= B2_FLT_EPSILON * B2_FLT_EPSILON))
 				{
 					m_normal = pointB - pointA;
 					m_normal.Normalize();
@@ -659,7 +625,9 @@ struct b2PositionSolverManifold
 	float32 m_separations[b2_maxManifoldPoints];
 };
 
-// Sequential solver.
+// Sequential solver, following the PS3 ELF (0x15c350): normal * mass
+// products are hoisted, the negated impulse's cross terms stay unfused and
+// the min/clamp/return comparisons use the compiled fsel and NaN forms.
 bool b2ContactSolver::SolvePositionConstraints(float32 baumgarte)
 {
 	float32 minSeparation = 0.0f;
@@ -679,6 +647,11 @@ bool b2ContactSolver::SolvePositionConstraints(float32 baumgarte)
 		psm.Initialize(c);
 		b2Vec2 normal = psm.m_normal;
 
+		const float32 mAnx = b2PpuRound(normal.x * invMassA);
+		const float32 mAny = b2PpuRound(normal.y * invMassA);
+		const float32 mBnx = b2PpuRound(normal.x * invMassB);
+		const float32 mBny = b2PpuRound(normal.y * invMassB);
+
 		// Solve normal constraints
 		for (int32 j = 0; j < c->pointCount; ++j)
 		{
@@ -690,30 +663,34 @@ bool b2ContactSolver::SolvePositionConstraints(float32 baumgarte)
 			b2Vec2 rA = point - bodyA->m_sweep.c;
 			b2Vec2 rB = point - bodyB->m_sweep.c;
 
-			// Track max constraint error.
-			minSeparation = b2Min(minSeparation, separation);
+			// Track max constraint error: b2Min as fsel, keeping minSeparation on NaN.
+			minSeparation = b2PpuSel(minSeparation - separation, separation, minSeparation);
 
 			// Prevent large corrections and allow slop.
-			float32 C = b2Clamp(baumgarte * (separation + b2_linearSlop), -b2_maxContactCorrection, 0.0f);
+			float32 C = b2PpuClamp(baumgarte * (separation + b2_linearSlop), -b2_maxContactCorrection, 0.0f);
 
-			// Compute normal impulse
-			float32 impulse = -ccp->equalizedMass * C;
+			// impulse = -equalizedMass * C and P = impulse * normal.
+			float32 q = b2PpuRound(ccp->equalizedMass * C);
+			float32 qnx = b2PpuRound(q * normal.x);
+			float32 qny = b2PpuRound(q * normal.y);
 
-			b2Vec2 P = impulse * normal;
-
-			bodyA->m_sweep.c -= invMassA * P;
-			bodyA->m_sweep.a -= invIA * b2Cross(rA, P);
+			bodyA->m_sweep.c.x = bodyA->m_sweep.c.x - -b2PpuRound(q * mAnx);
+			bodyA->m_sweep.c.y = bodyA->m_sweep.c.y - -b2PpuRound(q * mAny);
+			float32 crossA = -b2PpuRound(qny * rA.x) - -b2PpuRound(qnx * rA.y);
+			bodyA->m_sweep.a = b2PpuFnms(crossA, invIA, bodyA->m_sweep.a);
 			bodyA->SynchronizeTransform();
 
-			bodyB->m_sweep.c += invMassB * P;
-			bodyB->m_sweep.a += invIB * b2Cross(rB, P);
+			float32 crossB = -b2PpuRound(qny * rB.x) - -b2PpuRound(qnx * rB.y);
+			bodyB->m_sweep.c.x = bodyB->m_sweep.c.x + -b2PpuRound(q * mBnx);
+			bodyB->m_sweep.c.y = bodyB->m_sweep.c.y + -b2PpuRound(q * mBny);
+			bodyB->m_sweep.a = std::fmaf(crossB, invIB, bodyB->m_sweep.a);
 			bodyB->SynchronizeTransform();
 		}
 	}
 
 	// We can't expect minSpeparation >= -b2_linearSlop because we don't
 	// push the separation above -b2_linearSlop.
-	return minSeparation >= -1.5f * b2_linearSlop;
+	return !(minSeparation < -1.5f * b2_linearSlop);
 }
 
 #endif

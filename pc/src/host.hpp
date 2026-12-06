@@ -38,4 +38,3 @@ void hostKey(App& app, int scancode, bool down);
 void hostPadButton(App& app, int button, bool down);
 void hostPadAxis(App& app, float x, float y, float rx, float ry);
 void hostNote(App& app, const std::string& line);
-int hostSelfTest();

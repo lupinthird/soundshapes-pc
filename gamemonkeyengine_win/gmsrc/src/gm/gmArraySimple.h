@@ -298,7 +298,6 @@ void QUAL::Resize(gmuint a_size, bool a_shrinkIfPossible)
 {
   if(m_size >= a_size)
   {
-    // TODO: handle a_shrinkIfPossible.
     return;
   }
 

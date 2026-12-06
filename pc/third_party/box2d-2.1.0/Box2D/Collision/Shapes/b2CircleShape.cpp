@@ -27,11 +27,23 @@ b2Shape* b2CircleShape::Clone(b2BlockAllocator* allocator) const
 	return clone;
 }
 
+// PS3 ELF 0x153800: R * m_p rounds the col2 product before fusing col1.
+static inline b2Vec2 b2PpuCircleCenter(const b2Transform& transform, const b2Vec2& p)
+{
+	const b2Mat22& R = transform.R;
+	b2Vec2 offset;
+	offset.x = std::fmaf(R.col1.x, p.x, b2PpuRound(R.col2.x * p.y));
+	offset.y = std::fmaf(R.col1.y, p.x, b2PpuRound(R.col2.y * p.y));
+	return b2Vec2(transform.position.x + offset.x, transform.position.y + offset.y);
+}
+
 bool b2CircleShape::TestPoint(const b2Transform& transform, const b2Vec2& p) const
 {
-	b2Vec2 center = transform.position + b2Mul(transform.R, m_p);
+	b2Vec2 center = b2PpuCircleCenter(transform, m_p);
 	b2Vec2 d = p - center;
-	return b2Dot(d, d) <= m_radius * m_radius;
+	float32 distSqr = std::fmaf(d.x, d.x, b2PpuRound(d.y * d.y));
+	// PS3 ELF 0x153854: NaN distances count as inside.
+	return !(distSqr > m_radius * m_radius);
 }
 
 // Collision Detection in Interactive 3D Environments by Gino van den Bergen
@@ -40,53 +52,64 @@ bool b2CircleShape::TestPoint(const b2Transform& transform, const b2Vec2& p) con
 // norm(x) = radius
 void b2CircleShape::RayCast(b2RayCastOutput* output, const b2RayCastInput& input, const b2Transform& transform) const
 {
-	b2Vec2 position = transform.position + b2Mul(transform.R, m_p);
-	b2Vec2 s = input.p1 - position;
-	float32 b = b2Dot(s, s) - m_radius * m_radius;
-
-	// Solve quadratic equation.
+	b2Vec2 position = b2PpuCircleCenter(transform, m_p);
 	b2Vec2 r = input.p2 - input.p1;
-	float32 c =  b2Dot(s, r);
-	float32 rr = b2Dot(r, r);
-	float32 sigma = c * c - rr * b;
+	b2Vec2 s = input.p1 - position;
+	float32 rr = std::fmaf(r.x, r.x, b2PpuRound(r.y * r.y));
+	float32 ss = std::fmaf(s.x, s.x, b2PpuRound(s.y * s.y));
+	float32 c = std::fmaf(r.x, s.x, b2PpuRound(r.y * s.y));
+	float32 b = b2PpuFnms(m_radius, m_radius, ss);
+	float32 sigma = b2PpuFms(c, c, b2PpuRound(b * rr));
+
+	// PS3 ELF 0x153918: a start inside the circle (or NaN) reports hit word 2
+	// with zero normal/fraction; every retail consumer treats it as a hit.
+	if (!(b >= 0.0f))
+	{
+		output->normal.SetZero();
+		output->fraction = 0.0f;
+		output->hit = true;
+		return;
+	}
 
 	// Check for negative discriminant and short segment.
-	if (sigma < 0.0f || rr < B2_FLT_EPSILON)
+	if (sigma < 0.0f || !(rr >= B2_FLT_EPSILON))
 	{
 		output->hit = false;
 		return;
 	}
 
 	// Find the point of intersection of the line with the circle.
-	float32 a = -(c + b2Sqrt(sigma));
+	float32 a = -(c + std::sqrt(sigma));
 
 	// Is the intersection point on the segment?
-	if (0.0f <= a && a <= input.maxFraction * rr)
+	if (a < 0.0f || a > input.maxFraction * rr)
 	{
-		a /= rr;
-		output->hit = true;
-		output->fraction = a;
-		output->normal = s + a * r;
-		output->normal.Normalize();
+		output->hit = false;
 		return;
 	}
 
-	output->hit = false;
-	return;
+	a /= rr;
+	output->hit = true;
+	output->normal.x = std::fmaf(a, r.x, s.x);
+	output->normal.y = std::fmaf(a, r.y, s.y);
+	output->fraction = a;
+	output->normal.Normalize();
 }
 
 void b2CircleShape::ComputeAABB(b2AABB* aabb, const b2Transform& transform) const
 {
-	b2Vec2 p = transform.position + b2Mul(transform.R, m_p);
+	b2Vec2 p = b2PpuCircleCenter(transform, m_p);
 	aabb->lowerBound.Set(p.x - m_radius, p.y - m_radius);
 	aabb->upperBound.Set(p.x + m_radius, p.y + m_radius);
 }
 
 void b2CircleShape::ComputeMass(b2MassData* massData, float32 density) const
 {
-	massData->mass = density * b2_pi * m_radius * m_radius;
+	massData->mass = b2PpuRound(b2PpuRound(density * b2_pi) * m_radius) * m_radius;
 	massData->center = m_p;
 
 	// inertia about the local origin
-	massData->I = massData->mass * (0.5f * m_radius * m_radius + b2Dot(m_p, m_p));
+	// PS3 ELF 0x153ac8: mass * fma(0.5r, r, dot(p, p)).
+	float32 dot = std::fmaf(m_p.x, m_p.x, b2PpuRound(m_p.y * m_p.y));
+	massData->I = massData->mass * std::fmaf(m_radius * 0.5f, m_radius, dot);
 }

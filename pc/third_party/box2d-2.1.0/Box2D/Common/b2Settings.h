@@ -46,9 +46,6 @@ typedef float float32;
 /// The maximum number of contact points between two convex shapes.
 #define b2_maxManifoldPoints		2
 
-/// The maximum number of vertices on a convex polygon.
-#define b2_maxPolygonVertices		256
-
 /// This is used to fatten AABBs in the dynamic tree. This allows proxies
 /// to move by a small amount without triggering a tree adjustment.
 /// This is in meters.

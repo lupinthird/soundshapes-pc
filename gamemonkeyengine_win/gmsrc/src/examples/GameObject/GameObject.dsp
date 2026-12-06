@@ -149,10 +149,6 @@ SOURCE=.\StdStuff.cpp
 
 SOURCE=.\StdStuff.h
 # End Source File
-# Begin Source File
-
-SOURCE=.\TestGameObj.gm
-# End Source File
 # End Group
 # Begin Group "gm"
 

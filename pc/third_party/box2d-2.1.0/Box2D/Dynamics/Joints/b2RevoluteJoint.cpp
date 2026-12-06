@@ -108,12 +108,13 @@ void b2RevoluteJoint::InitVelocityConstraints(const b2TimeStep& step)
 
 	if (m_enableLimit)
 	{
+		// PS3 ELF 0x1635a8: NaN-inclusive (negated) limit tests.
 		float32 jointAngle = b2->m_sweep.a - b1->m_sweep.a - m_referenceAngle;
-		if (b2Abs(m_upperAngle - m_lowerAngle) < 2.0f * b2_angularSlop)
+		if (!(b2Abs(m_upperAngle - m_lowerAngle) >= 2.0f * b2_angularSlop))
 		{
 			m_limitState = e_equalLimits;
 		}
-		else if (jointAngle <= m_lowerAngle)
+		else if (!(m_lowerAngle < jointAngle))
 		{
 			if (m_limitState != e_atLowerLimit)
 			{
@@ -121,7 +122,7 @@ void b2RevoluteJoint::InitVelocityConstraints(const b2TimeStep& step)
 			}
 			m_limitState = e_atLowerLimit;
 		}
-		else if (jointAngle >= m_upperAngle)
+		else if (!(jointAngle < m_upperAngle))
 		{
 			if (m_limitState != e_atUpperLimit)
 			{
@@ -181,7 +182,8 @@ void b2RevoluteJoint::SolveVelocityConstraints(const b2TimeStep& step)
 		float32 impulse = m_motorMass * (-Cdot);
 		float32 oldImpulse = m_motorImpulse;
 		float32 maxImpulse = step.dt * m_maxMotorTorque;
-		m_motorImpulse = b2Clamp(m_motorImpulse + impulse, -maxImpulse, maxImpulse);
+		// PS3 ELF 0x1638a8: fsel clamp (NaN gives -maxImpulse).
+		m_motorImpulse = b2PpuClamp(m_motorImpulse + impulse, -maxImpulse, maxImpulse);
 		impulse = m_motorImpulse - oldImpulse;
 
 		w1 -= i1 * impulse;
@@ -208,7 +210,7 @@ void b2RevoluteJoint::SolveVelocityConstraints(const b2TimeStep& step)
 		else if (m_limitState == e_atLowerLimit)
 		{
 			float32 newImpulse = m_impulse.z + impulse.z;
-			if (newImpulse < 0.0f)
+			if (!(newImpulse >= 0.0f))
 			{
 				b2Vec2 reduced = m_mass.Solve22(-Cdot1);
 				impulse.x = reduced.x;
@@ -222,7 +224,7 @@ void b2RevoluteJoint::SolveVelocityConstraints(const b2TimeStep& step)
 		else if (m_limitState == e_atUpperLimit)
 		{
 			float32 newImpulse = m_impulse.z + impulse.z;
-			if (newImpulse > 0.0f)
+			if (!(newImpulse <= 0.0f))
 			{
 				b2Vec2 reduced = m_mass.Solve22(-Cdot1);
 				impulse.x = reduced.x;
@@ -267,10 +269,10 @@ void b2RevoluteJoint::SolveVelocityConstraints(const b2TimeStep& step)
 	b2->m_angularVelocity = w2;
 }
 
+// PS3 ELF 0x163dc8: fsel clamps, the compiled detachment threshold and
+// operation order of the 2x2 point solve.
 bool b2RevoluteJoint::SolvePositionConstraints(float32 baumgarte)
 {
-	// TODO_ERIN block solve with limit.
-
 	B2_NOT_USED(baumgarte);
 
 	b2Body* b1 = m_bodyA;
@@ -288,9 +290,9 @@ bool b2RevoluteJoint::SolvePositionConstraints(float32 baumgarte)
 		if (m_limitState == e_equalLimits)
 		{
 			// Prevent large angular corrections
-			float32 C = b2Clamp(angle - m_lowerAngle, -b2_maxAngularCorrection, b2_maxAngularCorrection);
-			limitImpulse = -m_motorMass * C;
-			angularError = b2Abs(C);
+			float32 C = b2PpuClamp(angle - m_lowerAngle, -b2_maxAngularCorrection, b2_maxAngularCorrection);
+			limitImpulse = -(m_motorMass * C);
+			angularError = b2PpuSel(-C, -C, C);
 		}
 		else if (m_limitState == e_atLowerLimit)
 		{
@@ -298,8 +300,8 @@ bool b2RevoluteJoint::SolvePositionConstraints(float32 baumgarte)
 			angularError = -C;
 
 			// Prevent large angular corrections and allow some slop.
-			C = b2Clamp(C + b2_angularSlop, -b2_maxAngularCorrection, 0.0f);
-			limitImpulse = -m_motorMass * C;
+			C = b2PpuClamp(C + b2_angularSlop, -b2_maxAngularCorrection, 0.0f);
+			limitImpulse = -(m_motorMass * C);
 		}
 		else if (m_limitState == e_atUpperLimit)
 		{
@@ -307,12 +309,12 @@ bool b2RevoluteJoint::SolvePositionConstraints(float32 baumgarte)
 			angularError = C;
 
 			// Prevent large angular corrections and allow some slop.
-			C = b2Clamp(C - b2_angularSlop, 0.0f, b2_maxAngularCorrection);
-			limitImpulse = -m_motorMass * C;
+			C = b2PpuClamp(C - b2_angularSlop, 0.0f, b2_maxAngularCorrection);
+			limitImpulse = -(m_motorMass * C);
 		}
 
-		b1->m_sweep.a -= b1->m_invI * limitImpulse;
-		b2->m_sweep.a += b2->m_invI * limitImpulse;
+		b1->m_sweep.a = b2PpuFnms(b1->m_invI, limitImpulse, b1->m_sweep.a);
+		b2->m_sweep.a = b2PpuFma(b2->m_invI, limitImpulse, b2->m_sweep.a);
 
 		b1->SynchronizeTransform();
 		b2->SynchronizeTransform();
@@ -320,58 +322,60 @@ bool b2RevoluteJoint::SolvePositionConstraints(float32 baumgarte)
 
 	// Solve point-to-point constraint.
 	{
-		b2Vec2 r1 = b2Mul(b1->GetTransform().R, m_localAnchor1 - b1->GetLocalCenter());
-		b2Vec2 r2 = b2Mul(b2->GetTransform().R, m_localAnchor2 - b2->GetLocalCenter());
+		const b2Mat22& R1 = b1->GetTransform().R;
+		const b2Mat22& R2 = b2->GetTransform().R;
+		b2Vec2 d1 = m_localAnchor1 - b1->GetLocalCenter();
+		b2Vec2 d2 = m_localAnchor2 - b2->GetLocalCenter();
+		b2Vec2 r1(b2PpuFma(R1.col1.x, d1.x, R1.col2.x * d1.y), b2PpuFma(R1.col1.y, d1.x, R1.col2.y * d1.y));
+		b2Vec2 r2(b2PpuFma(R2.col1.x, d2.x, R2.col2.x * d2.y), b2PpuFma(R2.col1.y, d2.x, R2.col2.y * d2.y));
 
 		b2Vec2 C = b2->m_sweep.c + r2 - b1->m_sweep.c - r1;
-		positionError = C.Length();
+		float32 lengthSquared = b2PpuFma(C.x, C.x, C.y * C.y);
+		positionError = std::sqrt(lengthSquared);
 
 		float32 invMass1 = b1->m_invMass, invMass2 = b2->m_invMass;
 		float32 invI1 = b1->m_invI, invI2 = b2->m_invI;
 
-		// Handle large detachment.
-		const float32 k_allowedStretch = 10.0f * b2_linearSlop;
-		if (C.LengthSquared() > k_allowedStretch * k_allowedStretch)
+		// Handle large detachment with a particle solution (no rotation).
+		// The ELF threshold is the folded float (10 * b2_linearSlop)^2.
+		if (!(lengthSquared <= 0.0024999997f))
 		{
-			// Use a particle solution (no rotation).
-			b2Vec2 u = C; u.Normalize();
-			float32 k = invMass1 + invMass2;
-			b2Assert(k > B2_FLT_EPSILON);
-			float32 m = 1.0f / k;
-			b2Vec2 impulse = m * (-C);
-			const float32 k_beta = 0.5f;
-			b1->m_sweep.c -= k_beta * invMass1 * impulse;
-			b2->m_sweep.c += k_beta * invMass2 * impulse;
+			float32 m = 1.0f / (invMass1 + invMass2);
+			b2Vec2 Cm(C.x * m, C.y * m);
+			const float32 h1 = invMass1 * 0.5f, h2 = invMass2 * 0.5f;
+			b1->m_sweep.c.x -= b2PpuRound(-(Cm.x * h1));
+			b1->m_sweep.c.y -= b2PpuRound(-(Cm.y * h1));
+			b2->m_sweep.c.x += b2PpuRound(-(Cm.x * h2));
+			b2->m_sweep.c.y += b2PpuRound(-(Cm.y * h2));
 
 			C = b2->m_sweep.c + r2 - b1->m_sweep.c - r1;
 		}
 
-		b2Mat22 K1;
-		K1.col1.x = invMass1 + invMass2;	K1.col2.x = 0.0f;
-		K1.col1.y = 0.0f;					K1.col2.y = invMass1 + invMass2;
+		const float32 k = invMass1 + invMass2;
+		const float32 a22 = b2PpuFma(invI2 * r2.x, r2.x, b2PpuFma(invI1 * r1.x, r1.x, k));
+		const float32 a11 = b2PpuFma(invI2 * r2.y, r2.y, b2PpuFma(invI1 * r1.y, r1.y, k));
+		const float32 a12 = b2PpuRound(-((invI1 * r1.x) * r1.y)) + b2PpuRound(-((invI2 * r2.x) * r2.y));
+		float32 det = b2PpuFms(a11, a22, a12 * a12);
+		if (det != 0.0f)
+		{
+			det = 1.0f / det;
+		}
+		b2Vec2 impulse(det * (b2PpuRound(-(C.x * a22)) - b2PpuRound(-(C.y * a12))),
+			det * (b2PpuRound(-(C.y * a11)) - b2PpuRound(-(C.x * a12))));
 
-		b2Mat22 K2;
-		K2.col1.x =  invI1 * r1.y * r1.y;	K2.col2.x = -invI1 * r1.x * r1.y;
-		K2.col1.y = -invI1 * r1.x * r1.y;	K2.col2.y =  invI1 * r1.x * r1.x;
+		b1->m_sweep.c.x = b2PpuFnms(impulse.x, invMass1, b1->m_sweep.c.x);
+		b1->m_sweep.c.y = b2PpuFnms(impulse.y, invMass1, b1->m_sweep.c.y);
+		b1->m_sweep.a = b2PpuFnms(invI1, b2PpuFms(impulse.y, r1.x, impulse.x * r1.y), b1->m_sweep.a);
 
-		b2Mat22 K3;
-		K3.col1.x =  invI2 * r2.y * r2.y;	K3.col2.x = -invI2 * r2.x * r2.y;
-		K3.col1.y = -invI2 * r2.x * r2.y;	K3.col2.y =  invI2 * r2.x * r2.x;
-
-		b2Mat22 K = K1 + K2 + K3;
-		b2Vec2 impulse = K.Solve(-C);
-
-		b1->m_sweep.c -= b1->m_invMass * impulse;
-		b1->m_sweep.a -= b1->m_invI * b2Cross(r1, impulse);
-
-		b2->m_sweep.c += b2->m_invMass * impulse;
-		b2->m_sweep.a += b2->m_invI * b2Cross(r2, impulse);
+		b2->m_sweep.c.x = b2PpuFma(impulse.x, invMass2, b2->m_sweep.c.x);
+		b2->m_sweep.c.y = b2PpuFma(impulse.y, invMass2, b2->m_sweep.c.y);
+		b2->m_sweep.a = b2PpuFma(invI2, b2PpuFms(impulse.y, r2.x, impulse.x * r2.y), b2->m_sweep.a);
 
 		b1->SynchronizeTransform();
 		b2->SynchronizeTransform();
 	}
 	
-	return positionError <= b2_linearSlop && angularError <= b2_angularSlop;
+	return !(positionError > b2_linearSlop) && !(angularError > b2_angularSlop);
 }
 
 b2Vec2 b2RevoluteJoint::GetAnchor1() const

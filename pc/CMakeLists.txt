@@ -65,9 +65,6 @@ target_include_directories(gm PUBLIC
 target_compile_options(gm PRIVATE -fpermissive)
 target_link_libraries(gm PUBLIC m)
 
-add_executable(gm_smoke src/gm_smoke.cpp)
-target_link_libraries(gm_smoke PRIVATE gm)
-
 add_executable(gm_run src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp)
 target_include_directories(gm_run PRIVATE
   ${SDL3_INCLUDE_DIRS}

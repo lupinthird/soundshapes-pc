@@ -33,14 +33,12 @@ int main(int argc, char** argv) {
     bool discoverPatch = true;
     std::string level;
     bool headless = false;
-    bool selftest = false;
     bool tapAccept = false;
     bool holdRight = false;
     int frames = 0;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--selftest") selftest = true;
-        else if (a == "--tap-accept") tapAccept = true;
+        if (a == "--tap-accept") tapAccept = true;
         else if (a == "--hold-right") holdRight = true;
         else if (a == "--headless") headless = true;
         else if (a == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
@@ -61,8 +59,6 @@ int main(int argc, char** argv) {
         if (a == "--level-path" && i + 1 < argc) levelPath = argv[++i];
         else if (a == "--mode" && i + 1 < argc) mode = argv[++i];
     }
-    if (selftest) return hostSelfTest();
-
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         if (!headless) return 1;

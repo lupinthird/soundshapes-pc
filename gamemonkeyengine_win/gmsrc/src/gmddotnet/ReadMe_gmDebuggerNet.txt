@@ -9,7 +9,6 @@ o If the MS Visual Studio designer does not show and edit the main form correctl
   If there is need to add Scintilla Reference: Solution Explorer, References (right click), Add Reference, Browse (locate ScintillaNet.dll) 
 
 Notes:
-o App.cs may have some TODO comments at the top
 o You will need to allow firewall access to run the debugger.
 o The debugger works the same as the original... Run debugger first, then run a GM script with debugger support (eg. GME someScript.gm -d ) 
 

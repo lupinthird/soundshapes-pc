@@ -22,6 +22,7 @@
 #include <Box2D/Dynamics/Joints/b2MouseJoint.h>
 #include <Box2D/Dynamics/Joints/b2RevoluteJoint.h>
 #include <Box2D/Dynamics/Joints/b2RelativeJoint.h>
+#include <Box2D/Dynamics/Joints/b2PinJoint.h>
 #include <Box2D/Dynamics/Joints/b2PrismaticJoint.h>
 #include <Box2D/Dynamics/Joints/b2PulleyJoint.h>
 #include <Box2D/Dynamics/Joints/b2GearJoint.h>
@@ -31,12 +32,40 @@
 
 #include <new>
 
+namespace
+{
+
+class b2UnknownJoint final : public b2Joint
+{
+public:
+	explicit b2UnknownJoint(const b2JointDef* def) : b2Joint(def) {}
+
+	b2Vec2 GetAnchor1() const override { return b2Vec2_zero; }
+	b2Vec2 GetAnchor2() const override { return b2Vec2_zero; }
+	b2Vec2 GetReactionForce(float32) const override { return b2Vec2_zero; }
+	float32 GetReactionTorque(float32) const override { return 0.0f; }
+
+private:
+	void InitVelocityConstraints(const b2TimeStep&) override {}
+	void SolveVelocityConstraints(const b2TimeStep&) override {}
+	bool SolvePositionConstraints(float32) override { return true; }
+};
+
+}
+
 b2Joint* b2Joint::Create(const b2JointDef* def, b2BlockAllocator* allocator)
 {
 	b2Joint* joint = NULL;
 
 	switch (def->type)
 	{
+	case e_unknownJoint:
+		{
+			void* mem = allocator->Allocate(sizeof(b2UnknownJoint));
+			joint = new (mem) b2UnknownJoint(def);
+		}
+		break;
+
 	case e_distanceJoint:
 		{
 			void* mem = allocator->Allocate(sizeof(b2DistanceJoint));
@@ -92,6 +121,13 @@ b2Joint* b2Joint::Create(const b2JointDef* def, b2BlockAllocator* allocator)
 			joint = new (mem) b2RelativeJoint((b2RelativeJointDef*)def);
 		}
 		break;
+
+	case e_pinJoint:
+		{
+			void* mem = allocator->Allocate(sizeof(b2PinJoint));
+			joint = new (mem) b2PinJoint((b2PinJointDef*)def);
+		}
+		break;
         
 	default:
 		b2Assert(false);
@@ -106,6 +142,10 @@ void b2Joint::Destroy(b2Joint* joint, b2BlockAllocator* allocator)
 	joint->~b2Joint();
 	switch (joint->m_type)
 	{
+	case e_unknownJoint:
+		allocator->Free(joint, sizeof(b2UnknownJoint));
+		break;
+
 	case e_distanceJoint:
 		allocator->Free(joint, sizeof(b2DistanceJoint));
 		break;
@@ -136,6 +176,10 @@ void b2Joint::Destroy(b2Joint* joint, b2BlockAllocator* allocator)
 
 	case e_relativeJoint:
 		allocator->Free(joint, sizeof(b2RelativeJoint));
+		break;
+
+	case e_pinJoint:
+		allocator->Free(joint, sizeof(b2PinJoint));
 		break;
     
 	default:

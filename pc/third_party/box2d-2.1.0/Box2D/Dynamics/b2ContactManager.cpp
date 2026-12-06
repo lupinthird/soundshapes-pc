@@ -119,7 +119,9 @@ void b2ContactManager::Collide()
 			continue;
 		}
 
-		// Is this contact flagged for filtering?
+		// Is this contact flagged for filtering? PS3 ELF 0x157038 matches stock.
+		// SetFilterData (0x1573d0) only flags existing contacts; a pair rejected in
+		// AddPair is re-reported only after a proxy leaves its fat AABB or is recreated.
 		if (c->m_flags & b2Contact::e_filterFlag)
 		{
 			// Are both bodies static?

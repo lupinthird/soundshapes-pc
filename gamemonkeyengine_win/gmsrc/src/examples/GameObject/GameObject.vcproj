@@ -412,10 +412,6 @@
 				RelativePath="StdStuff.h"
 				>
 			</File>
-			<File
-				RelativePath="TestGameObj.gm"
-				>
-			</File>
 		</Filter>
 		<Filter
 			Name="gm"

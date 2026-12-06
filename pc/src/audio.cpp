@@ -619,7 +619,7 @@ void AudioMixer::callback(void* stream, int additionalAmount) {
     const uint64_t start = profiling ? SDL_GetTicksNS() : 0;
     const uint64_t budget = frames > 0 ? (uint64_t)frames * 1000000000ULL / outRate_ : 0;
     std::array<float, 1024 * 2> buf;
-    // A direct mix() call (selftests only) owns the voices; emit silence rather than wait.
+    // A direct mix() call owns the voices; emit silence rather than wait.
     const bool owned = !consuming_.exchange(true, std::memory_order_acquire);
     if (!owned) skipped_.fetch_add(1, std::memory_order_relaxed);
     while (frames > 0) {

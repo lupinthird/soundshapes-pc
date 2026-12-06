@@ -158,6 +158,8 @@ inline int32 b2BroadPhase::ComputeHeight() const
 	return m_tree.ComputeHeight();
 }
 
+// PS3 ELF 0x32fb88 (via FindNewContacts 0x156ea8): matches stock, including
+// the (proxyIdA, proxyIdB) sort comparator 0x32fe90 and duplicate skipping.
 template <typename T>
 void b2BroadPhase::UpdatePairs(T* callback)
 {

@@ -73,8 +73,7 @@ HOST_RECEIVERS = {
 for _t in ('SEQUENCER', 'SEQUENCERTRIGGER', 'INT', 'REAL', 'ENTITY', 'PROCESS', 'PHYSICSJOINT'):
     HOST_RECEIVERS[_t + 'LISTREFCONTAINER'] = _ITERATORS
 HOST_RECEIVERS['SEQUENCERTRIGGERLISTREFCONTAINER'] = _ITERATORS + ['gm_seqGetAllTriggers']
-# Binding sites that are test fixtures rather than API.
-HOST_RECEIVER_IGNORE = {'runHostSelfTests'}
+HOST_RECEIVER_IGNORE = set()
 
 
 def load(path):

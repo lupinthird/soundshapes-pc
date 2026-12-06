@@ -190,6 +190,7 @@ protected:
 	void Destroy(b2BlockAllocator* allocator, b2BroadPhase* broadPhase);
 
 	void Synchronize(b2BroadPhase* broadPhase, const b2Transform& xf1, const b2Transform& xf2);
+	void Synchronize(b2BroadPhase* broadPhase, const b2Transform& xf);
 
 	b2AABB m_aabb;
 

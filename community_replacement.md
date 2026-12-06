@@ -291,12 +291,6 @@ those IDs must not establish ownership on the replacement service.
 
 ### Initial service scope
 
-1. Define the API and compatibility fixtures before choosing an implementation stack.
-2. Support replacement accounts, catalog browsing/search and basic level metadata.
-3. Support publish/update/unpublish with author-only mutation and versioned assets.
-4. Support coherent download/play and thumbnail handling.
-5. Provide basic reporting, moderation and operational controls.
-
 Preserve JEF payloads as opaque assets initially if decoding is not yet
 understood. Audible preview support is a separate compatibility milestone.
 The selected `WatermelonHelperNew.gm:1197-1203` returns before requesting
@@ -346,46 +340,6 @@ correctly. Revalidate against the executable hash before using them.
 | `Watermelon_GetSoundData` | `0x1ba648` |
 | `Watermelon_Index_Page` | `0x1ba738` |
 | `Watermelon_Record_Post` | `0x1bc774` |
-
-### HTTP/client framing
-
-- [ ] Trace the native wrappers into shared request builders and serializers.
-- [ ] Recover parameter types, defaults, enqueue returns and callback conversion.
-- [ ] Identify methods, paths, headers, MIME types and upload framing; do not assume multipart.
-- [ ] Determine JSON encoding, compression and separate blob-transfer behavior.
-- [ ] Map HTTP/native errors, including 403/404 snapshot handling.
-- [ ] Trace connection/authentication and EULA state transitions.
-- [ ] Determine bucket cancellation, request lifetime, cache keys and retry behavior.
-- [ ] Record original service details separately from the proposed replacement API.
-
-Public website/share-image URLs found in scripts are not proof of the private
-service API endpoints. Do not record credentials, tokens or private keys in
-this document or research fixtures.
-
-### JEF container/codec
-
-**Open:** the `.jef` extension establishes a payload path, not its codec.
-It must not be renamed to WAV or decoded under an assumed format.
-
-- [ ] Follow `GetSoundData` and download paths into audio loading/decoding.
-- [ ] Locate preview export/recording writers as well as readers.
-- [ ] Identify magic bytes, headers, versioning, endianness and compression.
-- [ ] Determine codec(s), channels, sample rate, duration, framing and loop semantics.
-- [ ] Establish whether the payload contains PCM, compressed audio, events or a combination.
-- [ ] Obtain lawful local fixtures, preferably exported from simple user-created levels.
-- [ ] Compare reader/writer behavior and validate decoded duration and audio.
-- [ ] Cover truncated/corrupt inputs and resource limits before accepting uploads.
-
-### Compatibility acceptance criteria
-
-- [ ] Browse empty and populated pages with correct terminal-token behavior.
-- [ ] Publish a new level, update it and preserve its stable identity.
-- [ ] Reject unauthorized edits and handle missing/removed versions.
-- [ ] Download related assets, reload the offline TOC and play without a connection.
-- [ ] Cancel requests or close a screen without stale callbacks or GC errors.
-- [ ] Return usable host textures and handle failed thumbnails.
-- [ ] Preserve local score comparisons and completion flags without a server.
-- [ ] Exercise supported and deferred features through actual retail UI flows.
 
 ## Future discovery log
 

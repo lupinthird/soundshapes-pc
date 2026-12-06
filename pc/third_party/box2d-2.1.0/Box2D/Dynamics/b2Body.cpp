@@ -49,9 +49,10 @@ b2Body::b2Body(const b2BodyDef* bd, b2World* world)
 	m_xf.R.Set(bd->angle);
 
 	m_sweep.localCenter.SetZero();
-	m_sweep.t0 = 1.0f;
+	m_sweep.t0 = 0.0f; // PS3 ELF body constructor 0x156910
 	m_sweep.a0 = m_sweep.a = bd->angle;
-	m_sweep.c0 = m_sweep.c = b2Mul(m_xf, m_sweep.localCenter);
+	// PS3 ELF 0x156a28: centers copy the position directly (no rotated zero offset).
+	m_sweep.c0 = m_sweep.c = m_xf.position;
 
 	m_jointList = NULL;
 	m_contactList = NULL;
@@ -224,12 +225,14 @@ void b2Body::ResetMass()
 	{
 		const b2MassData& massData = f->GetMassData();
 		m_mass += massData.mass;
-		center += massData.mass * massData.center;
+		center.x = std::fmaf(massData.mass, massData.center.x, center.x);
+		center.y = std::fmaf(massData.mass, massData.center.y, center.y);
 		m_I += massData.I;
 	}
 
 	// Compute center of mass.
-	if (m_mass > 0.0f)
+	// PS3 ELF 0x156110: skipped only for mass <= 0, so NaN mass still divides.
+	if (!(m_mass <= 0.0f))
 	{
 		m_invMass = 1.0f / m_mass;
 		center *= m_invMass;
@@ -238,8 +241,8 @@ void b2Body::ResetMass()
 	if (m_I > 0.0f && (m_flags & e_fixedRotationFlag) == 0)
 	{
 		// Center the inertia about the center of mass.
-		m_I -= m_mass * b2Dot(center, center);
-		b2Assert(m_I > 0.0f);
+		float32 dot = std::fmaf(center.x, center.x, b2PpuRound(center.y * center.y));
+		m_I = b2PpuFnms(m_mass, dot, m_I);
 		m_invI = 1.0f / m_I;
 	}
 	else
@@ -248,13 +251,7 @@ void b2Body::ResetMass()
 		m_invI = 0.0f;
 	}
 
-	// Move center of mass.
-	b2Vec2 oldCenter = m_sweep.c;
-	m_sweep.localCenter = center;
-	m_sweep.c0 = m_sweep.c = b2Mul(m_xf, m_sweep.localCenter);
-
-	// Update center of mass velocity.
-	m_linearVelocity += b2Cross(m_angularVelocity, m_sweep.c - oldCenter);
+	UpdateMassCenter(center);
 
 	// Determine the new body type.
 	int16 oldType = m_type;
@@ -278,6 +275,22 @@ void b2Body::ResetMass()
 	}
 }
 
+// PS3 ELF 0x156174 / 0x156800: move the sweep center and adjust linear velocity.
+void b2Body::UpdateMassCenter(const b2Vec2& center)
+{
+	b2Vec2 oldCenter = m_sweep.c;
+	m_sweep.localCenter = center;
+	b2Vec2 c;
+	c.x = std::fmaf(m_xf.R.col2.x, center.y, std::fmaf(m_xf.R.col1.x, center.x, m_xf.position.x));
+	c.y = std::fmaf(m_xf.R.col2.y, center.y, std::fmaf(m_xf.R.col1.y, center.x, m_xf.position.y));
+	m_sweep.c0 = m_sweep.c = c;
+
+	float32 w = m_angularVelocity;
+	float32 vxDelta = -b2PpuRound((c.y - oldCenter.y) * w);
+	m_linearVelocity.y = std::fmaf(c.x - oldCenter.x, w, m_linearVelocity.y);
+	m_linearVelocity.x = m_linearVelocity.x + vxDelta;
+}
+
 // TODO_ERIN adjust linear velocity and torque to account for movement of center.
 void b2Body::SetMassData(const b2MassData* massData)
 {
@@ -293,24 +306,21 @@ void b2Body::SetMassData(const b2MassData* massData)
 
 	m_mass = massData->mass;
 
-	if (m_mass > 0.0f)
+	// PS3 ELF 0x156720: NaN mass/inertia pass these tests.
+	if (!(m_mass <= 0.0f))
 	{
 		m_invMass = 1.0f / m_mass;
 	}
 
-	if (massData->I > 0.0f && (m_flags & b2Body::e_fixedRotationFlag) == 0)
+	if (!(massData->I <= 0.0f) && (m_flags & b2Body::e_fixedRotationFlag) == 0)
 	{
-		m_I = massData->I - m_mass * b2Dot(massData->center, massData->center);
+		const b2Vec2& center = massData->center;
+		float32 dot = std::fmaf(center.x, center.x, b2PpuRound(center.y * center.y));
+		m_I = b2PpuFnms(m_mass, dot, massData->I);
 		m_invI = 1.0f / m_I;
 	}
 
-	// Move center of mass.
-	b2Vec2 oldCenter = m_sweep.c;
-	m_sweep.localCenter = massData->center;
-	m_sweep.c0 = m_sweep.c = b2Mul(m_xf, m_sweep.localCenter);
-
-	// Update center of mass velocity.
-	m_linearVelocity += b2Cross(m_angularVelocity, m_sweep.c - oldCenter);
+	UpdateMassCenter(massData->center);
 
 	int16 oldType = m_type;
 	if (m_invMass == 0.0f && m_invI == 0.0f)
@@ -359,13 +369,18 @@ void b2Body::SetTransform(const b2Vec2& position, float32 angle)
 	m_xf.R.Set(angle);
 	m_xf.position = position;
 
-	m_sweep.c0 = m_sweep.c = b2Mul(m_xf, m_sweep.localCenter);
+	const b2Vec2& lc = m_sweep.localCenter;
+	b2Vec2 c;
+	c.x = std::fmaf(m_xf.R.col2.x, lc.y, std::fmaf(m_xf.R.col1.x, lc.x, m_xf.position.x));
+	c.y = std::fmaf(m_xf.R.col2.y, lc.y, std::fmaf(m_xf.R.col1.y, lc.x, m_xf.position.y));
+	m_sweep.c0 = m_sweep.c = c;
 	m_sweep.a0 = m_sweep.a = angle;
 
+	// PS3 ELF 0x1565a0 uses the one-transform fixture sync 0x157810.
 	b2BroadPhase* broadPhase = &m_world->m_contactManager.m_broadPhase;
 	for (b2Fixture* f = m_fixtureList; f; f = f->m_next)
 	{
-		f->Synchronize(broadPhase, m_xf, m_xf);
+		f->Synchronize(broadPhase, m_xf);
 	}
 
 	m_world->m_contactManager.FindNewContacts();
@@ -375,7 +390,11 @@ void b2Body::SynchronizeFixtures()
 {
 	b2Transform xf1;
 	xf1.R.Set(m_sweep.a0);
-	xf1.position = m_sweep.c0 - b2Mul(xf1.R, m_sweep.localCenter);
+	// PS3 ELF 0x156af4: same rounded sine products as SynchronizeTransform.
+	const float32 c = xf1.R.col1.x, s = xf1.R.col1.y;
+	const b2Vec2& lc = m_sweep.localCenter;
+	xf1.position.x = m_sweep.c0.x - std::fmaf(c, lc.x, -b2PpuRound(s * lc.y));
+	xf1.position.y = m_sweep.c0.y - std::fmaf(s, lc.x, b2PpuRound(c * lc.y));
 
 	b2BroadPhase* broadPhase = &m_world->m_contactManager.m_broadPhase;
 	for (b2Fixture* f = m_fixtureList; f; f = f->m_next)

@@ -320,6 +320,7 @@ private:
 	friend class b2GearJoint;
 	friend class b2LineJoint;
 	friend class b2MouseJoint;
+	friend class b2PinJoint;
 	friend class b2PrismaticJoint;
 	friend class b2PulleyJoint;
 	friend class b2RevoluteJoint;
@@ -347,6 +348,7 @@ private:
 
 	void SynchronizeFixtures();
 	void SynchronizeTransform();
+	void UpdateMassCenter(const b2Vec2& center);
 
 	// This is used to prevent connected bodies from colliding.
 	// It may lie, depending on the collideConnected flag.
@@ -639,7 +641,12 @@ inline void b2Body::ApplyImpulse(const b2Vec2& impulse, const b2Vec2& point)
 inline void b2Body::SynchronizeTransform()
 {
 	m_xf.R.Set(m_sweep.a);
-	m_xf.position = m_sweep.c - b2Mul(m_xf.R, m_sweep.localCenter);
+	// PS3 (inlined at e.g. ELF 0x15c8b0): R * localCenter with the negated
+	// sine product rounded, then subtracted from the centre.
+	const float32 c = m_xf.R.col1.x, s = m_xf.R.col1.y;
+	const b2Vec2& lc = m_sweep.localCenter;
+	m_xf.position.x = m_sweep.c.x - std::fmaf(c, lc.x, -b2PpuRound(s * lc.y));
+	m_xf.position.y = m_sweep.c.y - std::fmaf(s, lc.x, b2PpuRound(c * lc.y));
 }
 
 inline void b2Body::Advance(float32 t)
