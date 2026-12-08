@@ -1,6 +1,8 @@
 #include "common.hpp"
 
 #include <cstdio>
+#include <string>
+#include <utility>
 
 int main() {
     const std::string source = R"({"name":"example","frames":[{"duration":0.125},null],"enabled":true})";

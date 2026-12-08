@@ -5,6 +5,9 @@
 #include <filesystem>
 #include <fstream>
 #include <unordered_set>
+#include <iterator>
+#include <system_error>
+#include <utility>
 #include <zlib.h>
 
 namespace {

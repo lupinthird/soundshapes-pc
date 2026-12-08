@@ -11,6 +11,8 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <iterator>
+#include <system_error>
 
 namespace online {
 namespace {

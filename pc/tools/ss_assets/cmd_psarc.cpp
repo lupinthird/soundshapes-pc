@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <cstddef>
+#include <system_error>
 
 namespace ss {
 

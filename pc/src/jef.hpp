@@ -9,6 +9,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <utility>
 
 inline constexpr std::array<const char*, 37> jefRegistry = {{
     "voidAUDIOMODULE&AUDIOMODULE::onVoiceEndFreeEffectChainVOICEIDAUDIOMODULE::CHAINID",

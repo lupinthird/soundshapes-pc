@@ -11,6 +11,8 @@
 #include <fstream>
 #include <type_traits>
 #include <vector>
+#include <string>
+#include <utility>
 
 namespace {
 

@@ -6,6 +6,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <cstdlib>
 
 namespace ss {
 

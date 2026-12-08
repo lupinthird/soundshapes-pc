@@ -1,6 +1,7 @@
 #include "fsa.hpp"
 
 #include <cstring>
+#include <utility>
 #include <png.h>
 
 namespace {

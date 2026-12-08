@@ -1,6 +1,7 @@
 #include "bci.hpp"
 
 #include <cstring>
+#include <algorithm>
 
 namespace ss {
 

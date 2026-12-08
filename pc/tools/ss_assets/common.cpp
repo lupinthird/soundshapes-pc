@@ -13,6 +13,8 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <iterator>
+#include <system_error>
 
 namespace ss {
 

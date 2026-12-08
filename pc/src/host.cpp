@@ -19,6 +19,9 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <cstdlib>
+#include <iterator>
+#include <utility>
 
 struct Aff {
     float a = 1, b = 0, c = 0, d = 1, tx = 0, ty = 0;

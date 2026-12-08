@@ -66,6 +66,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <cfloat>
+#include <climits>
+#include <system_error>
 
 namespace {
 

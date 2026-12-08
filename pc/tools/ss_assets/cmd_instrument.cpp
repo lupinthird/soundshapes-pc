@@ -11,6 +11,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <system_error>
 
 namespace ss {
 

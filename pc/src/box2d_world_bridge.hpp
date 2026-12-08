@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <cstddef>
+#include <string>
 
 class Box2DWorldBridge {
 public:
