@@ -172,6 +172,40 @@ bool loadConfig(const std::filesystem::path& path, Config& config, std::string& 
     return true;
 }
 
+bool saveConfig(const Config& config, std::string& error) {
+    const std::pair<const char*, const std::string*> fields[] = {
+        {"serverUrl", &config.serverUrl}, {"accountId", &config.accountId}, {"onlineId", &config.onlineId},
+        {"email", &config.email}, {"password", &config.password}, {"region", &config.region},
+        {"language", &config.language}, {"imageBaseUrl", &config.imageBaseUrl},
+    };
+    std::string text = "{\n";
+    for (size_t i = 0; i < std::size(fields); ++i)
+        text += "    " + jsonString(fields[i].first) + ": " + jsonString(*fields[i].second) +
+                (i + 1 < std::size(fields) ? ",\n" : "\n");
+    text += "}\n";
+    const auto temp = config.path.string() + ".tmp";
+    {
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        if (!file || !(file << text) || !file.flush()) {
+            error = "cannot write " + temp;
+            return false;
+        }
+    }
+    std::error_code ec;
+    const auto existing = std::filesystem::status(config.path, ec);
+    if (!ec && std::filesystem::exists(existing))
+        std::filesystem::permissions(temp, existing.permissions(), ec);
+    else
+        std::filesystem::permissions(temp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+    ec.clear();
+    std::filesystem::rename(temp, config.path, ec);
+    if (ec) {
+        error = "cannot replace " + config.path.string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
 std::string urlEncode(std::string_view text) {
     static const char* hex = "0123456789ABCDEF";
     std::string out;

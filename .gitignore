@@ -9,3 +9,4 @@ pc/screenshot_comparisons/
 reference/
 *.pdf
 pc/online.json
+pc/display.json
