@@ -69,11 +69,11 @@ build/box2d/%.o: $(BOX2D_DIR)/Box2D/%.cpp
 
 gm_run: build/gm_run
 
-build/gm_run: libgm build/box2d/libbox2d_ps3.a src/gm_run.cpp src/box2d_world_bridge.hpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp
+build/gm_run: libgm build/box2d/libbox2d_ps3.a src/gm_run.cpp src/box2d_world_bridge.hpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/online.cpp src/online.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -DSS_BOX2D_EXPERIMENT -I$(BOX2D_DIR) -I$(GM_ROOT)/platform/linux64 -I$(GM_ROOT)/gm -I$(GM_ROOT)/binds -Isrc \
-	  -o $@ src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp build/libgm.a build/box2d/libbox2d_ps3.a \
-	  $(SYS_LIB_DIRS) $(LDFLAGS)
+	  -o $@ src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/online.cpp build/libgm.a build/box2d/libbox2d_ps3.a \
+	  $(SYS_LIB_DIRS) $(LDFLAGS) $(shell pkg-config --libs libcurl)
 
 psarc_extract: build/psarc_extract
 

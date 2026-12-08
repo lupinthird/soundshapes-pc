@@ -3,7 +3,7 @@
 ## Build
 
 Run from the repository root. The PC code requires a C++20 compiler,
-pkg-config, SDL3 (not SDL2), libpng, FreeType, OpenGL, zlib and pthreads.
+pkg-config, SDL3 (not SDL2), libpng, FreeType, OpenGL, zlib, libcurl and pthreads.
 The bundled GameMonkey engine builds separately as C++14 with
 `-fpermissive`, using its `platform/linux64` headers and excluding
 `gmDebugger.cpp`.

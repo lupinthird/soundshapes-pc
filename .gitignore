@@ -8,3 +8,4 @@ pc/screenshot_comparisons/
 *.elf
 reference/
 *.pdf
+pc/online.json

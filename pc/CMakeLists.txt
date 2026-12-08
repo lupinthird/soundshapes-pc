@@ -65,7 +65,8 @@ target_include_directories(gm PUBLIC
 target_compile_options(gm PRIVATE -fpermissive)
 target_link_libraries(gm PUBLIC m)
 
-add_executable(gm_run src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp)
+find_package(CURL REQUIRED)
+add_executable(gm_run src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/online.cpp)
 target_include_directories(gm_run PRIVATE
   ${SDL3_INCLUDE_DIRS}
   ${PNG_INCLUDE_DIRS}
@@ -77,6 +78,7 @@ target_link_libraries(gm_run PRIVATE
   ${PNG_LIBRARIES}
   OpenGL::GL
   ZLIB::ZLIB
+  CURL::libcurl
   m
 )
 if(SDL3_LIBRARY_DIRS)
