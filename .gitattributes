@@ -1,0 +1,2 @@
+# ed scripts and checksums must keep their exact bytes (CRLF retail lines).
+pc/patches/** -text

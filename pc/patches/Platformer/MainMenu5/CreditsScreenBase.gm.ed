@@ -1,0 +1,113 @@
+1063a
+                if (this.page != this.parent.settingsPage) { return; }
+.
+1048a
+            button.page = this.settingsPage;
+.
+1040a
+        // PC overlay: a settings button whose label is printed every frame.
+        addPCSettingButton = function(text, getLabel) {
+            local button = this.addSettingsButton(text);
+            button.getLabel = getLabel;
+            button.draw = function(drawList, z) {
+                drawList.setColour(GAME_GetSelectedTextColourName());
+                FONTHELPER_SetNormalMediumFont(drawList);
+                drawList.printUntranslated(0, -this.parent.BUTTON_TEXT_HEIGHT / 3.0, 0, this.getLabel(), this.parent.BUTTON_TEXT_HEIGHT, TEXTALIGN_CENTER);
+            };
+            return button;
+        },
+        
+        // PC overlay: edits one online.json field through the host text-entry box.
+        addOnlineSettingButton = function(title, key, isPassword) {
+            local button = this.addPCSettingButton(title, function() {
+                return this.labelText + ": " + PCHost.getOnlineSettingLabel(this.settingKey);
+            });
+            button.labelText = title;
+            button.settingKey = key;
+            button.isPassword = isPassword;
+            button.onButtonRelease = function() {
+                local ime = {
+                    defaultTxt = PCHost.getOnlineSetting(this.settingKey),
+                    titleTxt = this.labelText,
+                    maxLen = 256,
+                    password = this.isPassword
+                };
+                if (Input.openIME(ime) != 0) {
+                    this.parent.imeButton = this;
+                }
+            };
+            button.settingUpdate = button.update;
+            button.update = function(msElapsed) {
+                this.settingUpdate(msElapsed);
+                if (?this.parent.imeButton && this.parent.imeButton == this && Input.getIMEStatus() > 1) {
+                    this.parent.imeButton = null;
+                    PCHost.setOnlineSetting(this.settingKey, Input.getStringIME());
+                }
+            };
+            return button;
+        },
+        
+        // PC overlay: switches between the main and online settings pages.
+        showSettingsPage = function(page) {
+            if (page == "online") {
+                this.settingsButtonList = this.onlineSettingsButtons;
+            } else {
+                this.settingsButtonList = this.mainSettingsButtons;
+            }
+            this.settingsPage = page;
+            this.addButtonInput(this.settingsButtonList);
+            if (page != "online") {
+                this.onlineOptionsButton.select();
+            }
+            Audio.playSound(GetSoundPath()+"/fx/button-high.wav", C4, 0, 0, 0.4);
+        },
+        
+.
+812a
+            // PC overlay: a second page of buttons edits pc/online.json.
+            this.mainSettingsButtons = this.settingsButtonList;
+            this.settingsButtonList = null;
+            this.settingsPage = "online";
+            this.addOnlineSettingButton("Server URL", "serverUrl", false);
+            this.addOnlineSettingButton("Username", "onlineId", false);
+            this.addOnlineSettingButton("Email", "email", false);
+            this.addOnlineSettingButton("Password", "password", true);
+            button = this.addSettingsButton(_("Back"));
+            button.onButtonRelease = function() {
+                this.parent.showSettingsPage("main");
+            };
+            this.onlineSettingsButtons = this.settingsButtonList;
+            this.settingsButtonList = this.mainSettingsButtons;
+            this.settingsPage = "main";
+            
+.
+466,781d
+342,360c
+                return "Fullscreen: Off";
+            });
+            button.onButtonRelease = function() {
+                PCHost.setFullscreen(!PCHost.isFullscreen());
+            };
+            
+            button = this.addSettingsButton(_("Online Options"));
+            this.onlineOptionsButton = button;
+            button.onButtonRelease = function() {
+                this.parent.showSettingsPage("online");
+.
+332,340c
+            
+            button = this.addPCSettingButton(_("Fullscreen"), function() {
+                if (PCHost.isFullscreen()) {
+                    return "Fullscreen: On";
+.
+111,330c
+                PCHost.cycleResolution();
+.
+72,109c
+            // PC overlay: the PS3 Cloud Sync and Delete Cloud Save buttons are
+            // replaced by display and online-service settings from the PC host.
+            this.settingsPage = "main";
+            local button = this.addPCSettingButton(_("Resolution"), function() {
+                return "Resolution: " + PCHost.getResolutionLabel();
+            });
+.

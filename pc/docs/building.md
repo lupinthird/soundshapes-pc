@@ -8,7 +8,7 @@ Visual Studio 2022). All supported targets are 64-bit and little-endian.
 
 ## System dependencies
 
-Install SDL3 (not SDL2), libpng, FreeType, OpenGL development files, zlib and
+Install SDL3 (not SDL2), libpng, OpenGL development files, zlib and
 libcurl. CMake uses package targets, with pkg-config as a fallback for SDL3.
 From the repository root:
 
@@ -52,7 +52,7 @@ Static dependency builds still use operating-system libraries/frameworks
 static, standalone binaries. Windows uses the dynamic MSVC runtime consistently
 with `x64-windows-static-md`; install the matching Visual C++ redistributable.
 When supplying dependencies yourself, `-DSS_STATIC_DEPENDENCIES=ON` requires
-static SDL3, but you must also supply static PNG, FreeType, zlib and curl with
+static SDL3, but you must also supply static PNG, zlib and curl with
 their transitive dependencies.
 
 The CI workflow runs only when started manually (Actions > Build PC hosts >
@@ -72,8 +72,8 @@ and project build directories are not cached.
 
 ## Outputs and gameplay
 
-The executables are `gm_run` (active retail-script runtime), `soundshapes`
-(separate tree-walking runtime), `psarc_extract`, and `ss_assets`.
+The executables are `gm_run` (the retail-script runtime), `psarc_extract`,
+and `ss_assets`.
 Root presets place them in `pc/build-PLATFORM/`; configuring `-S pc`
 places them directly in the selected build directory. Keeping the executable
 one directory below `pc` preserves the runtime's `pc/overlay`, `pc/saves`,

@@ -6,10 +6,12 @@ are built by retail scripts, not host natives:
 - Cloud Sync and Delete Cloud Save: `Platformer/MainMenu5/CreditsScreenBase.gm`
 - Resize Screen (PS3 only): `Platformer/MainMenu5PS3/CreditsScreenPS3.gm`, `setupTabs`
 
-As a trial, modified copies of both files live in `pc/overlay/` and are used
-instead of the archive versions. The archives themselves are unchanged. This
-is still a test: the decision to keep, rewrite or drop these replacement
-scripts is pending.
+As a trial, modified versions of both files are used instead of the archive
+versions. The repository holds only patches (`pc/patches`); `gm_run` applies
+them to the user's own retail scripts and writes the results to `pc/overlay/`,
+which git ignores. The archives themselves are unchanged. This is still a
+test: the decision to keep, rewrite or drop these replacement scripts is
+pending.
 
 ## Loading
 
@@ -17,7 +19,34 @@ When `pc/overlay` exists, `gm_run` mounts it ahead of the archives (beside
 `pc/saves`, i.e. `<build>/../overlay`). `--assets DIR` directories still take
 precedence. Delete or rename `pc/overlay` to get the retail Settings screen back.
 
-## Changes in the copies
+## Patches
+
+Neither the repository nor builds contain retail scripts, modified or not.
+CI builds ship `patches/` (a copy of `pc/patches`), which
+`pc/tools/make_overlay_patches.sh` generates from `pc/overlay` and the
+retail archives:
+
+- `overlay.manifest` lists each archive path with the SHA-256 of the retail
+  script and of the patched result.
+- `<archive path>.ed` is a `diff -e` script: line numbers plus the PC-only
+  lines, without the retail text it deletes or keeps.
+
+At startup, `gm_run` looks for `patches/overlay.manifest` beside the
+executable, then in `pc/patches`. For each entry it reads the script the game
+would load (`patch_data001.psarc` before `game_data.psarc`), checks its
+checksum, applies the ed script, checks the result, and writes it to the
+overlay directory above. All entries must succeed or none are written; an
+older or different game version leaves the retail Settings screen in place.
+The files it wrote are recorded in `overlay/.ss-generated`, so a later patch
+refreshes them, while files it did not write (your own edits) are never
+overwritten.
+
+To change the scripts: run `gm_run` once so it generates `pc/overlay`, edit
+the scripts there, then run `pc/tools/make_overlay_patches.sh` (it needs a
+built `ss_assets`, GNU diff, `sha256sum` and python3) and commit the
+regenerated `pc/patches`. Never commit the `.gm` files themselves.
+
+## Changes in the patched scripts
 
 Main page: Resolution, Fullscreen, Online Options, Reset Local Progress (retail),
 Credits (retail). The retail Home tab and EULA button are unchanged.

@@ -108,9 +108,11 @@ jobs:
           mkdir -p "$stage"
           ext=""
           [ "$RUNNER_OS" = Windows ] && ext=".exe"
-          for exe in gm_run soundshapes psarc_extract ss_assets; do
+          for exe in gm_run psarc_extract ss_assets; do
             cp "pc/build-$PRESET/$exe$ext" "$stage/"
           done
+          # Edits only; gm_run applies them to the user's own retail scripts.
+          cp -R pc/patches "$stage/patches"
           mkdir -p "$RUNNER_TEMP/artifact"
           if [ "$RUNNER_OS" = Windows ]; then
             mv "$stage" "$RUNNER_TEMP/artifact/"

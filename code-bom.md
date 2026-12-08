@@ -21,8 +21,8 @@ Evidence: the pinned registry's port manifests, the installed Linux
 link/symbol records. macOS package selection was also checked with a vcpkg
 dry run; Windows selection below follows the pinned port manifests, not a
 completed native build. No Windows/macOS binary SBOM is implied.
-The inventory applies to the source state containing the multiplatform build
-change (`46bfe68ef6a5c9461d615422b38d249cd09e2587`).
+The inventory applies to the source state after the prototype `soundshapes`
+host and its FreeType dependency were removed.
 
 **The `default` preset and Makefile use system packages, not these pinned
 versions.** OS SDKs, drivers, compiler runtimes, dynamically loaded services,
@@ -53,27 +53,22 @@ selection can omit unused code.
 | Simple DirectMedia Layer (`sdl3`) | **3.4.22** | Windowing, input, audio, OS integration |
 | libpng (`libpng`) | **1.6.59#1** | PNG decoding/encoding |
 | zlib (`zlib`) | **1.4** | PSARC/level compression and PNG/curl dependencies |
-| FreeType (`freetype`) | **2.15.0** | Font rendering |
-| Brotli (`brotli`) | **1.2.1** | FreeType WOFF2 decompression; decoder/common libraries |
-| bzip2 (`bzip2`) | **1.0.8#6** | FreeType compressed fonts; the package also builds its command-line tool |
 | libcurl (`curl`) | **8.23.0** | `gm_run` online-service HTTP(S) |
 | OpenSSL (`openssl`) | **3.5.10** | curl TLS on **Linux/macOS only**; `libssl` and `libcrypto` |
 
-FreeType features: `brotli,bzip2,png,zlib`. curl features: `ssl`, selecting
+curl features: `ssl`, selecting
 `openssl` on Linux/macOS or `sspi`/Schannel on Windows. The manifest does
 not enable curl's optional HTTP/2, HTTP/3, c-ares, SSH, or LDAP features.
 
 | Executable | Direct third-party link targets, before transitive dependencies |
 |---|---|
-| `gm_run` | GameMonkey, Box2D, SDL3, libpng, FreeType, curl, zlib, OpenGL, threads |
-| `soundshapes` | SDL3, libpng, FreeType, zlib, OpenGL, threads; uses the project's separate interpreter |
+| `gm_run` | GameMonkey, Box2D, SDL3, libpng, curl, zlib, OpenGL, threads |
 | `ss_assets` | SDL3, libpng, zlib, OpenGL, threads through shared media/VFS targets |
 | `psarc_extract` | zlib |
 
-A CMake link dependency does not prove that code was retained: for example,
-the inspected Linux `gm_run` linked FreeType's target but had no
-`FT_Init_FreeType` symbol. Keep the broader build inventory when triaging;
-use the exact release binary to determine inclusion/reachability.
+A CMake link dependency does not prove that code was retained. Keep the
+broader build inventory when triaging; use the exact release binary to
+determine inclusion/reachability.
 
 ### Code embedded inside dependency source trees
 
@@ -136,6 +131,7 @@ broader than the executable's contents.
 
 | Component / port | Version | Area |
 |---|---|---|
+| bzip2 (`bzip2`) | **1.0.8#6** | X11 library build dependency; not linked into the executables |
 | Expat (`expat`) | **2.11.0** | D-Bus XML |
 | FFTW (`fftw3`) | **3.3.11#1** | PulseAudio dependency |
 | gettext (`gettext`) | **0.22.5#4** | Localization tools/integration |

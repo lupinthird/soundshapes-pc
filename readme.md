@@ -7,8 +7,7 @@ It is not affiliated with or endorsed by Sony or the original developers.
 
 The host runs the game's existing GameMonkey scripts and assets, supplying
 the rendering, audio, input, physics, and native APIs they expect. It is not
-a ground-up recreation of the game. The active runtime is **`gm_run`**;
-the executable named `soundshapes` is a separate, experimental interpreter.
+a ground-up recreation of the game. The runtime is **`gm_run`**.
 Compatibility and exact PS3 behavior are still being developed.
 
 **The current asset-loading path targets PS3 data.** Owning the Vita or PS4
@@ -53,7 +52,7 @@ or SDK.
 
 The platform presets below use a pinned
 [vcpkg](https://github.com/microsoft/vcpkg) dependency baseline. Configure
-installs SDL3, libpng, FreeType, curl, zlib, and their dependencies
+installs SDL3, libpng, curl, zlib, and their dependencies
 automatically. These libraries are linked statically; OS libraries,
 frameworks, graphics drivers, and compiler runtimes are still required.
 See [code-bom.md](code-bom.md) for versions and platform dependencies.
@@ -138,7 +137,7 @@ macOS; its presence alone is not evidence that a run passed.
 
 ### Using system-installed libraries instead
 
-Install the development packages for SDL3 (not SDL2), libpng, FreeType,
+Install the development packages for SDL3 (not SDL2), libpng,
 OpenGL, zlib, curl, and platform threading support, then run:
 
 ```sh
@@ -170,7 +169,13 @@ For a differently located archive, append
 `--psarc "/path/to/game_data.psarc"`. A graphical session and a compatible
 OpenGL driver are required. Normal startup follows the game's menu path.
 Saves normally go in `pc/saves`; `--save-dir PATH` selects another directory.
-Keep `pc/overlay` in place: the host discovers it beside the build directory.
+The PC Settings screen (resolution, fullscreen, online options) is shipped as
+patches, not game scripts: `pc/patches` in the repository, and a `patches/`
+folder beside the executables in CI builds. On first run, `gm_run` applies
+them to your own retail Settings scripts and writes the results to `overlay/`
+one level above the executable's folder (`pc/overlay` for a source build).
+This needs the updated game data (`patch_data001.psarc`).
+See [the settings overlay notes](pc/docs/settings-overlay.md).
 
 Each build also produces `psarc_extract` and `ss_assets` tools.
 See [command-line options](pc/docs/command-line.md),

@@ -3,7 +3,6 @@ saves/
 pc/screenshots/
 pc/build/
 pc/build-*/
-pc/soundshapes
 pc/screenshot_comparisons/
 *.o
 *.elf
@@ -11,6 +10,8 @@ reference/
 *.pdf
 pc/online.json
 pc/display.json
+# Generated at runtime from pc/patches and the user's own retail scripts.
+pc/overlay/
 /vcpkg/
 /vcpkg_installed/
 /CMakeUserPresets.json

@@ -5,7 +5,6 @@
   "dependencies": [
     "sdl3",
     "libpng",
-    "freetype",
     {
       "name": "curl",
       "default-features": false,

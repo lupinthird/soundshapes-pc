@@ -1,5 +1,5 @@
 # Context: GameMonkey Script C++ Interpreter Host
-- Project Role: Developer implementing a C++ host environment (`host.cpp`) to execute legacy GameMonkey (GM) scripts.
+- Project Role: Developer implementing a C++ host environment (`pc/src/gm_run.cpp`) to execute legacy GameMonkey (GM) scripts.
 - Architecture: Porting from PS3 to modern PC (x86_64, little-endian).
 - Focus: Writing C++ bindings, VM execution hooks, and bridge logic. Do NOT modify the `.gm` scripts themselves.
 

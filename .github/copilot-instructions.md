@@ -5,7 +5,7 @@
 Run from the repository root. Prefer CMake 3.21+ and Ninja for Linux,
 Windows and macOS builds; see `pc/docs/building.md` for platform presets
 and static vcpkg dependencies. The PC code requires a C++20 compiler,
-SDL3 (not SDL2), libpng, FreeType, OpenGL, zlib, libcurl and platform threads.
+SDL3 (not SDL2), libpng, OpenGL, zlib, libcurl and platform threads.
 The bundled GameMonkey engine builds separately as C++14, using its
 portable 64-bit `platform/linux64` headers and excluding `gmDebugger.cpp`.
 
@@ -19,15 +19,14 @@ make -C pc psarc_extract
 make -C pc ss_assets
 make -C pc
 cmake -S pc -B pc/build
-cmake --build pc/build --target soundshapes
+cmake --build pc/build --target gm_run
 ```
 
-Both hosts accept `--psarc PATH`; normal gameplay requires the retail archive
+`gm_run` accepts `--psarc PATH`; normal gameplay requires the retail archive
 at `gamedata/NPUA80543/USRDIR/game_data.psarc` and a graphical session.
 After modifying bundled engine code, use `make -C pc -B gm_run`: the
 Makefile's `build/libgm.a` rule does not track engine source dependencies.
-CMake tracks engine sources and includes the active runtime's FreeType and
-Box2D dependencies. Both build systems enable `-Wall -Wextra` on GCC/Clang.
+CMake tracks engine sources and includes the runtime's Box2D dependency. Both build systems enable `-Wall -Wextra` on GCC/Clang.
 
 ## Architecture
 
@@ -54,10 +53,6 @@ building only the PC-side runtime support needed to run them unchanged.
   During play (not edit mode), TAB freezes simulation/audio and lets arrows
   activate adjacent screens that exist in Main's `screenData`; TAB/Esc returns
   to the original screen.
-- **Separate runtime:** `main.cpp` + `host.cpp` + `gm.cpp` build `soundshapes`.
-  `App` owns a custom tree-walking VM and host services. Its `Value`/`NativeFn`
-  API is not the bundled VM's `gmVariable`/`gmThread` API. `host.cpp` is a
-  read-only behavioral reference for active-host parity work.
 - **Shared services:** `vfs.cpp` reads PSARC assets; `draw.cpp` queues textured
   triangle commands and flushes them through SDL3/OpenGL; `audio.cpp` decodes
   samples and mixes voices through SDL3; `fsa.cpp` decodes animation frames
@@ -71,6 +66,10 @@ building only the PC-side runtime support needed to run them unchanged.
 
 - Do not modify any PS3 scripts, including retail `.gm` files inside PSARC. Implement
   missing behavior through C++ natives, VM compatibility, or host bridge logic.
+  Never commit retail `.gm` scripts (or modified copies). PC-only script
+  changes ship as `diff -e` patches in `pc/patches`, which `gm_run` applies to
+  the user's own scripts into the git-ignored `pc/overlay`; regenerate them
+  with `pc/tools/make_overlay_patches.sh`.
   Incorporate `.cursorrules` and confirm behavior in `gm_run.cpp`.
 - Bundled-VM bindings use `int GM_CDECL name(gmThread* a_thread)`, validate
   arguments with the existing GM helpers, push script return values onto the

@@ -2,6 +2,7 @@
 #include "draw.hpp"
 #include "fsa.hpp"
 #include "jef.hpp"
+#include "overlay_patch.hpp"
 #include "gmFunctionObject.h"
 #include "gmIncGC.h"
 #include "gmMachine.h"
@@ -60,9 +61,6 @@
 #include <random>
 #include <sstream>
 #include <string>
-
-#include <ft2build.h>
-#include FT_FREETYPE_H
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28775,10 +28773,6 @@ int main(int argc, char** argv) {
     }
     if (fullscreenArg) g_display.fullscreen = fullscreen;
     else fullscreen = g_display.fullscreen;
-    // Loose script overrides (for example a modified settings screen) take
-    // precedence over the archives; explicit --assets directories win over it.
-    if (std::error_code ec; std::filesystem::is_directory(pcRoot / "overlay", ec))
-        assetDirectories.insert(assetDirectories.begin(), (pcRoot / "overlay").string());
     if (!communityLevels.empty()) {
         if (levelPathSpecified || level.empty() || level == "." || level == ".." ||
             level.find_first_of("/\\") != std::string::npos) {
@@ -28792,9 +28786,30 @@ int main(int argc, char** argv) {
     setAutoLoad(level, levelPath, mode);
     const std::string archive = findPsarc(psarc);
     std::string mountError;
-    if (!vfs.mountAssets(archive, patches, assetDirectories, discoverPatch, mountError)) {
+    if (!vfs.mountAssets(archive, patches, {}, discoverPatch, mountError)) {
         std::fprintf(stderr, "%s\n", mountError.c_str());
         return 1;
+    }
+    // Shipped builds carry PC-only edits as patches; rebuild the overlay
+    // scripts from the user's own archives before mounting it.
+    {
+        const std::filesystem::path exeDir = std::filesystem::path(argv[0]).parent_path();
+        for (const auto& patchDir : {exeDir / "patches", pcRoot / "patches"}) {
+            if (std::error_code ec; std::filesystem::exists(patchDir / "overlay.manifest", ec)) {
+                overlay_patch::install(vfs, patchDir, pcRoot / "overlay");
+                break;
+            }
+        }
+    }
+    // Loose script overrides (for example the modified settings screen) take
+    // precedence over the archives; explicit --assets directories win over it.
+    if (std::error_code ec; std::filesystem::is_directory(pcRoot / "overlay", ec))
+        assetDirectories.insert(assetDirectories.begin(), (pcRoot / "overlay").string());
+    for (const auto& dir : assetDirectories) {
+        if (!vfs.mountDirectory(dir)) {
+            std::fprintf(stderr, "failed to mount asset directory: %s\n", dir.c_str());
+            return 1;
+        }
     }
     if (!communityLevels.empty()) {
         if (!vfs.mountCommunityLevels(communityLevels)) {
@@ -28847,7 +28862,7 @@ int main(int argc, char** argv) {
     machine.GetGC()->SetDestructPerIncrement(8192);
     machine.SetAutoMemoryUsage(false);
     ScriptGcPacer gcPacer;
-    // Retail scripts use true/false as literals (see pc/src/gm.cpp). GameMonkey compiles them as globals.
+    // Retail scripts use true/false as literals; GameMonkey compiles them as globals.
     machine.GetGlobals()->Set(&machine, "true", gmVariable(1));
     machine.GetGlobals()->Set(&machine, "false", gmVariable(0));
     machine.GetGlobals()->Set(&machine, "OSID_PS3", gmVariable(1));

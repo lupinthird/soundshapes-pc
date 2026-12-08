@@ -1,0 +1,9 @@
+200a
+            if (this.parent.settingsPage == "online") {
+                this.parent.showSettingsPage("main");
+                return;
+            }
+.
+124,137c
+        // PC overlay: Resize Screen is replaced by the host resolution setting.
+.
