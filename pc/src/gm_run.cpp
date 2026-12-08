@@ -21911,21 +21911,22 @@ bool segmentEdge(float x0, float y0, float x1, float y1, float ax, float ay, flo
     return true;
 }
 
+// b2CircleShape::RayCast (Box2D 2.1): only the entry root counts. A ray leaving
+// the circle from its surface (Player.gm's hang block rays start exactly on the
+// player's own circle) must not report an exit hit at lambda 0.
 bool segmentCircle(float x0, float y0, float x1, float y1, float cx, float cy, float radius, float& lambda, float& nx, float& ny) {
-    const float dx = x1 - x0, dy = y1 - y0;
-    const float fx = x0 - cx, fy = y0 - cy;
-    const float a = dx * dx + dy * dy;
-    if (a < 1.0e-8f) return false;
-    const float b = 2.0f * (fx * dx + fy * dy);
-    const float c = fx * fx + fy * fy - radius * radius;
-    const float disc = b * b - 4.0f * a * c;
-    if (disc < 0.0f) return false;
-    const float root = std::sqrt(disc);
-    float t = (-b - root) / (2.0f * a);
-    if (t < 0.0f || t > 1.0f) t = (-b + root) / (2.0f * a);
-    if (t < 0.0f || t > 1.0f) return false;
-    float hx = x0 + dx * t - cx;
-    float hy = y0 + dy * t - cy;
+    const float rx = x1 - x0, ry = y1 - y0;
+    const float sx = x0 - cx, sy = y0 - cy;
+    const float b = sx * sx + sy * sy - radius * radius;
+    const float c = sx * rx + sy * ry;
+    const float rr = rx * rx + ry * ry;
+    const float sigma = c * c - rr * b;
+    if (sigma < 0.0f || rr < FLT_EPSILON) return false;
+    float t = -(c + std::sqrt(sigma));
+    if (!(0.0f <= t && t <= rr)) return false;
+    t /= rr;
+    float hx = x0 + rx * t - cx;
+    float hy = y0 + ry * t - cy;
     const float len = std::hypot(hx, hy);
     if (len < 1.0e-5f) return false;
     lambda = t;
@@ -22053,9 +22054,24 @@ int raycastQuery(gmThread* a_thread, RaycastScope scope, RaycastResult resultKin
             float lambda, nx, ny;
             if (shape.radius > 0 && segmentCircle(x0, y0, x1, y1, shape.x, shape.y, shape.radius, lambda, nx, ny))
                 accept(lambda, nx, ny);
+            // Like b2PolygonShape::RayCast, closed polygons only report faces the
+            // ray enters; leaving from the surface is not a hit.
+            float winding = 0;
+            if (shape.polygon.size() >= 3)
+                for (size_t edge = 0; edge < shape.polygon.size(); ++edge) {
+                    const auto& a = shape.polygon[edge];
+                    const auto& b = shape.polygon[(edge + 1) % shape.polygon.size()];
+                    winding += a.first * b.second - a.second * b.first;
+                }
             for (size_t edge = 0; edge < shape.polygon.size(); ++edge) {
                 const auto& a = shape.polygon[edge];
                 const auto& b = shape.polygon[(edge + 1) % shape.polygon.size()];
+                if (winding != 0) {
+                    const float sx = b.first - a.first, sy = b.second - a.second;
+                    const float outward = winding > 0 ? sy * (x1 - x0) - sx * (y1 - y0)
+                                                      : sx * (y1 - y0) - sy * (x1 - x0);
+                    if (outward >= 0) continue;
+                }
                 if (segmentEdge(x0, y0, x1, y1, a.first, a.second, b.first, b.second, lambda, nx, ny))
                     accept(lambda, nx, ny);
             }
