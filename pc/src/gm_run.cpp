@@ -2729,6 +2729,7 @@ struct HostSaveRequest {
     int capacity = 0;
 };
 std::vector<HostSaveRequest> g_saveRequests;
+std::string g_onlineLevelLabel;
 struct LegacySaveRequest {
     std::string name;
     std::string bytes;
@@ -15033,6 +15034,8 @@ int scaleTransposeBound(gmThread* thread, bool top) {
 int GM_CDECL gm_scaleTransposeBottom(gmThread* thread) { return scaleTransposeBound(thread, false); }
 int GM_CDECL gm_scaleTransposeTop(gmThread* thread) { return scaleTransposeBound(thread, true); }
 
+int GM_CDECL gm_groundCountOnScreen(gmThread* a_thread);
+
 void installProcessMethods(gmMachine& machine, const gmVariable& self) {
     if (self.m_type != GM_TABLE) return;
     auto* table = (gmTableObject*)GM_MOBJECT(&machine, self.m_value.m_ref);
@@ -15084,6 +15087,9 @@ void installProcessMethods(gmMachine& machine, const gmVariable& self) {
     }
     if (table->Get(&machine, "testDraw").m_type == GM_FUNCTION) installMethod(&machine, table, "testfn", gm_playerTestFn);
     const gmVariable processName = table->Get(&machine, "_hostProc");
+    if (processName.m_type == GM_STRING &&
+        std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, processName.m_value.m_ref))->GetString(), "Platformer_GroundProcessNEW") == 0)
+        installMethod(&machine, table, "getGroundCountOnScreen", gm_groundCountOnScreen);
     if (processName.m_type == GM_STRING &&
         std::strcmp(((gmStringObject*)GM_MOBJECT(&machine, processName.m_value.m_ref))->GetString(), "Platformer_ScaleOfTheWorld") == 0) {
         installMethod(&machine, table, "getNoteIndexWithPositionAndOffset", gm_scaleNoteIndex);
@@ -21103,6 +21109,51 @@ bool geometryCandidates(gmMachine* machine, const HostBounds& query, std::vector
     return true;
 }
 
+// GroundProcessNEW.getGroundCountOnScreen (ELF 0x1d0920 -> 0x1ced4c). Registration
+// (0x1cd798) files each unselected ground under every screen from floor(min*k) to
+// floor(max*k) of its body AABB, k being 1/screen size; this returns that list's
+// length. Main adds it to a screen's entity cost, so terrain-only screens are not
+// "the void" (entering two void screens in a row kills the player).
+int GM_CDECL gm_groundCountOnScreen(gmThread* a_thread) {
+    GM_CHECK_NUM_PARAMS(2);
+    GM_CHECK_INT_PARAM(sx, 0);
+    GM_CHECK_INT_PARAM(sy, 1);
+    gmMachine* machine = a_thread->GetMachine();
+    constexpr float kx = 0.025614753f, ky = 0.045537338f;  // ELF 0x1cd778, 0x1cd780
+    const HostBounds query{(float)sx / kx, (float)sy / ky, (float)(sx + 1) / kx, (float)(sy + 1) / ky};
+    std::vector<int> slots;
+    int count = 0;
+    if (geometryCandidates(machine, query, slots)) {
+        const EntityGeometryIndex& index = geometryIndex();
+        std::unordered_set<gmTableObject*> seen;
+        const int selectedBit = (int)fieldFloat(machine->GetGlobals(), machine, "SELECTED_ENTITY_DESCRIPTION", 0);
+        for (const int slot : slots) {
+            gmTableObject* shell = index.slots[slot];
+            gmTableObject* behavior = behaviorForEntityShell(machine, shell);
+            if (!behavior || !seen.insert(behavior).second) continue;
+            const auto found = index.entries.find(shell);
+            if (found == index.entries.end()) continue;
+            const HostBounds& b = found->second.bounds;
+            if ((int)std::floor(b[0] * kx) > sx || (int)std::floor(b[2] * kx) < sx ||
+                (int)std::floor(b[1] * ky) > sy || (int)std::floor(b[3] * ky) < sy) continue;
+            bool ground = false;
+            const gmThread::State state = callEntityGroundMethod(*machine, shell, ground);
+            if (state != gmThread::KILLED) {
+                if (failed(state)) dumpLog(*machine);
+                continue;
+            }
+            if (!ground) continue;
+            if (selectedBit != 0) {
+                const int bits = (int)fieldFloat(shell, machine, "descriptionBits", fieldFloat(behavior, machine, "descriptionBits", 0));
+                if ((bits & selectedBit) == selectedBit) continue;
+            }
+            ++count;
+        }
+    }
+    a_thread->PushInt(count);
+    return GM_OK;
+}
+
 // EntityManager.getEntitiesNear/getEntitiesRoughlyWithin query the physics
 // broadphase: each entity owning a live fixture whose fat AABB overlaps the box
 // is reported once. Entities without bodies (including culled ones) are absent.
@@ -26343,10 +26394,19 @@ void logLevelEntitySummary(gmMachine& machine, const gmVariable& active) {
     main->Set(&machine, "_hostSummaryLogged", gmVariable(1));
     g_tutorialMessageCount = tutorialMsgs;
     char nameBuffer[256], pathBuffer[256];
-    const char* level = main->Get(&machine, "levelName").AsString(&machine, nameBuffer, sizeof(nameBuffer));
+    const gmVariable levelName = main->Get(&machine, "levelName");
+    const char* level = levelName.AsString(&machine, nameBuffer, sizeof(nameBuffer));
     const char* path = main->Get(&machine, "levelDirName").AsString(&machine, pathBuffer, sizeof(pathBuffer));
-    std::fprintf(stdout, "LEVEL ENTITIES: count=%d TutorialMessage=%d level=%s path=%s/%s.json.z\n", count, tutorialMsgs,
-                 level, path, level);
+    char modeBuffer[64];
+    const gmVariable modeVar = main->Get(&machine, "mode");
+    const char* mode = modeVar.m_type == GM_STRING ? modeVar.AsString(&machine, modeBuffer, sizeof(modeBuffer)) : "";
+    if (levelName.m_type == GM_NULL && std::strcmp(mode, "playOnline") == 0)
+        // Retail streams online "Play" levels straight into Main.configure(null, null, "playOnline", ...).
+        std::fprintf(stdout, "LEVEL ENTITIES: count=%d TutorialMessage=%d level=(streamed online) %s\n", count,
+                     tutorialMsgs, g_onlineLevelLabel.empty() ? "" : g_onlineLevelLabel.c_str());
+    else
+        std::fprintf(stdout, "LEVEL ENTITIES: count=%d TutorialMessage=%d level=%s path=%s/%s.json.z\n", count, tutorialMsgs,
+                     level, path, level);
     for (const auto& entry : counts) {
         if (procIsTutorialMessage(entry.first.c_str()) || std::strstr(entry.first.c_str(), "Tutorial"))
             std::fprintf(stdout, "  %s x%d\n", entry.first.c_str(), entry.second);
@@ -27383,7 +27443,20 @@ int GM_CDECL gm_wmGetLevelData(gmThread* a_thread) {
     ONLINE_REQUIRE(5);
     OnlineCall call;
     call.mode = OnlineMode::LevelData;
-    return onlineSubmit(a_thread, onlineGet(onlineContentPath(a_thread, "level")), call);
+    online::Request request = onlineGet(onlineContentPath(a_thread, "level"));
+    // Streamed ("playOnline") levels reach Main.configure without a name; keep the
+    // requested title/ID for the host's level summary.
+    g_onlineLevelLabel = request.url;
+    if (a_thread->ParamType(1) == GM_TABLE) {
+        gmMachine* machine = a_thread->GetMachine();
+        gmTableObject* data = a_thread->ParamTable(1);
+        char title[256], id[128];
+        const gmVariable name = data->Get(machine, "levelName"), levelId = data->Get(machine, "levelID");
+        if (name.m_type == GM_STRING || levelId.m_type != GM_NULL)
+            g_onlineLevelLabel = std::string(name.m_type == GM_STRING ? name.AsString(machine, title, sizeof(title)) : "?") +
+                " id=" + levelId.AsString(machine, id, sizeof(id)) + " url=" + request.url;
+    }
+    return onlineSubmit(a_thread, std::move(request), call);
 }
 
 int GM_CDECL gm_wmGetSoundData(gmThread* a_thread) {
