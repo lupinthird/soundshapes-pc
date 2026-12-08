@@ -389,6 +389,18 @@ Observed by the user; outstanding confirmations are noted below:
   friction, restitution and angular response. Sensor-cached boxes are
   excluded. Traced runs now show both kickers' boxes slowing on the shelf and
   falling down the corridor.
+- In sticky mode the player often stuck on bumpy surfaces and steep walls, or
+  failed to attach to ceilings (downloaded level 13, screen 0 ceiling).
+  `Player.gm` `checkHangTime` blocks a walk direction if any of three
+  2·`BACK_CONVERSION` rays hits. Those rays start exactly on the player's own
+  circle (`myPos + dir*radius`). The host's `segmentCircle` fell back to the
+  exit root, so float rounding let the middle ray hit `Platformer_Player` at
+  lambda 0. Both tangents were then blocked, leaving no `bestWalkDir`. Fixed:
+  circle rays use only the Box2D entry root (`a = -(c+√σ)`, `0 ≤ a ≤ rr`).
+  Starts inside a circle still follow the ELF hit-2 rule, ignored unless
+  `alreadyColliding`. Closed polygons report only faces the ray enters, as
+  in `b2PolygonShape::RayCast`. Level 13 now attaches to the ceiling on contact
+  and walks its full length. The former floor-ledge stall at x≈−2 is gone.
 
 ## Verified engine parameters
 
