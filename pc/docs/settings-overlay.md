@@ -45,3 +45,13 @@ Labels are printed every frame with `printUntranslated`, so they are English onl
   `getOnlineSettingLabel` and `setOnlineSetting`.
 - Display choices are saved in `pc/display.json` (ignored by git).
   `--resolution`, `--fullscreen` and `--windowed` override it for that run.
+
+## Quitting
+
+Escape or SELECT on the main menu's Home screen opens the retail Yes/No popup
+(`GenericYesNoProcess`, called from the host). Yes calls `PCHost.quit()` and the
+host leaves its main loop as if the window were closed. The key that opens the
+prompt is held back until released so its release cannot answer the popup.
+Elsewhere (other menu screens, popups, gameplay) Escape keeps its retail role.
+This is built into `gm_run` and works with or without `pc/overlay`.
+
