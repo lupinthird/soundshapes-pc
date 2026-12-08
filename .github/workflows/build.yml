@@ -93,8 +93,40 @@ jobs:
         if: runner.os == 'Windows'
         run: '& "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics'
       - run: cmake --preset ${{ matrix.preset }}
-      - run: cmake --build --preset ${{ matrix.preset }} --parallel 2
+      - name: Build
+        id: build
+        run: cmake --build --preset ${{ matrix.preset }} --parallel 2
       - run: ctest --preset ${{ matrix.preset }}
+      - name: Stage build artifact
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          name="soundshapes-$PRESET"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage"
+          ext=""
+          [ "$RUNNER_OS" = Windows ] && ext=".exe"
+          for exe in gm_run soundshapes psarc_extract ss_assets; do
+            cp "pc/build-$PRESET/$exe$ext" "$stage/"
+          done
+          mkdir -p "$RUNNER_TEMP/artifact"
+          if [ "$RUNNER_OS" = Windows ]; then
+            mv "$stage" "$RUNNER_TEMP/artifact/"
+          else
+            # Artifact zips drop Unix permissions; a tarball keeps binaries executable.
+            tar -czf "$RUNNER_TEMP/artifact/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
+          fi
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+      - name: Upload build artifact
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/artifact/
+          if-no-files-found: error
+          retention-days: 14
       - name: Save vcpkg packages and downloads
         if: ${{ !cancelled() && steps.vcpkg-cache.outcome == 'success' }}
         uses: actions/cache/save@v4
