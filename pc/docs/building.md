@@ -55,9 +55,20 @@ When supplying dependencies yourself, `-DSS_STATIC_DEPENDENCIES=ON` requires
 static SDL3, but you must also supply static PNG, FreeType, zlib and curl with
 their transitive dependencies.
 
-The CI workflow builds all executables and runs the GameMonkey compatibility
-and recursive asset JSON smoke tests natively on Linux, Windows and Apple
-Silicon macOS. Retail assets are not required for these tests.
+The CI workflow runs only when started manually (Actions > Build PC hosts >
+Run workflow), with a checkbox per platform. It builds all executables and
+runs the GameMonkey compatibility and recursive asset JSON smoke tests
+natively on the selected Linux, Windows and Apple Silicon macOS runners.
+Retail assets are not required for these tests.
+
+CI caches vcpkg's compiled packages and downloaded sources/tools separately
+for each runner OS, architecture, and preset. The first run builds dependencies;
+later runs reuse packages whose vcpkg ABI hashes match, rebuilding when the
+compiler, features, or dependencies change. Cache snapshots are saved even
+when a later build or test fails (but not when cancelled). Older snapshots
+can seed builds after manifest changes; vcpkg still checks compatibility.
+GitHub may evict caches under its storage/retention limits. System packages
+and project build directories are not cached.
 
 ## Outputs and gameplay
 

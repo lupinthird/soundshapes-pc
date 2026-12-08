@@ -1,28 +1,58 @@
 name: Build PC hosts
 
+# Manual only: Actions > Build PC hosts > Run workflow, then tick platforms.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      linux:
+        description: Build Linux x64
+        type: boolean
+        default: false
+      windows:
+        description: Build Windows x64
+        type: boolean
+        default: true
+      macos:
+        description: Build macOS (Apple Silicon)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          LINUX: ${{ inputs.linux }}
+          WINDOWS: ${{ inputs.windows }}
+          MACOS: ${{ inputs.macos }}
+        run: |
+          entries=()
+          [ "$LINUX" = true ] && entries+=('{"os":"ubuntu-24.04","preset":"linux"}')
+          [ "$WINDOWS" = true ] && entries+=('{"os":"windows-latest","preset":"windows"}')
+          [ "$MACOS" = true ] && entries+=('{"os":"macos-15","preset":"macos"}')
+          if [ ${#entries[@]} -eq 0 ]; then
+            echo "::error::Select at least one platform."
+            exit 1
+          fi
+          echo "matrix=[$(IFS=,; echo "${entries[*]}")]" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: select
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            preset: linux
-          - os: windows-latest
-            preset: windows
-          - os: macos-14
-            preset: macos
+        include: ${{ fromJSON(needs.select.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     env:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.vcpkg-cache/downloads
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.vcpkg-cache/archives,readwrite
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux development headers
@@ -33,12 +63,29 @@ jobs:
       - name: Enable MSVC
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
+      - name: Restore project vcpkg path
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"VCPKG_ROOT=$env:GITHUB_WORKSPACE/vcpkg" >> $env:GITHUB_ENV'
       - name: Checkout pinned vcpkg
         uses: actions/checkout@v4
         with:
           repository: microsoft/vcpkg
           ref: fc07ea0b24fc2c8d8a6524f7e148b81a6286ab21
           path: vcpkg
+      - name: Create vcpkg cache directories
+        shell: bash
+        run: mkdir -p "$VCPKG_DOWNLOADS" "$GITHUB_WORKSPACE/.vcpkg-cache/archives"
+      - name: Restore vcpkg packages and downloads
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .vcpkg-cache
+          # A new snapshot can include packages rebuilt after runner/toolchain updates.
+          key: vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-${{ matrix.preset }}-${{ hashFiles('vcpkg.json', 'CMakePresets.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-${{ matrix.preset }}-${{ hashFiles('vcpkg.json', 'CMakePresets.json') }}-
+            vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-${{ matrix.preset }}-
       - name: Bootstrap vcpkg (Unix)
         if: runner.os != 'Windows'
         run: "$VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics"
@@ -48,3 +95,9 @@ jobs:
       - run: cmake --preset ${{ matrix.preset }}
       - run: cmake --build --preset ${{ matrix.preset }} --parallel 2
       - run: ctest --preset ${{ matrix.preset }}
+      - name: Save vcpkg packages and downloads
+        if: ${{ !cancelled() && steps.vcpkg-cache.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}

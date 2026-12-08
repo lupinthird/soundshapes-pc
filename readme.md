@@ -132,8 +132,9 @@ commands. The host requests an OpenGL 4.1 core context on macOS and OpenGL
 These are the configured native build paths, not a guarantee of gameplay
 parity on every platform. Linux has been built and run locally; Windows
 and macOS also need native build/runtime verification. The
-[CI workflow](.github/workflows/build.yml) is configured for Linux, Windows,
-and Apple Silicon macOS; its presence alone is not evidence that a run passed.
+[CI workflow](.github/workflows/build.yml) is started manually from the
+Actions tab, with a checkbox for each of Linux, Windows, and Apple Silicon
+macOS; its presence alone is not evidence that a run passed.
 
 ### Using system-installed libraries instead
 

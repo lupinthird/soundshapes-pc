@@ -265,7 +265,7 @@ OpenSSL. SDL's Linux feature tree does not apply.
 Framework/runtime versions follow the exact **Xcode/Command Line Tools,
 macOS SDK, deployment target, and macOS build**. None is pinned here; no
 native macOS binary was available to audit its final framework set.
-`macos-14` selects a CI OS image, not a fixed Xcode/SDK revision.
+`macos-15` selects a CI OS image, not a fixed Xcode/SDK revision.
 
 ## Build tools and helpers
 
