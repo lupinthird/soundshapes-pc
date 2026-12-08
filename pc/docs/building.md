@@ -1,0 +1,86 @@
+# Building the PC hosts
+
+CMake supports native Linux, Windows and macOS builds, including Intel and
+Apple Silicon Macs. It generates build files for the selected compiler; it
+does not supply a cross-compiler or an SDK for another operating system.
+Use CMake 3.21+, Ninja and a C++20 compiler (GCC, Clang, Apple Clang or modern
+Visual Studio 2022). All supported targets are 64-bit and little-endian.
+
+## System dependencies
+
+Install SDL3 (not SDL2), libpng, FreeType, OpenGL development files, zlib and
+libcurl. CMake uses package targets, with pkg-config as a fallback for SDL3.
+From the repository root:
+
+```sh
+cmake --preset default
+cmake --build --preset default
+ctest --preset default
+```
+
+Nonstandard dependency prefixes can be supplied with `-DCMAKE_PREFIX_PATH=...`.
+The existing `cmake -S pc -B pc/build` entry point also works. For generators
+such as Visual Studio, pass `--config Release` to the build and `-C Release`
+to CTest.
+
+## Static dependencies on each platform
+
+Clone [vcpkg](https://github.com/microsoft/vcpkg), check out the revision in
+the root `vcpkg.json`'s `builtin-baseline`, and run `bootstrap-vcpkg.sh`
+(Linux/macOS) or `bootstrap-vcpkg.bat` (Windows). Set `VCPKG_ROOT` to that
+checkout. The manifest installs dependencies automatically during configure.
+On Linux, vcpkg also needs zip/unzip, autoconf, autoconf-archive, automake,
+libtool and the system OpenGL/windowing/audio development headers; the
+Linux step in `.github/workflows/build.yml` lists the Ubuntu packages.
+On Windows, run from an **x64 Native Tools Command Prompt** or equivalent
+Visual Studio developer shell with Ninja on PATH.
+
+Use `windows`, `linux`, `macos` (Apple Silicon), or `macos-x64` (Intel) in
+place of `PLATFORM` below:
+
+```sh
+cmake --preset PLATFORM
+cmake --build --preset PLATFORM
+ctest --preset PLATFORM
+```
+
+These presets select static vcpkg libraries and require SDL3's static target.
+GameMonkey, the bundled Box2D, VFS and media services always build as static
+libraries linked into the executables, regardless of `BUILD_SHARED_LIBS`.
+Static dependency builds still use operating-system libraries/frameworks
+(OpenGL, audio/windowing APIs and the C/C++ runtime). They are not fully
+static, standalone binaries. Windows uses the dynamic MSVC runtime consistently
+with `x64-windows-static-md`; install the matching Visual C++ redistributable.
+When supplying dependencies yourself, `-DSS_STATIC_DEPENDENCIES=ON` requires
+static SDL3, but you must also supply static PNG, FreeType, zlib and curl with
+their transitive dependencies.
+
+The CI workflow builds all executables and runs the GameMonkey compatibility
+and recursive asset JSON smoke tests natively on Linux, Windows and Apple
+Silicon macOS. Retail assets are not required for these tests.
+
+## Outputs and gameplay
+
+The executables are `gm_run` (active retail-script runtime), `soundshapes`
+(separate tree-walking runtime), `psarc_extract`, and `ss_assets`.
+Root presets place them in `pc/build-PLATFORM/`; configuring `-S pc`
+places them directly in the selected build directory. Keeping the executable
+one directory below `pc` preserves the runtime's `pc/overlay`, `pc/saves`,
+`pc/screenshots` and configuration-file discovery. With multi-configuration
+generators, pass `--assets pc/overlay` and `--save-dir pc/saves` explicitly
+when running from the extra `Release` or `Debug` subdirectory.
+
+```sh
+pc/build-default/gm_run --psarc gamedata/NPUA80543/USRDIR/game_data.psarc
+```
+
+Gameplay needs your own retail archive and a graphical session. macOS uses a
+forward-compatible OpenGL 4.1 context; other platforms use OpenGL 3.3 core.
+SDL3 handles gamepads on every platform; the `/dev/input/js*` fallback remains
+Linux-only. The runtime retains the PS3 script identity on every host OS.
+
+Box2D is built with assertions disabled, matching the retail runtime.
+Hardware FMA is off by default so binaries do not require newer x86 CPUs.
+For an FMA-capable x86 machine, `-DSS_BOX2D_FMA=ON` enables the Make build's
+physics-parity optimization (MSVC uses AVX2 and fast floating point). Leave
+this off on ARM; compiler floating-point differences can affect exact parity.

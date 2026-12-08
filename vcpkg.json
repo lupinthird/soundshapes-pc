@@ -1,0 +1,16 @@
+{
+  "name": "soundshapes-host",
+  "version-string": "0.1.0",
+  "builtin-baseline": "fc07ea0b24fc2c8d8a6524f7e148b81a6286ab21",
+  "dependencies": [
+    "sdl3",
+    "libpng",
+    "freetype",
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": ["ssl"]
+    },
+    "zlib"
+  ]
+}

@@ -986,8 +986,8 @@ b2AABB b2World::GetAABBForBody(b2Body * b)
 {
 	b2BroadPhase* bp = &m_contactManager.m_broadPhase;
 	b2AABB ret;
-	ret.lowerBound = b2Vec2(MAXFLOAT,MAXFLOAT);
-	ret.upperBound = b2Vec2(-MAXFLOAT,-MAXFLOAT);
+	ret.lowerBound = b2Vec2(FLT_MAX,FLT_MAX);
+	ret.upperBound = b2Vec2(-FLT_MAX,-FLT_MAX);
 	for (b2Fixture* f = b->GetFixtureList(); f; f = f->GetNext())
 	{
 		b2AABB aabb = bp->GetFatAABB(f->m_proxyId);

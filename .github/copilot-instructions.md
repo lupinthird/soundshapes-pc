@@ -2,13 +2,17 @@
 
 ## Build
 
-Run from the repository root. The PC code requires a C++20 compiler,
-pkg-config, SDL3 (not SDL2), libpng, FreeType, OpenGL, zlib, libcurl and pthreads.
-The bundled GameMonkey engine builds separately as C++14 with
-`-fpermissive`, using its `platform/linux64` headers and excluding
-`gmDebugger.cpp`.
+Run from the repository root. Prefer CMake 3.21+ and Ninja for Linux,
+Windows and macOS builds; see `pc/docs/building.md` for platform presets
+and static vcpkg dependencies. The PC code requires a C++20 compiler,
+SDL3 (not SDL2), libpng, FreeType, OpenGL, zlib, libcurl and platform threads.
+The bundled GameMonkey engine builds separately as C++14, using its
+portable 64-bit `platform/linux64` headers and excluding `gmDebugger.cpp`.
 
 ```sh
+cmake --preset default
+cmake --build --preset default
+ctest --preset default
 make -C pc gm_run
 make -C pc libgm
 make -C pc psarc_extract
@@ -22,8 +26,8 @@ Both hosts accept `--psarc PATH`; normal gameplay requires the retail archive
 at `gamedata/NPUA80543/USRDIR/game_data.psarc` and a graphical session.
 After modifying bundled engine code, use `make -C pc -B gm_run`: the
 Makefile's `build/libgm.a` rule does not track engine source dependencies.
-Prefer Make for `gm_run`; its CMake target lacks the FreeType settings used
-by that source. The Makefile enables `-Wall -Wextra`.
+CMake tracks engine sources and includes the active runtime's FreeType and
+Box2D dependencies. Both build systems enable `-Wall -Wextra` on GCC/Clang.
 
 ## Architecture
 

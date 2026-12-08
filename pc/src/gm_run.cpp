@@ -19,12 +19,16 @@
 #include <set>
 #include <SDL3/SDL.h>
 
+#ifdef __linux__
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <linux/joystick.h>
 #include <sys/ioctl.h>
+#endif
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -64,6 +68,24 @@
 #include <vector>
 
 namespace {
+
+bool localTime(std::time_t seconds, std::tm& result) {
+#ifdef _WIN32
+    return localtime_s(&result, &seconds) == 0;
+#else
+    return localtime_r(&seconds, &result) != nullptr;
+#endif
+}
+
+// Windows paths are UTF-16; std::fopen would go through the ANSI code page.
+std::FILE* openPath(const std::filesystem::path& path, const char* mode) {
+#ifdef _WIN32
+    const std::wstring wideMode(mode, mode + std::strlen(mode));
+    return _wfopen(path.c_str(), wideMode.c_str());
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
+}
 
 #ifdef SS_BOX2D_EXPERIMENT
 struct Box2DActiveFixtures {
@@ -1994,6 +2016,9 @@ static void openRawJoystick() {
     SDL_free(ids);
 }
 
+static void applyStickKeys(float x, float y, float rx, float ry);
+
+#ifdef __linux__
 struct LinuxPad {
     int fd = -1;
     int naxes = 0;
@@ -2060,8 +2085,6 @@ static bool openLinuxPad() {
     return true;
 }
 
-static void applyStickKeys(float x, float y, float rx, float ry);
-
 static void pollLinuxPad() {
     if (g_linuxPad.fd < 0) return;
     js_event event{};
@@ -2104,6 +2127,7 @@ static void pollLinuxPad() {
         setDown("JOYSTICK0_DOWN", false);
     }
 }
+#endif
 
 static void logJoystickScan() {
     static bool logged = false;
@@ -2118,8 +2142,12 @@ static void logJoystickScan() {
     }
     SDL_free(ids);
     if (count == 0) {
+#ifdef __linux__
         if (openLinuxPad()) std::fprintf(stderr, "  js: %s\n", g_linuxPad.name[0] ? g_linuxPad.name : "(unnamed)");
         else std::fprintf(stderr, "  (none — /dev/input/js* not readable by this process)\n");
+#else
+        std::fprintf(stderr, "  (no SDL joystick found)\n");
+#endif
     }
 }
 
@@ -2896,7 +2924,7 @@ bool nativeFileOpenStream(NativeFile* file, const char* name, const char* mode) 
     file->close();
     if (const auto path = nativeFilePath(*file, name)) {
         if (*mode == 'r' || (!nativeFileProtectedAsset(*path) && !nativeFileProtectedAsset(name)))
-            file->stream = std::fopen(path->c_str(), mode);
+            file->stream = openPath(*path, mode);
     }
     return file->stream != nullptr;
 }
@@ -3190,22 +3218,36 @@ bool writeSaveBytes(const std::string& name, const std::string& bytes) {
     std::error_code error;
     std::filesystem::create_directories(g_saveDirectory, error);
     if (error) return false;
-    std::string temporary = target->string() + ".tmp.XXXXXX";
-    const int descriptor = mkstemp(temporary.data());
+    std::filesystem::path temporary;
+#ifdef _WIN32
+    std::random_device random;
+    for (int attempt = 0; attempt < 16 && !file.stream; ++attempt) {
+        temporary = target->native() + L".tmp." + std::to_wstring(random());
+        file.stream = _wfopen(temporary.c_str(), L"wbx");
+    }
+    if (!file.stream) return false;
+#else
+    std::string pattern = target->string() + ".tmp.XXXXXX";
+    const int descriptor = mkstemp(pattern.data());
     if (descriptor == -1) return false;
+    temporary = pattern;
     file.stream = fdopen(descriptor, "wb");
     if (!file.stream) {
         close(descriptor);
-        std::remove(temporary.c_str());
+        std::filesystem::remove(temporary, error);
         return false;
     }
+#endif
     const bool written = std::fwrite(bytes.data(), 1, bytes.size(), file.stream) == bytes.size();
     const bool flushed = std::fflush(file.stream) == 0;
     const bool closed = std::fclose(file.stream) == 0;
     file.stream = nullptr;
-    if (written && flushed && closed && std::rename(temporary.c_str(), target->c_str()) == 0)
-        return true;
-    std::remove(temporary.c_str());
+    if (written && flushed && closed) {
+        // filesystem::rename replaces an existing save on Windows as well as POSIX.
+        std::filesystem::rename(temporary, *target, error);
+        if (!error) return true;
+    }
+    std::filesystem::remove(temporary, error);
     return false;
 }
 
@@ -4889,7 +4931,10 @@ int GM_CDECL gm_serverTimestampToDayMonthYear(gmThread* a_thread) {
     }
     const std::time_t seconds = (std::time_t)(serverMs / 1000);
     std::tm local {};
-    localtime_r(&seconds, &local);
+    if (!localTime(seconds, local)) {
+        a_thread->PushNull();
+        return GM_OK;
+    }
     gmMachine* machine = a_thread->GetMachine();
     gmTableObject* result = machine->AllocTableObject();
     result->Set(machine, "day", gmVariable(local.tm_mday));
@@ -27101,7 +27146,7 @@ void saveScreenshot(gmMachine& machine, std::vector<uint8_t> pixels, int width, 
         if (!std::isalnum((unsigned char)c) && c != '-' && c != '_') c = '_';
     const std::time_t now = std::time(nullptr);
     std::tm local{};
-    localtime_r(&now, &local);
+    if (!localTime(now, local)) return;
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", &local);
     const std::string base = level + "_x" + std::to_string(sx) + "y" + std::to_string(sy) + "_" + stamp;
@@ -27119,10 +27164,22 @@ void saveScreenshot(gmMachine& machine, std::vector<uint8_t> pixels, int width, 
         image.height = (png_uint_32)height;
         image.format = PNG_FORMAT_RGBA;
         const png_int_32 stride = -(png_int_32)(width * 4);
-        if (png_image_write_to_file(&image, path.c_str(), 0, pixels.data(), stride, nullptr))
-            std::fprintf(stderr, "screenshot saved: %s\n", path.c_str());
+        const std::string name = path.string();
+        std::FILE* out = openPath(path, "wb");
+        bool saved = false;
+        if (out) {
+            saved = png_image_write_to_stdio(&image, out, 0, pixels.data(), stride, nullptr) != 0;
+            saved = std::fclose(out) == 0 && saved;
+            if (!saved) {
+                std::error_code removeError;
+                std::filesystem::remove(path, removeError);
+            }
+        }
+        if (saved)
+            std::fprintf(stderr, "screenshot saved: %s\n", name.c_str());
         else
-            std::fprintf(stderr, "screenshot failed: %s (%s)\n", path.c_str(), image.message);
+            std::fprintf(stderr, "screenshot failed: %s (%s)\n", name.c_str(),
+                         out ? image.message : "cannot open file");
         png_image_free(&image);
     }).detach();
 }
@@ -29424,8 +29481,14 @@ int main(int argc, char** argv) {
         }
         SDL_free(displays);
     }
+#ifdef __APPLE__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+#endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
@@ -29618,10 +29681,13 @@ int main(int argc, char** argv) {
             if (g_rawJoy) {
                 notePad("joystick", SDL_GetJoystickName(g_rawJoy));
                 pollRawJoystick(g_rawJoy);
-            } else if (openLinuxPad()) {
+            }
+#ifdef __linux__
+            else if (openLinuxPad()) {
                 notePad("js", g_linuxPad.name);
                 pollLinuxPad();
             }
+#endif
         }
         // Retail vehicle acceleration and gravity include per-tick impulses.
         // Keep their simulation interval independent of rendering performance.

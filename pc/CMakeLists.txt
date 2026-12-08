@@ -1,90 +1,105 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.21)
 project(soundshapes LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL3 REQUIRED sdl3)
-pkg_check_modules(PNG REQUIRED libpng)
-pkg_check_modules(FREETYPE REQUIRED freetype2)
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR CMAKE_CXX_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+  message(FATAL_ERROR "The GameMonkey host requires a little-endian 64-bit target.")
+endif()
+
+option(SS_STATIC_DEPENDENCIES "Require static SDL3 (use a static vcpkg triplet for other dependencies)" OFF)
+option(SS_BOX2D_FMA "Use hardware FMA for PS3 physics parity (requires an FMA-capable x86 CPU)" OFF)
+
+find_package(SDL3 CONFIG QUIET)
+if(SS_STATIC_DEPENDENCIES)
+  if(NOT TARGET SDL3::SDL3-static)
+    message(FATAL_ERROR "Static SDL3 is required. Use a static vcpkg preset or install SDL3 with SDL_STATIC=ON.")
+  endif()
+  set(SS_SDL_TARGET SDL3::SDL3-static)
+elseif(TARGET SDL3::SDL3)
+  set(SS_SDL_TARGET SDL3::SDL3)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+  set(SS_SDL_TARGET PkgConfig::SDL3)
+endif()
+find_package(PNG REQUIRED)
+find_package(Freetype REQUIRED)
 find_package(OpenGL REQUIRED)
 find_package(ZLIB REQUIRED)
-
-add_executable(soundshapes
-  src/main.cpp
-  src/vfs.cpp
-  src/gm.cpp
-  src/draw.cpp
-  src/fsa.cpp
-  src/audio.cpp
-  src/host.cpp
-)
-
-target_include_directories(soundshapes PRIVATE
-  ${SDL3_INCLUDE_DIRS}
-  ${PNG_INCLUDE_DIRS}
-  ${FREETYPE_INCLUDE_DIRS}
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-
-target_link_libraries(soundshapes PRIVATE
-  ${SDL3_LIBRARIES}
-  ${PNG_LIBRARIES}
-  ${FREETYPE_LIBRARIES}
-  OpenGL::GL
-  ZLIB::ZLIB
-  m
-  pthread
-)
-
-if(SDL3_LIBRARY_DIRS)
-  target_link_directories(soundshapes PRIVATE ${SDL3_LIBRARY_DIRS})
-endif()
-
-# GameMonkey 1.29.4. C++14 keeps the `register` keyword in the generated
-# scanner and interpreter. The rest of this project stays C++20.
-set(GM_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../gamemonkeyengine_win/gmsrc/src)
-file(GLOB GM_SOURCES ${GM_ROOT}/gm/*.cpp)
-list(REMOVE_ITEM GM_SOURCES ${GM_ROOT}/gm/gmDebugger.cpp)
-
-add_library(gm STATIC ${GM_SOURCES} ${GM_ROOT}/binds/gmStringLib.cpp ${GM_ROOT}/binds/gmMathLib.cpp
-  ${GM_ROOT}/binds/gmHelpers.cpp)
-set_target_properties(gm PROPERTIES
-  CXX_STANDARD 14
-  CXX_STANDARD_REQUIRED ON
-  CXX_EXTENSIONS ON
-)
-target_include_directories(gm PUBLIC
-  ${GM_ROOT}/platform/linux64
-  ${GM_ROOT}/gm
-  ${GM_ROOT}/binds
-)
-# Generated gmParser.cpp stores small integers in a pointer-typed bison slot
-# and casts them back. g++ rejects that cast; MSVC accepts it.
-target_compile_options(gm PRIVATE -fpermissive)
-target_link_libraries(gm PUBLIC m)
-
 find_package(CURL REQUIRED)
-add_executable(gm_run src/gm_run.cpp src/vfs.cpp src/draw.cpp src/fsa.cpp src/audio.cpp src/online.cpp)
-target_include_directories(gm_run PRIVATE
-  ${SDL3_INCLUDE_DIRS}
-  ${PNG_INCLUDE_DIRS}
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(gm_run PRIVATE
-  gm
-  ${SDL3_LIBRARIES}
-  ${PNG_LIBRARIES}
-  OpenGL::GL
-  ZLIB::ZLIB
-  CURL::libcurl
-  m
-)
-if(SDL3_LIBRARY_DIRS)
-  target_link_directories(gm_run PRIVATE ${SDL3_LIBRARY_DIRS})
+find_package(Threads REQUIRED)
+
+if(WIN32)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+if(MSVC)
+  add_compile_options(/W3 /utf-8 /bigobj)
+else()
+  add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
 
-add_executable(psarc_extract src/psarc_extract.cpp src/vfs.cpp)
-target_include_directories(psarc_extract PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(psarc_extract PRIVATE ZLIB::ZLIB)
+add_library(ss_vfs STATIC src/vfs.cpp)
+target_include_directories(ss_vfs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ss_vfs PUBLIC ZLIB::ZLIB)
+
+add_library(ss_media STATIC src/draw.cpp src/fsa.cpp src/audio.cpp)
+target_include_directories(ss_media PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ss_media PUBLIC ${SS_SDL_TARGET} PNG::PNG OpenGL::GL Threads::Threads)
+
+add_executable(soundshapes src/main.cpp src/gm.cpp src/host.cpp)
+target_link_libraries(soundshapes PRIVATE ss_vfs ss_media Freetype::Freetype)
+
+# The generated GameMonkey scanner still uses the C++14 register keyword.
+set(GM_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../gamemonkeyengine_win/gmsrc/src)
+file(GLOB GM_SOURCES CONFIGURE_DEPENDS ${GM_ROOT}/gm/*.cpp)
+list(REMOVE_ITEM GM_SOURCES ${GM_ROOT}/gm/gmDebugger.cpp)
+add_library(gm STATIC ${GM_SOURCES}
+  ${GM_ROOT}/binds/gmStringLib.cpp
+  ${GM_ROOT}/binds/gmMathLib.cpp
+  ${GM_ROOT}/binds/gmHelpers.cpp)
+set_target_properties(gm PROPERTIES CXX_STANDARD 14 CXX_EXTENSIONS ON)
+target_include_directories(gm PUBLIC
+  ${GM_ROOT}/platform/linux64 ${GM_ROOT}/gm ${GM_ROOT}/binds)
+
+set(BOX2D_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/box2d-2.1.0)
+file(GLOB_RECURSE BOX2D_SOURCES CONFIGURE_DEPENDS ${BOX2D_DIR}/Box2D/*.cpp)
+add_library(box2d_ps3 STATIC ${BOX2D_SOURCES})
+target_include_directories(box2d_ps3 PUBLIC ${BOX2D_DIR})
+target_compile_definitions(box2d_ps3 PRIVATE NDEBUG)
+if(SS_BOX2D_FMA)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$")
+    message(FATAL_ERROR "SS_BOX2D_FMA requires an x86 target; leave it OFF on ARM.")
+  endif()
+  if(MSVC)
+    target_compile_options(box2d_ps3 PRIVATE /arch:AVX2 /fp:fast)
+  else()
+    target_compile_options(box2d_ps3 PRIVATE -mfma -ffp-contract=fast)
+  endif()
+endif()
+
+add_executable(gm_run src/gm_run.cpp src/online.cpp)
+target_compile_definitions(gm_run PRIVATE SS_BOX2D_EXPERIMENT)
+target_link_libraries(gm_run PRIVATE
+  gm box2d_ps3 ss_vfs ss_media Freetype::Freetype CURL::libcurl)
+
+add_executable(psarc_extract src/psarc_extract.cpp)
+target_link_libraries(psarc_extract PRIVATE ss_vfs)
+
+file(GLOB SS_ASSET_SOURCES CONFIGURE_DEPENDS tools/ss_assets/*.cpp)
+add_executable(ss_assets ${SS_ASSET_SOURCES})
+target_include_directories(ss_assets PRIVATE tools/ss_assets)
+target_link_libraries(ss_assets PRIVATE ss_vfs ss_media)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(gm_portability_test tests/gm_portability.cpp)
+  target_link_libraries(gm_portability_test PRIVATE gm)
+  add_test(NAME gm_portability COMMAND gm_portability_test)
+  add_executable(asset_json_test tests/asset_json.cpp tools/ss_assets/common.cpp)
+  target_include_directories(asset_json_test PRIVATE tools/ss_assets)
+  target_link_libraries(asset_json_test PRIVATE ss_vfs PNG::PNG)
+  add_test(NAME asset_json COMMAND asset_json_test)
+endif()

@@ -2,6 +2,7 @@ gamedata/
 saves/
 pc/screenshots/
 pc/build/
+pc/build-*/
 pc/soundshapes
 pc/screenshot_comparisons/
 *.o
@@ -10,3 +11,6 @@ reference/
 *.pdf
 pc/online.json
 pc/display.json
+/vcpkg/
+/vcpkg_installed/
+/CMakeUserPresets.json

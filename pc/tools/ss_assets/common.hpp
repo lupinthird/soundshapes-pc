@@ -58,6 +58,13 @@ bool writePng(const fs::path& path, const Image& image, std::string& err);
 
 // ---- JSON (order-preserving; numbers keep their source text)
 struct Json {
+    Json();
+    ~Json();
+    Json(const Json&);
+    Json(Json&&) noexcept;
+    Json& operator=(const Json&);
+    Json& operator=(Json&&) noexcept;
+
     enum class Type { Null, Bool, Number, String, Array, Object };
     Type type = Type::Null;
     bool boolean = false;

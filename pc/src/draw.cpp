@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <SDL3/SDL.h>
-#include <GL/gl.h>
-#include <GL/glext.h>
+#include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -40,6 +40,7 @@ PFNGLUNIFORM1FPROC pUniform1f;
 PFNGLUNIFORM1IPROC pUniform1i;
 PFNGLUNIFORMMATRIX4FVPROC pUniformMatrix4fv;
 PFNGLDELETESHADERPROC pDeleteShader;
+PFNGLACTIVETEXTUREPROC pActiveTexture;
 
 bool loadGL() {
     auto load = [](auto& fn, const char* name) {
@@ -58,7 +59,7 @@ bool loadGL() {
            load(pUniform3f, "glUniform3f") && load(pUniform2f, "glUniform2f") &&
            load(pUniform1f, "glUniform1f") &&
            load(pUniform1i, "glUniform1i") && load(pUniformMatrix4fv, "glUniformMatrix4fv") &&
-           load(pDeleteShader, "glDeleteShader");
+           load(pDeleteShader, "glDeleteShader") && load(pActiveTexture, "glActiveTexture");
 }
 
 // Frame depth range: z maps linearly so that zFar -> +1 and zNear -> -1 in NDC.
@@ -679,7 +680,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
             const int ids[] = {cmd.texture, cmd.program.frontIndex, cmd.program.backPalette,
                                cmd.program.frontPalette};
             for (int unit = 0; unit < 4; ++unit) {
-                glActiveTexture(GL_TEXTURE0 + unit);
+                pActiveTexture(GL_TEXTURE0 + unit);
                 const int id = ids[unit];
                 glBindTexture(GL_TEXTURE_2D, id > 0 && id < (int)textures_.size() ? textures_[id] : 0);
             }
@@ -691,7 +692,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
                         GL_STREAM_DRAW);
             glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glActiveTexture(GL_TEXTURE0);
+            pActiveTexture(GL_TEXTURE0);
             pUseProgram(program_);
             continue;
         }
@@ -708,7 +709,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
                        cmd.selection.enabled ? 1 : 0, cmd.selection.palette4 ? 1 : 0, 0);
             const int ids[] = {cmd.texture, cmd.program.palette};
             for (int unit = 0; unit < 2; ++unit) {
-                glActiveTexture(GL_TEXTURE0 + unit);
+                pActiveTexture(GL_TEXTURE0 + unit);
                 const int id = ids[unit];
                 glBindTexture(GL_TEXTURE_2D, id > 0 && id < (int)textures_.size() ? textures_[id] : 0);
             }
@@ -720,7 +721,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
                         GL_STREAM_DRAW);
             glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
             glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glActiveTexture(GL_TEXTURE0);
+            pActiveTexture(GL_TEXTURE0);
             pUseProgram(program_);
             continue;
         }
@@ -751,7 +752,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         const bool textured = cmd.texture > 0 && cmd.texture < (int)textures_.size() && textures_[cmd.texture];
         pUniform1i(locTextured_, textured ? 1 : 0);
         if (textured) {
-            glActiveTexture(GL_TEXTURE0);
+            pActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, textures_[cmd.texture]);
         }
         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)cmd.verts.size());
@@ -767,7 +768,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         // Display gamma follows all blending, without changing the MSAA/depth/stencil target.
         const int framebufferWidth = fbW_ > 0 ? fbW_ : width;
         const int framebufferHeight = fbH_ > 0 ? fbH_ : height;
-        glActiveTexture(GL_TEXTURE0);
+        pActiveTexture(GL_TEXTURE0);
         if (!gammaTexture_) glGenTextures(1, &gammaTexture_);
         glBindTexture(GL_TEXTURE_2D, gammaTexture_);
         if (gammaWidth_ != framebufferWidth || gammaHeight_ != framebufferHeight) {
