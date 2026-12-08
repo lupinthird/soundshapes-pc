@@ -254,6 +254,16 @@ comparison.
 
 Observed by the user; outstanding confirmations are noted below:
 
+- Downloaded level `offline_19`, screen (10,-1): the player died on an empty-looking
+  curved path ("kill player.  i am Platformer_Player null"). That is Main.gm's
+  "entering the void" rule: entering two screens in a row whose
+  `getEntityCostPerc() <= 0` kills the player. The cost includes
+  `groundProcess.getGroundCountOnScreen`, a native GroundProcessNEW method
+  (ELF 0x1d0920 -> 0x1ced4c) that the host lacked, so terrain-only screens read
+  as void. The host now counts unselected `isGround()` entities whose body AABB
+  covers the screen, using the ELF's registration rule (0x1cd798): screens from
+  floor(min*k) to floor(max*k), k = 1/39.04 and 1/21.96.
+
 - Credits text showed literal `{(C)}`, `{TM}` and `{(R)}`. The ELF text
   decoder (0x44540) maps these to U+00A9, U+2122 and U+00AE before checking the
   FontSpecialChars icon names; the host now does the same, and the Helvetica
