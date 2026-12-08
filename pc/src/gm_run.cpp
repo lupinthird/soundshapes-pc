@@ -1658,6 +1658,64 @@ void dispatchProcessKey(const char* keyName, bool down) {
     pageEntityMenuIfNeeded(keyName, down);
 }
 
+bool dumpLog(gmMachine& machine);
+
+// PC-only quit prompt. Escape or SELECT on the main menu's home region opens the
+// retail Yes/No popup; "Yes" calls PCHost.quit and the host leaves its main loop.
+bool g_quitRequested = false;
+bool g_quitKeyConsumed = false, g_quitPadConsumed = false;
+
+gmTableObject* processFieldOwner(gmTableObject* table, const char* field) {
+    if (table->Get(g_machine, field).m_type != GM_NULL) return table;
+    const gmVariable behavior = table->Get(g_machine, "__behavior");
+    return behavior.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(g_machine, behavior.m_value.m_ref) : table;
+}
+
+bool hostOnTitleScreen() {
+    if (!g_machine) return false;
+    for (auto it = g_processStack.rbegin(); it != g_processStack.rend(); ++it) {
+        if (it->m_type != GM_TABLE) continue;
+        auto* table = (gmTableObject*)GM_MOBJECT(g_machine, it->m_value.m_ref);
+        if (fieldFloat(table, g_machine, "_hostTerminated", 0) != 0 ||
+            fieldFloat(table, g_machine, "_hostEnabled", 1) == 0) continue;
+        gmVariable name = table->Get(g_machine, "_hostProc");
+        if (name.m_type != GM_STRING) name = table->Get(g_machine, "name");
+        const char* text = name.m_type == GM_STRING ? ((gmStringObject*)GM_MOBJECT(g_machine, name.m_value.m_ref))->GetString() : "";
+        if (std::strcmp(text, "Platformer_MainMenu5") == 0) {
+            gmTableObject* owner = processFieldOwner(table, "currentRegion");
+            const gmVariable region = owner->Get(g_machine, "currentRegion");
+            const gmVariable home = owner->Get(g_machine, "HOME_REGION");
+            return region.m_type == GM_INT && home.m_type == GM_INT && region.m_value.m_int == home.m_value.m_int;
+        }
+        // Anything modal above the menu (popups, text entry, loading) keeps its own input.
+        if (std::strstr(text, "Popup") || std::strstr(text, "Dialog") ||
+            fieldFloat(table, g_machine, "_hostStealsInputFocus", 0) != 0 ||
+            fieldFloat(processFieldOwner(table, "_hostStealsInputFocus"), g_machine, "_hostStealsInputFocus", 0) != 0)
+            return false;
+    }
+    return false;
+}
+
+void openQuitPrompt() {
+    if (!g_machine) return;
+    static const char* script =
+        "GenericYesNoProcess(\"Quit\", \"Are you sure you want to quit Sound Shapes?\", _(\"Yes\"), _(\"No\"), "
+        "{ execute = function() { PCHost.quit(); } }, { execute = function() {} });";
+    if (g_machine->ExecuteString(script, nullptr, true) != 0) dumpLog(*g_machine);
+}
+
+// Returns true when the press/release belongs to the quit prompt and must not reach scripts.
+bool hostQuitButton(bool& consumed, bool down) {
+    if (consumed) {
+        if (!down) consumed = false;
+        return true;
+    }
+    if (!down || !hostOnTitleScreen()) return false;
+    consumed = true;
+    openQuitPrompt();
+    return true;
+}
+
 void registerInputKeys(gmMachine& machine) {
     for (const char* name : kKeyboardNames) keyOf(&machine, name);
     for (const auto& [name, code] : kJoystickKeys) keyOf(&machine, name);
@@ -1825,6 +1883,7 @@ void hostKey(int scancode, bool down) {
 
 void hostPadButton(int button, bool down) {
     if (button < 0 || button >= SDL_GAMEPAD_BUTTON_COUNT) return;
+    if (button == SDL_GAMEPAD_BUTTON_BACK && !g_gamepadDown[(size_t)button] && hostQuitButton(g_quitPadConsumed, down)) return;
     if (g_gamepadDown[(size_t)button] == down) return;
     const bool wasJump = keyDown(keyOf(nullptr, "KEYBOARD_X"));
     g_gamepadDown[(size_t)button] = down;
@@ -28556,6 +28615,11 @@ int GM_CDECL gm_pcSetOnlineSetting(gmThread* a_thread) {
     return GM_OK;
 }
 
+int GM_CDECL gm_pcQuit(gmThread*) {
+    g_quitRequested = true;
+    return GM_OK;
+}
+
 void registerPcHostLibrary(gmMachine& machine) {
     machine.RegisterLibraryFunction("openIME", gm_inputOpenIME, "Input");
     machine.RegisterLibraryFunction("getIMEStatus", gm_inputGetIMEStatus, "Input");
@@ -28568,6 +28632,7 @@ void registerPcHostLibrary(gmMachine& machine) {
     machine.RegisterLibraryFunction("getOnlineSetting", gm_pcGetOnlineSetting, "PCHost");
     machine.RegisterLibraryFunction("getOnlineSettingLabel", gm_pcOnlineSettingLabel, "PCHost");
     machine.RegisterLibraryFunction("setOnlineSetting", gm_pcSetOnlineSetting, "PCHost");
+    machine.RegisterLibraryFunction("quit", gm_pcQuit, "PCHost");
 }
 
 int main(int argc, char** argv) {
@@ -29490,15 +29555,21 @@ int main(int argc, char** argv) {
         // collection. Drop the raw pointers before any script runs.
         g_shapeList.clear();
         g_buildList = nullptr;
+        if (g_quitRequested) break;
         refreshFramebufferSize();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (hostImeEvent(event)) continue;
             if (event.type == SDL_EVENT_QUIT) quit = true;
             else if (event.type == SDL_EVENT_KEY_DOWN) {
+                if (event.key.scancode == SDL_SCANCODE_ESCAPE && !g_keyboardDown[SDL_SCANCODE_ESCAPE] &&
+                    hostQuitButton(g_quitKeyConsumed, true)) continue;
                 if (!hostShortcutKey(machine, active, event.key)) hostKey((int)event.key.scancode, true);
             }
-            else if (event.type == SDL_EVENT_KEY_UP) hostKey((int)event.key.scancode, false);
+            else if (event.type == SDL_EVENT_KEY_UP) {
+                if (event.key.scancode == SDL_SCANCODE_ESCAPE && hostQuitButton(g_quitKeyConsumed, false)) continue;
+                hostKey((int)event.key.scancode, false);
+            }
             else if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                      event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                 // Map window coordinates into the letterboxed game image.

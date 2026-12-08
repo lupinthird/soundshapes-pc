@@ -12,3 +12,4 @@
 - [ ] Experimental Settings overlay (`pc/overlay`, see `pc/docs/settings-overlay.md`): copies of the retail settings scripts replace Cloud Sync, Delete Cloud Save and Resize Screen with Resolution, Fullscreen and Online Options (server URL, username, email, password). Decide whether to keep this approach.
 - [x] Credits text tokens `{(C)}`, `{TM}` and `{(R)}` printed literally; mapped to their glyphs as the ELF does. The user is visually checking the copyright and registered marks.
 - [x] Unexplained deaths on terrain-only screens (offline_19, screen 10,-1): the native `GroundProcessNEW.getGroundCountOnScreen` was missing, so Main's "entering the void" rule treated screens with only ground as empty. Implemented from the ELF.
+- [x] Quit from the title screen: Escape/SELECT on Home asks for confirmation (retail Yes/No popup) and exits on Yes.
