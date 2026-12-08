@@ -3,6 +3,7 @@
 #include "fsa.hpp"
 #include "jef.hpp"
 #include "overlay_patch.hpp"
+#include "shape_cache.hpp"
 #include "gmFunctionObject.h"
 #include "gmIncGC.h"
 #include "gmMachine.h"
@@ -7193,6 +7194,7 @@ DlState& dlist(int idx) {
     return g_drawLists[(size_t)idx];
 }
 std::unordered_map<gmTableObject*, gmTableObject*> g_shapeList;
+ShapePointCache g_shapePoints;
 std::vector<float> g_buildXY;
 std::vector<float> g_buildZ;
 constexpr int kShapeLines = 1;
@@ -7257,48 +7259,28 @@ void markColourSet(DlState& list) {
 
 void viewRect(float& left, float& right, float& bottom, float& top);
 
-void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1, float y1, float u1, float v1, float x2,
-               float y2, float u2, float v2, gmTableObject* list, const DrawProgram& program = {},
-               const float* objectZ = nullptr) {
-    if (!g_draw || !list) return;
-    DlState& L = listOf(list);
-    if (L.mats.empty() || L.colors.empty()) return;
+bool prepareTriangle(const DlState& L, RecTri& rec, int tex, const DrawProgram& program = {}) {
+    if (!g_draw || L.mats.empty() || L.colors.empty()) return false;
     const bool colourMasked = !L.colourMask.empty() && L.colourMask.back();
     // A colour-masked draw only matters when it can write stencil values.
     if (colourMasked && (!L.stencil.enabled ||
-                         (L.stencil.sfail == 1 && L.stencil.zfail == 1 && L.stencil.zpass == 1))) return;
+                         (L.stencil.sfail == 1 && L.stencil.zfail == 1 && L.stencil.zpass == 1))) return false;
     const Aff& m = L.mats.back();
     const auto& c = L.colors.back();
     const DrawProgram& activeProgram =
         g_recordProgram.id == DrawProgram::Palette4bOverlay ||
         g_recordProgram.id == DrawProgram::Palette4bTrans ? g_recordProgram : program;
-    const bool objectSpace = activeProgram.id != DrawProgram::Default2d;
-    auto pt = [&](float x, float y, float u, float v) {
-        DrawVert vert;
-        if (objectSpace) {
-            vert.x = x;
-            vert.y = y;
-        } else {
-            m.mul(x, y, vert.x, vert.y);
-        }
+    for (auto& vert : rec.v) {
         vert.r = c[0];
         vert.g = c[1];
         vert.b = c[2];
         vert.a = c[3];
-        vert.u = u;
-        vert.v = v;
-        return vert;
-    };
-    RecTri rec;
+    }
     rec.tex = tex;
     rec.animation = g_recordAnimation;
-    rec.v[0] = pt(x0, y0, u0, v0);
-    rec.v[1] = pt(x1, y1, u1, v1);
-    rec.v[2] = pt(x2, y2, u2, v2);
-    if (objectSpace) {
+    if (activeProgram.id != DrawProgram::Default2d) {
         rec.program = activeProgram;
         rec.local = m;
-        for (int i = 0; i < 3; ++i) rec.v[i].z = objectZ ? objectZ[i] : 0;
     }
     viewRect(rec.left, rec.right, rec.bottom, rec.top);
     rec.z = L.mats.back().tz;
@@ -7313,10 +7295,37 @@ void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1
     rec.stencil = L.stencil;
     rec.stencil.colourWrite = !colourMasked;
     rec.inheritStencil = !L.stencilSet;
+    return true;
+}
+
+void recordTriangle(DlState& target, RecTri rec, const Aff& matrix,
+                    float x0, float y0, float u0, float v0, float x1, float y1, float u1, float v1,
+                    float x2, float y2, float u2, float v2, const float* objectZ = nullptr) {
+    const float positions[3][4] = {{x0, y0, u0, v0}, {x1, y1, u1, v1}, {x2, y2, u2, v2}};
+    for (int i = 0; i < 3; ++i) {
+        auto& vertex = rec.v[i];
+        if (rec.program.id != DrawProgram::Default2d) {
+            vertex.x = positions[i][0];
+            vertex.y = positions[i][1];
+            vertex.z = objectZ ? objectZ[i] : 0;
+        } else matrix.mul(positions[i][0], positions[i][1], vertex.x, vertex.y);
+        vertex.u = positions[i][2];
+        vertex.v = positions[i][3];
+    }
     rec.seq = ++g_drawSeq;
-    DlState& target = dlist(li);
     target.tris.push_back(rec);
     markDrawListRecorded(target, rec.seq);
+}
+
+void submitTri(int li, int tex, float x0, float y0, float u0, float v0, float x1, float y1, float u1, float v1, float x2,
+               float y2, float u2, float v2, gmTableObject* list, const DrawProgram& program = {},
+               const float* objectZ = nullptr) {
+    if (!list) return;
+    auto& state = listOf(list);
+    RecTri rec;
+    if (!prepareTriangle(state, rec, tex, program)) return;
+    const Aff matrix = state.mats.back();
+    recordTriangle(dlist(li), rec, matrix, x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2, objectZ);
 }
 
 // Applies a call or live-matrix transform to a triangle's resolved list-space geometry.
@@ -7325,11 +7334,14 @@ void transformTriangle(RecTri& tri, const Aff& transform) {
     else for (auto& vertex : tri.v) transform.mul(vertex.x, vertex.y, vertex.x, vertex.y);
 }
 
-void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector<int>& stack, bool deferWorld = false) {
+void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector<int>& stack, bool deferWorld = false,
+                             std::vector<const RecTri*>* references = nullptr) {
     if (index < 0 || index >= (int)g_drawLists.size() ||
         std::find(stack.begin(), stack.end(), index) != stack.end()) return;
     stack.push_back(index);
     const auto& list = g_drawLists[(size_t)index];
+    // Referenced copies must not move; reference mode is only used for call-free lists.
+    if (references) output.reserve(output.size() + list.tris.size());
     auto select = [&](RecTri& tri) {
         if (!list.selection.enabled) return;
         tri.selection = list.selection;
@@ -7362,6 +7374,10 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
         }
     };
     auto append = [&](const RecTri& original, size_t index) {
+        if (references && original.animation < 0) {
+            references->push_back(&original);
+            return;
+        }
         RecTri tri = original;
         liveTri(tri, index);
         select(tri);
@@ -7441,6 +7457,7 @@ void appendDrawListTriangles(int index, std::vector<RecTri>& output, std::vector
             }
         }
         output.push_back(std::move(tri));
+        if (references) references->push_back(&output.back());
     };
     size_t triangle = 0;
     for (size_t callIndex = 0; callIndex < list.calls.size(); ++callIndex) {
@@ -7513,13 +7530,13 @@ void submitRecTri(const RecTri& t) {
             for (auto& vertex : v) vertex.z = t.z;
         const int texture = program.id == DrawProgram::Palette4bOverlay ||
                             program.id == DrawProgram::Palette4bTrans ? t.tex : 0;
-        g_draw->addTriangles(texture, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, 0, 0, t.selection,
+        g_draw->addTriangles(texture, v, t.left, t.right, t.bottom, t.top, 0, 0, t.selection,
                              DrawWorld{world.a, world.b, world.c, world.d, world.tx, world.ty},
                              DrawDepth{t.depthTest, t.depthWrite, t.depthStrict}, program, t.stencil);
         return;
     }
     for (auto& vertex : v) vertex.z = t.z;
-    g_draw->addTriangles(t.tex, {v[0], v[1], v[2]}, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi,
+    g_draw->addTriangles(t.tex, v, t.left, t.right, t.bottom, t.top, t.distLo, t.distHi,
                          t.selection, DrawWorld{t.world.a, t.world.b, t.world.c, t.world.d, t.world.tx, t.world.ty},
                          DrawDepth{t.depthTest, t.depthWrite, t.depthStrict}, {}, t.stencil);
 }
@@ -7537,6 +7554,7 @@ void flushDeferredDrawLists() {
         bool entity = false;
         uint32_t key = kDrawListDefaultOrderKey;
         std::vector<RecTri> tris;
+        std::vector<const RecTri*> references;
     };
     std::vector<Unit> units;
     for (size_t i = 0; i < g_drawLists.size(); ++i) {
@@ -7546,28 +7564,24 @@ void flushDeferredDrawLists() {
         if (i != 0 && list.constructorOnly && !list.entityQueued) continue;
         std::vector<int> stack;
         std::vector<RecTri> listTriangles;
+        if (i != 0 && list.calls.empty() && list.liveSpans.empty() && !list.selection.enabled) {
+            Unit unit{list.seq, list.entityQueued, list.orderKey, {}, {}};
+            unit.references.reserve(list.tris.size());
+            appendDrawListTriangles((int)i, unit.tris, stack, true, &unit.references);
+            units.push_back(std::move(unit));
+            continue;
+        }
         appendDrawListTriangles((int)i, listTriangles, stack, true);
         if (i == 0) {
             // The Video list is immediate: each command is its own unit in submission order.
             for (auto& tri : listTriangles) {
                 if (units.empty() || units.back().seq != tri.seq)
-                    units.push_back(Unit{tri.seq, false, kDrawListDefaultOrderKey, {}});
+                    units.push_back(Unit{tri.seq, false, kDrawListDefaultOrderKey, {}, {}});
                 units.back().tris.push_back(std::move(tri));
             }
             continue;
         }
-        units.push_back(Unit{list.seq, list.entityQueued, list.orderKey, std::move(listTriangles)});
-    }
-    for (auto& list : g_drawLists) {
-        if (!list.staticCapture && !list.retained) {
-            list.tris.clear();
-            list.calls.clear();
-            list.liveSpans.clear();
-        }
-        list.dirty = false;
-        list.consumed = false;
-        list.entityQueued = false;
-        list.constructorOnly = false;
+        units.push_back(Unit{list.seq, list.entityQueued, list.orderKey, std::move(listTriangles), {}});
     }
     std::stable_sort(units.begin(), units.end(), [](const Unit& a, const Unit& b) { return a.seq < b.seq; });
     for (size_t begin = 0; begin < units.size();) {
@@ -7580,8 +7594,13 @@ void flushDeferredDrawLists() {
         begin = end;
     }
     std::vector<const RecTri*> ordered;
-    for (const auto& unit : units)
-        for (const auto& tri : unit.tris) ordered.push_back(&tri);
+    size_t count = 0;
+    for (const auto& unit : units) count += unit.references.empty() ? unit.tris.size() : unit.references.size();
+    ordered.reserve(count);
+    for (const auto& unit : units) {
+        if (!unit.references.empty()) ordered.insert(ordered.end(), unit.references.begin(), unit.references.end());
+        else for (const auto& tri : unit.tris) ordered.push_back(&tri);
+    }
     std::stable_sort(ordered.begin(), ordered.end(),
                      [](const RecTri* a, const RecTri* b) { return a->processLayer < b->processLayer; });
     for (size_t i = 0; i < ordered.size(); ++i) {
@@ -7589,6 +7608,20 @@ void flushDeferredDrawLists() {
         submitRecTri(*ordered[i]);
     }
     g_triCount += (int)ordered.size();
+    // Direct-list references stay live until submission; animated and transformed
+    // commands still use resolved copies without changing retained source geometry.
+    for (auto& list : g_drawLists) {
+        if (!list.staticCapture && !list.retained) {
+            if (list.dirty) list.tris.clear();
+            else std::vector<RecTri>{}.swap(list.tris);
+            list.calls.clear();
+            list.liveSpans.clear();
+        }
+        list.dirty = false;
+        list.consumed = false;
+        list.entityQueued = false;
+        list.constructorOnly = false;
+    }
 }
 
 void viewRect(float& left, float& right, float& bottom, float& top) {
@@ -7662,13 +7695,17 @@ void emitLine(gmTableObject* list, float x0, float y0, float x1, float y1) {
 
 void emitXY(gmTableObject* list, int type, const std::vector<float>& xy, const std::vector<float>& zs = {}) {
     if (!list) return;
+    auto& state = listOf(list);
+    RecTri prototype;
+    if (!prepareTriangle(state, prototype, 0)) return;
+    const Aff matrix = state.mats.back();
     auto depth = [&](size_t i) { return i / 2 < zs.size() ? zs[i / 2] : 0.0f; };
     auto triangle = [&](size_t a, size_t b, size_t c) {
-        auto& matrix = listOf(list).mats.back();
-        const float z = matrix.tz;
-        matrix.tz += (depth(a) + depth(b) + depth(c)) / 3;
-        emitTri(list, xy[a], xy[a + 1], xy[b], xy[b + 1], xy[c], xy[c + 1]);
-        matrix.tz = z;
+        RecTri rec = prototype;
+        rec.z += (depth(a) + depth(b) + depth(c)) / 3;
+        if (rec.program.id != DrawProgram::Default2d) rec.local.tz = rec.z;
+        recordTriangle(state, rec, matrix, xy[a], xy[a + 1], 0, 0, xy[b], xy[b + 1], 0, 0,
+                       xy[c], xy[c + 1], 0, 0);
     };
     auto line = [&](size_t a, size_t b) {
         auto& matrix = listOf(list).mats.back();
@@ -7698,22 +7735,10 @@ void emitXY(gmTableObject* list, int type, const std::vector<float>& xy, const s
 }
 
 void readPoints(gmMachine* machine, gmTableObject* shape, std::vector<float>& xy, int& type, std::vector<float>& zs) {
-    type = kShapeTriangleFan;
-    gmVariable typeVar = shape->Get(machine, "type");
-    if (typeVar.m_type == GM_INT) type = typeVar.m_value.m_int;
-    else if (typeVar.m_type == GM_FLOAT) type = (int)typeVar.m_value.m_float;
-    gmVariable points = shape->Get(machine, "points");
-    if (points.m_type != GM_TABLE) return;
-    auto* table = (gmTableObject*)GM_MOBJECT(machine, points.m_value.m_ref);
-    const int count = table->Count();
-    for (int i = 0; i < count; ++i) {
-        gmVariable entry = table->Get(i);
-        if (entry.m_type != GM_TABLE) continue;
-        auto* point = (gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref);
-        xy.push_back(fieldFloat(point, machine, "x", 0.0f));
-        xy.push_back(fieldFloat(point, machine, "y", 0.0f));
-        zs.push_back(fieldFloat(point, machine, "z", 0.0f));
-    }
+    const auto& points = g_shapePoints.get(machine, shape);
+    type = points.type;
+    xy.insert(xy.end(), points.xy.begin(), points.xy.end());
+    zs.insert(zs.end(), points.z.begin(), points.z.end());
 }
 
 void paintList(gmThread* a_thread, gmTableObject* self, int colourIndex) {
@@ -8015,7 +8040,7 @@ int GM_CDECL gm_dlDrawStatic(gmThread* a_thread) {
         if (li == 0) {
             for (const auto& t : triangles) {
                 if (t.clearFlags) g_draw->addClear(t.v[0].r, t.v[0].g, t.v[0].b, t.v[0].a, t.clearFlags);
-                else g_draw->addTriangles(t.tex, {t.v[0], t.v[1], t.v[2]}, left, right, bottom, top, t.distLo,
+                else g_draw->addTriangles(t.tex, t.v, left, right, bottom, top, t.distLo,
                                           t.distHi);
             }
             ++g_triCount;
@@ -8075,7 +8100,10 @@ int GM_CDECL gm_dlReset(gmThread* a_thread) {
     const bool childOnly = dlist(idx).childOnly;
     const bool consumed = dlist(idx).consumed;
     const uint32_t orderKey = dlist(idx).orderKey;
+    auto triangles = std::move(dlist(idx).tris);
+    triangles.clear();
     dlist(idx) = DlState{};
+    dlist(idx).tris = std::move(triangles);
     dlist(idx).orderKey = orderKey;
     dlist(idx).staticCapture = capture;
     dlist(idx).retained = retained;
@@ -29636,6 +29664,7 @@ int main(int argc, char** argv) {
         // Shapes from the previous frame are garbage after a screen-change
         // collection. Drop the raw pointers before any script runs.
         g_shapeList.clear();
+        g_shapePoints.beginFrame();
         g_buildList = nullptr;
         if (g_quitRequested) break;
         refreshFramebufferSize();

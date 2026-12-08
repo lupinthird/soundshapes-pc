@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 struct DrawVert {
@@ -81,7 +82,7 @@ public:
     enum Surface { ColourSurface = 1, DepthSurface = 2, StencilSurface = 4, BlendSurface = 8, AllSurfaces = 7 };
     void addClear(float r, float g, float b, float a, int flags = AllSurfaces);
     void addDepthClear();
-    void addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
+    void addTriangles(int texture, std::span<const DrawVert> verts, float left, float right, float bottom, float top,
                       float distLo = 0, float distHi = 0, const DrawSelection& selection = {},
                       const DrawWorld& world = {}, const DrawDepth& depth = {}, const DrawProgram& program = {},
                       const DrawStencil& stencil = {});

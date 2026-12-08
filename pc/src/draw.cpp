@@ -502,7 +502,7 @@ void Draw::addDepthClear() {
     cmds_.push_back(std::move(c));
 }
 
-void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float left, float right, float bottom, float top,
+void Draw::addTriangles(int texture, std::span<const DrawVert> verts, float left, float right, float bottom, float top,
                         float distLo, float distHi, const DrawSelection& selection, const DrawWorld& world,
                         const DrawDepth& depth, const DrawProgram& program, const DrawStencil& stencil) {
     if (verts.empty()) return;
@@ -529,7 +529,7 @@ void Draw::addTriangles(int texture, const std::vector<DrawVert>& verts, float l
     c.depth = depth;
     c.program = program;
     c.stencil = stencil;
-    c.verts = verts;
+    c.verts.assign(verts.begin(), verts.end());
     cmds_.push_back(std::move(c));
 }
 
