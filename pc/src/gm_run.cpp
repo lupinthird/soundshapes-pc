@@ -10,6 +10,7 @@
 #include "gmStringObject.h"
 #include "gmTableObject.h"
 #include "gmThread.h"
+#include "math_bindings.hpp"
 #include "gmUserObject.h"
 #include "gmStringLib.h"
 #include "vfs.hpp"
@@ -29065,8 +29066,8 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("MATHUTIL_GetAngleDistancePositive", gm_angleDistancePositive);
     machine.RegisterLibraryFunction("MATHUTIL_GetAngleDistanceNegative", gm_angleDistanceNegative);
     machine.RegisterLibraryFunction("MATH_ROUND", gm_mathInt);
-    machine.RegisterLibraryFunction("MATH_SIN_POW", gm_math1, nullptr, (const void*)(intptr_t)4);
-    machine.RegisterLibraryFunction("MATH_COS_POW", gm_math1, nullptr, (const void*)(intptr_t)5);
+    machine.RegisterLibraryFunction("MATH_SIN_POW", gm_mathSinPow);
+    machine.RegisterLibraryFunction("MATH_COS_POW", gm_mathCosPow);
     machine.RegisterLibraryFunction("PULSEPERC", gm_pulsePerc);
     machine.RegisterLibraryFunction("SAVEDATA_setSaveSystemSafe", gm_setSaveSystemSafe);
     machine.RegisterLibraryFunction("GAME_RegisterFunctionCallbacks", gm_registerFunctionCallbacks);
