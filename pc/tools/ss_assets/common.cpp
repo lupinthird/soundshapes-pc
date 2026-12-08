@@ -16,6 +16,14 @@
 
 namespace ss {
 
+// Instantiate the recursive pair/vector members only after Json is complete.
+Json::Json() = default;
+Json::~Json() = default;
+Json::Json(const Json&) = default;
+Json::Json(Json&&) noexcept = default;
+Json& Json::operator=(const Json&) = default;
+Json& Json::operator=(Json&&) noexcept = default;
+
 void putLe16(Bytes& b, uint16_t v) { b.push_back(v & 255); b.push_back(v >> 8); }
 void putLe32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back((v >> (8 * i)) & 255); }
 void putBe16(Bytes& b, uint16_t v) { b.push_back(v >> 8); b.push_back(v & 255); }

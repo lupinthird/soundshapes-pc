@@ -7,20 +7,27 @@
 
   See Copyright Notice in gmMachine.h
 
-  Linux x86_64. Pointer-sized types follow the 64-bit block in win32msvc.
+  Little-endian 64-bit hosts (Linux, macOS and Windows).
 */
 
 #ifndef _GMCONFIG_P_H_
 #define _GMCONFIG_P_H_
 
-#include <malloc.h> // alloca
+#ifdef _WIN32
+#include <malloc.h>
+#define alloca _alloca
+#else
+#include <alloca.h>
+#include <strings.h>
+#endif
 #include <new>
 #include <cassert>
 #include <stdint.h>
-#include <strings.h> // strcasecmp
 
 #define GM_LITTLE_ENDIAN      1
+#ifndef _MSC_VER
 #define GM_COMPILER_GCC
+#endif
 #define GM_PTR_SIZE_64
 
 #define GM_CDECL
@@ -32,7 +39,11 @@
 #define GM_NL                 "\n"
 #define GM_FORCEINLINE        inline
 #define GM_INLINE             inline
+#ifdef _WIN32
+#define _gmstricmp            _stricmp
+#else
 #define _gmstricmp            strcasecmp
+#endif
 #define _gmsnprintf           snprintf
 #define _gmvsnprintf          vsnprintf
 #ifdef _DEBUG
@@ -92,5 +103,7 @@ typedef int64_t gmptr;
 typedef uint64_t gmuptr;
 typedef int64_t gmint64;
 typedef uint64_t gmuint64;
+
+static_assert(sizeof(void*) == 8, "The host GameMonkey configuration requires a 64-bit target");
 
 #endif // _GMCONFIG_P_H_

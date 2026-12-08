@@ -2098,6 +2098,7 @@ yy_size_t size;
     * as though doing an assignment.
     */
    //_GD_ return (void *) realloc( (char *) ptr, size );
+   return 0;
    }
 
 #ifdef YY_USE_PROTOS
