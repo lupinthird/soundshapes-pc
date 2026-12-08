@@ -29,6 +29,7 @@ not change layout or gameplay.
 | `--psarc PATH` | Use a specific `game_data.psarc`. |
 | `--save-dir PATH` | Keep saves in another directory (default `pc/saves`). |
 | `--community-levels DIR` | See [community-levels.md](community-levels.md). |
+| `--online-config PATH` | Online service settings (default `pc/online.json`). See [online.md](online.md). |
 
 ## Asset tools
 

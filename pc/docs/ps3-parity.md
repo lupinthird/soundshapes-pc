@@ -84,7 +84,22 @@ mode without rerunning analysis.
 | constructors (script-used) | 0 | — | — | 11 |
 
 Largest script-used gaps by owner:
-- Watermelon (44) and Network (25): online/community.
+- Watermelon (44) and Network (25): online/community. The Watermelon/OnlineCoordinator
+  natives have since been implemented (see [online.md](online.md)), along with
+  `SYSTEM_subtractUNIXTimestringFromServerTimestamp` (ELF `0xab3f0`: `%lld` on
+  both strings, seconds minus server milliseconds/1000, else 0). As at ELF
+  `0xab330`, `SYSTEM_getUNIXTimestamp` returns a `%llu` string, not an int.
+  `SYSTEM_ServerTimeStampToDayMonthYear` (ELF `0xab58c`) parses `%lld` server
+  milliseconds and returns a local-time `{day, month, year}` int table via
+  cellRtc, or null on failure.
+- `MATH_MINI`/`MATH_MAXI` (ELF `0xa5ed4`/`0xa5fc8`) take the float min/max and
+  return it truncated to an int. Returning a float broke table indexing: GM int
+  and float keys differ, so the Milkcrate selection `panels[currentSelection]`
+  was null after moving through albums.
+- Font atlases are keyed by Unicode code point (Cyrillic from U+0400, U+2122),
+  so `print` and its measurement decode UTF-8. Invalid bytes fall back to Latin-1,
+  and characters missing from the atlas are skipped.
+  These counts predate that work.
 - Video (26 missing), Audio (12), and Input (11).
 - SAVEDATA, Input, VMDRAWLIST, STRINGHELPER, KEYBOARD, GameSystem and COLOUR.
 

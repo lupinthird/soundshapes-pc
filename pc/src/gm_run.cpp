@@ -30,7 +30,10 @@
 #include <array>
 #include <bit>
 #include <png.h>
+#include <curl/curl.h>
 #include <zlib.h>
+
+#include "online.hpp"
 
 #include <cstdint>
 #include <cctype>
@@ -1046,69 +1049,6 @@ int GM_CDECL gm_registerFunctionCallbacks(gmThread* a_thread) {
     gmMachine* machine = a_thread->GetMachine();
     machine->GetGlobals()->Set(machine, "__ss_gameCallbacks", gmVariable(1));
     return GM_OK;
-}
-
-int GM_CDECL gm_coodrinatorIsOnline(gmThread* a_thread) {
-    a_thread->PushInt(0);
-    return GM_OK;
-}
-
-int GM_CDECL gm_coordinatorIsOnline(gmThread* a_thread) {
-    a_thread->PushInt(0);
-    return GM_OK;
-}
-
-int GM_CDECL gm_onlineIdentity(gmThread* a_thread) {
-    a_thread->PushString(a_thread->GetMachine()->AllocStringObject(""));
-    return GM_OK;
-}
-
-int GM_CDECL gm_onlineEmptyTable(gmThread* a_thread) {
-    a_thread->PushTable(a_thread->GetMachine()->AllocTableObject());
-    return GM_OK;
-}
-
-int GM_CDECL gm_onlineIsOffline(gmThread* a_thread) {
-    a_thread->PushInt(1);
-    return GM_OK;
-}
-
-int GM_CDECL gm_onlineLastError(gmThread* a_thread) {
-    gmMachine* machine = a_thread->GetMachine();
-    const gmVariable error = machine->GetGlobals()->Get(machine, "__ss_onlineError");
-    a_thread->PushInt(error.m_type == GM_INT ? error.m_value.m_int : 0);
-    return GM_OK;
-}
-
-int GM_CDECL gm_onlineGoOnline(gmThread* a_thread) {
-    gmMachine* machine = a_thread->GetMachine();
-    // EError_UNABLE_TO_GET_TO_WATERMELON: no replacement service is configured.
-    machine->GetGlobals()->Set(machine, "__ss_onlineError", gmVariable(-11));
-    return GM_OK;
-}
-
-int GM_CDECL gm_onlineGoOffline(gmThread* a_thread) {
-    gmMachine* machine = a_thread->GetMachine();
-    machine->GetGlobals()->Set(machine, "__ss_onlineError", gmVariable(0));
-    return GM_OK;
-}
-
-void registerOfflineServices(gmMachine& machine) {
-    for (const char* name : {"Watermelon_IsOnline", "OnlineCoordinator_IsOnline",
-                            "OnlineCoordinator_IsLoggedIntoPlatform", "OnlineCoordinator_IsConnecting",
-                            "OnlineCoordinator_IsWaitingForEulaAcceptance", "OnlineCoordinator_HasChatPermissions",
-                            "OnlineCoordinator_IsSendQueueFull", "Network_ActivityStreamPost"}) {
-        machine.RegisterLibraryFunction(name, gm_coordinatorIsOnline);
-    }
-    machine.RegisterLibraryFunction("Watermelon_GetUserIdentityId", gm_onlineIdentity);
-    machine.RegisterLibraryFunction("WatermelonGlobals_GetFeaturedSearches", gm_onlineEmptyTable);
-    machine.RegisterLibraryFunction("WatermelonGlobals_GetNews", gm_onlineEmptyTable);
-    machine.RegisterLibraryFunction("OnlineCoordinator_GetOnlineID", gm_onlineIdentity);
-    machine.RegisterLibraryFunction("OnlineCoordinator_IsOffline", gm_onlineIsOffline);
-    machine.RegisterLibraryFunction("OnlineCoordinator_IsReadyGoOffline", gm_onlineIsOffline);
-    machine.RegisterLibraryFunction("OnlineCoordinator_GetLastError", gm_onlineLastError);
-    machine.RegisterLibraryFunction("OnlineCoordinator_GoOnline", gm_onlineGoOnline);
-    machine.RegisterLibraryFunction("OnlineCoordinator_GoOffline", gm_onlineGoOffline);
 }
 
 gmTableObject* thisTable(gmThread* a_thread);
@@ -3538,6 +3478,8 @@ void jsonSkipWs(const std::string& s, size_t& i) {
 }
 
 gmVariable parseJsonValue(gmMachine* machine, const std::string& s, size_t& i);
+// Watermelon leaderboard replies keep packed 64-bit scores exact as strings.
+bool g_jsonLargeIntsAsStrings = false;
 
 bool jsonHexQuad(const std::string& s, size_t at, unsigned& value) {
     if (at + 4 > s.size()) return false;
@@ -3691,7 +3633,10 @@ gmVariable parseJsonValue(gmMachine* machine, const std::string& s, size_t& i) {
         }
         const std::string num = s.substr(start, i - start);
         if (flt) return gmVariable((float)std::strtod(num.c_str(), nullptr));
-        return gmVariable((int)std::strtoll(num.c_str(), nullptr, 10));
+        const long long integer = std::strtoll(num.c_str(), nullptr, 10);
+        if (g_jsonLargeIntsAsStrings && (integer >= (1LL << 32) || integer < INT32_MIN))
+            return gmVariable(machine->AllocStringObject(num.c_str()));
+        return gmVariable((int)integer);
     }
     gmVariable n;
     n.Nullify();
@@ -4852,10 +4797,48 @@ int GM_CDECL gm_inRangeInt(gmThread* a_thread) {
     return GM_OK;
 }
 
+// ELF 0xab330 formats the time as "%llu" and returns a string.
 int GM_CDECL gm_unixTimestamp(gmThread* a_thread) {
-    a_thread->PushInt((int)std::time(nullptr));
+    const std::string text = std::to_string((unsigned long long)std::time(nullptr));
+    a_thread->PushNewString(text.c_str(), (int)text.size());
     return GM_OK;
 }
+
+static bool parseTimestampParam(gmThread* a_thread, int index, long long& out) {
+    const char* text = a_thread->ParamString(index, nullptr);
+    return text && std::sscanf(text, "%lld", &out) == 1;
+}
+
+// ELF 0xab3f0: sscanf("%lld") both strings; seconds minus server milliseconds/1000, else 0.
+int GM_CDECL gm_subtractUnixTimestringFromServerTimestamp(gmThread* a_thread) {
+    long long seconds = 0, serverMs = 0;
+    if (!parseTimestampParam(a_thread, 0, seconds) || !parseTimestampParam(a_thread, 1, serverMs)) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    a_thread->PushInt((int)(seconds - serverMs / 1000));
+    return GM_OK;
+}
+
+// ELF 0xab58c: "%lld" server milliseconds -> local CellDateTime -> {day, month, year}; null on failure.
+int GM_CDECL gm_serverTimestampToDayMonthYear(gmThread* a_thread) {
+    long long serverMs = 0;
+    if (!parseTimestampParam(a_thread, 0, serverMs)) {
+        a_thread->PushNull();
+        return GM_OK;
+    }
+    const std::time_t seconds = (std::time_t)(serverMs / 1000);
+    std::tm local {};
+    localtime_r(&seconds, &local);
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* result = machine->AllocTableObject();
+    result->Set(machine, "day", gmVariable(local.tm_mday));
+    result->Set(machine, "month", gmVariable(local.tm_mon + 1));
+    result->Set(machine, "year", gmVariable(local.tm_year + 1900));
+    a_thread->PushTable(result);
+    return GM_OK;
+}
+
 
 int GM_CDECL gm_mathSign(gmThread* a_thread) {
     const float x = a_thread->ParamFloatOrInt(0, 0.0f);
@@ -4919,6 +4902,18 @@ int GM_CDECL gm_mathMin(gmThread* a_thread) {
 
 int GM_CDECL gm_mathMax(gmThread* a_thread) {
     a_thread->PushFloat(std::max(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+// ELF 0xa5ed4/0xa5fc8: float min/max of both arguments, truncated to an int. Scripts use
+// the result as a table index, and a float key does not match an int key.
+int GM_CDECL gm_mathMinI(gmThread* a_thread) {
+    a_thread->PushInt((int)std::min(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
+    return GM_OK;
+}
+
+int GM_CDECL gm_mathMaxI(gmThread* a_thread) {
+    a_thread->PushInt((int)std::max(a_thread->ParamFloatOrInt(0, 0.0f), a_thread->ParamFloatOrInt(1, 0.0f)));
     return GM_OK;
 }
 
@@ -8741,6 +8736,7 @@ int GM_CDECL gm_setFont(gmThread* a_thread);
 int GM_CDECL gm_dlSetFontAttributes(gmThread* a_thread);
 int GM_CDECL gm_dlSetOrderLast(gmThread* a_thread);
 int GM_CDECL gm_dlPrint(gmThread* a_thread);
+int GM_CDECL gm_dlSplitString(gmThread* a_thread);
 int GM_CDECL gm_dlSetTextureSubImg(gmThread* a_thread);
 
 int GM_CDECL gm_dlDrawAnimation(gmThread* a_thread) {
@@ -8898,6 +8894,7 @@ void bindDrawSurface(gmMachine* machine, gmTableObject* table) {
     bindMethod(machine, table, "setHeavyFont", gm_setHeavyFont);
     bindMethod(machine, table, "setFont", gm_setFont);
     bindMethod(machine, table, "print", gm_dlPrint);
+    bindMethod(machine, table, "splitString", gm_dlSplitString);
     bindMethod(machine, table, "printTranslated", gm_dlPrint);
     bindMethod(machine, table, "printUntranslated", gm_dlPrint);
     bindMethod(machine, table, "setOrderLast", gm_dlSetOrderLast);
@@ -16585,9 +16582,31 @@ int GM_CDECL gm_dlSetOrderLast(gmThread* a_thread) {
     return GM_OK;
 }
 
-float glyphAdvance(unsigned char ch, float size) {
+// Font atlases are keyed by Unicode code point (Cyrillic, U+2122 and others), so text is
+// UTF-8. Bytes that do not form a valid sequence are taken as single Latin-1 characters.
+int nextCodePoint(const std::string& text, size_t& i) {
+    const unsigned char lead = (unsigned char)text[i];
+    const int length = lead < 0x80 ? 1 : (lead >> 5) == 6 ? 2 : (lead >> 4) == 14 ? 3 : (lead >> 3) == 30 ? 4 : 0;
+    if (length > 1 && i + length <= text.size()) {
+        int code = lead & (0x7f >> length);
+        bool valid = true;
+        for (int k = 1; k < length && valid; ++k) {
+            const unsigned char next = (unsigned char)text[i + k];
+            valid = (next & 0xc0) == 0x80;
+            code = (code << 6) | (next & 0x3f);
+        }
+        if (valid) {
+            i += length;
+            return code;
+        }
+    }
+    ++i;
+    return lead;
+}
+
+float glyphAdvance(int ch, float size) {
     if (!g_currentFont) return 0.0f;
-    const auto it = g_currentFont->glyphs.find((int)ch);
+    const auto it = g_currentFont->glyphs.find(ch);
     if (it == g_currentFont->glyphs.end()) return 0.0f;
     return it->second.adv * size;
 }
@@ -16625,8 +16644,7 @@ float lineWidth(const std::string& line, float size) {
             i = end;
             continue;
         }
-        w += glyphAdvance((unsigned char)line[i], size);
-        ++i;
+        w += glyphAdvance(nextCodePoint(line, i), size);
     }
     return w;
 }
@@ -16695,6 +16713,53 @@ constexpr int kTextCutoffScroll = 0x20000;
 // wider than right-left wraps unless a cutoff flag is set. PRINTINFO grows from
 // left=right, right=left, top=bottom=y to each line's extent, top y+size and bottom
 // y-0.1*size. Returns 1.13*size*lines, or size for empty text.
+// VMDRAWLIST.splitString(left, right, text, size) (ELF 0x81e38): the lines print
+// would wrap the text into, as {startIndex, length} offsets into the original string.
+int GM_CDECL gm_dlSplitString(gmThread* a_thread) {
+    ensureHostFont();
+    const float left = a_thread->GetNumParams() > 0 ? a_thread->ParamFloatOrInt(0, 0.0f) : 0.0f;
+    const float right = a_thread->GetNumParams() > 1 ? a_thread->ParamFloatOrInt(1, 0.0f) : 0.0f;
+    const std::string text = a_thread->ParamString(2, "");
+    const float size = a_thread->GetNumParams() > 3 ? a_thread->ParamFloatOrInt(3, 0.0f) : 0.0f;
+    const float boxW = right - left;
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* lines = machine->AllocTableObject();
+    int count = 0;
+    auto addLine = [&](size_t start, size_t length) {
+        gmTableObject* line = machine->AllocTableObject();
+        line->Set(machine, "startIndex", gmVariable((int)start));
+        line->Set(machine, "length", gmVariable((int)length));
+        lines->Set(machine, count++, gmVariable(line));
+    };
+    for (size_t at = 0;;) {
+        const size_t br = text.find_first_of("^\n", at);
+        const size_t end = br == std::string::npos ? text.size() : br;
+        size_t lineStart = at, lineEnd = at;
+        float w = 0;
+        for (size_t i = at; i < end;) {
+            size_t j = text.find(' ', i);
+            if (j == std::string::npos || j > end) j = end;
+            const float ww = lineWidth(text.substr(i, j - i), size);
+            if (lineEnd > lineStart && boxW > 0 && w + ww > boxW) {
+                addLine(lineStart, lineEnd - lineStart);
+                lineStart = i;
+                w = 0;
+            }
+            w += ww;
+            lineEnd = j;
+            if (j < end) {
+                w += glyphAdvance(' ', size);
+                i = j + 1;
+            } else i = j;
+        }
+        addLine(lineStart, end - lineStart);
+        if (br == std::string::npos) break;
+        at = br + 1;
+    }
+    a_thread->PushTable(lines);
+    return GM_OK;
+}
+
 int GM_CDECL gm_dlPrint(gmThread* a_thread) {
     gmTableObject* list = thisTable(a_thread);
     if (!list) return GM_OK;
@@ -16786,7 +16851,10 @@ int GM_CDECL gm_dlPrint(gmThread* a_thread) {
     if ((flags & kTextCutoffEllipses) && boxW > 0 && lines.size() == 1 && lineWidth(lines[0], size) > boxW) {
         std::string& line = lines[0];
         const float dots = 3 * glyphAdvance('.', size);
-        while (!line.empty() && lineWidth(line, size) + dots > boxW) line.pop_back();
+        while (!line.empty() && lineWidth(line, size) + dots > boxW) {
+            while (line.size() > 1 && ((unsigned char)line.back() & 0xc0) == 0x80) line.pop_back();
+            line.pop_back();
+        }
         line += "...";
     }
     const float lineH = 1.13f * size;
@@ -16823,8 +16891,8 @@ int GM_CDECL gm_dlPrint(gmThread* a_thread) {
                 i = end;
                 continue;
             }
-            const unsigned char ch = (unsigned char)line[i++];
-            const auto it = font->glyphs.find((int)ch);
+            const int ch = nextCodePoint(line, i);
+            const auto it = font->glyphs.find(ch);
             if (it == font->glyphs.end()) continue;
             const HostGlyph& g = it->second;
             float gx0 = pen + g.bx * size, gx1 = gx0 + g.w * size;
@@ -26911,6 +26979,1086 @@ void saveScreenshot(gmMachine& machine, std::vector<uint8_t> pixels, int width, 
     }).detach();
 }
 
+// ---------------------------------------------------------------------------
+// Online service: the retail Watermelon/OnlineCoordinator natives backed by a
+// user-configured replacement server (see pc/docs/online.md).
+// ---------------------------------------------------------------------------
+online::Config g_onlineConfig;
+std::unique_ptr<online::Client> g_online;
+
+// Numbering follows the coordinator states that scripts observe.
+enum class OnlinePhase { Offline, Login, Hello, Eula, EulaCheck, EulaWait, Globals, Online };
+struct OnlineCoordinatorState {
+    OnlinePhase phase = OnlinePhase::Offline;
+    int lastError = 0;
+    bool authorized = false;
+    std::string identity, displayName, eulaText, eulaVersion;
+    std::string featured[2], news[2];
+    int pendingGlobals = 0;
+    int generation = 0;
+} g_onlineState;
+
+enum class OnlineMode { Json, Text, JsonLargeInts, LevelData, Image, Publish, LevelDescription, Sound, Bundle, Internal };
+struct OnlineCall {
+    OnlineMode mode = OnlineMode::Json;
+    int generation = 0;
+    std::function<void(gmMachine&, const online::Response&)> internal;
+    std::string imageKey;
+    std::string url;
+    int bundle = 0, part = 0;
+};
+std::unordered_map<int, OnlineCall> g_onlineCalls;
+struct OnlineBundle {
+    std::string path;
+    int remaining = 3;
+    int sizes[3]{};
+};
+std::unordered_map<int, OnlineBundle> g_onlineBundles;
+int g_nextOnlineBundle = 1;
+
+gmTableObject* onlineRoots(gmMachine* machine) {
+    gmVariable roots = machine->GetGlobals()->Get(machine, "__ss_onlineRequests");
+    if (roots.m_type == GM_TABLE) return (gmTableObject*)GM_MOBJECT(machine, roots.m_value.m_ref);
+    gmTableObject* table = machine->AllocTableObject();
+    machine->GetGlobals()->Set(machine, "__ss_onlineRequests", gmVariable(table));
+    return table;
+}
+
+std::string onlineUrl(const std::string& path) {
+    return g_onlineConfig.serverUrl + "/otg/" + (path.starts_with("/") ? path.substr(1) : path);
+}
+
+bool onlineReady() { return g_online && g_onlineState.phase == OnlinePhase::Online; }
+
+std::string onlineArg(gmThread* thread, int index) {
+    if (thread->GetNumParams() <= index) return "";
+    const gmVariable& value = thread->Param(index);
+    if (value.m_type == GM_STRING)
+        return ((gmStringObject*)GM_MOBJECT(thread->GetMachine(), value.m_value.m_ref))->GetString();
+    if (value.m_type == GM_INT) return std::to_string(value.m_value.m_int);
+    if (value.m_type == GM_FLOAT) {
+        char text[64];
+        std::snprintf(text, sizeof(text), "%g", value.m_value.m_float);
+        return text;
+    }
+    return "";
+}
+
+// Script base paths are relative objects such as "~identity:123" or "global/~campaign:x".
+std::string onlineBase(std::string path) {
+    while (path.starts_with("/")) path.erase(0, 1);
+    if (!path.empty() && !path.ends_with("/")) path += '/';
+    return path;
+}
+
+std::string onlineQuery(const std::string& query) {
+    if (query.empty()) return "";
+    return "?" + (query.starts_with("&") ? query.substr(1) : query);
+}
+
+// Retail formats table entries with %s, %d and %f; other value types are left empty.
+std::string onlineFormText(gmMachine* machine, const gmVariable& value) {
+    char text[64];
+    switch (value.m_type) {
+    case GM_STRING: return ((gmStringObject*)GM_MOBJECT(machine, value.m_value.m_ref))->GetString();
+    case GM_INT: return std::to_string(value.m_value.m_int);
+    case GM_FLOAT:
+        std::snprintf(text, sizeof(text), "%f", value.m_value.m_float);
+        return text;
+    default: return "";
+    }
+}
+
+int onlineSubmit(gmThread* thread, online::Request request, OnlineCall call = {}) {
+    gmMachine* machine = thread->GetMachine();
+    request.sendSession = true;
+    call.url = request.url;
+    if (thread->GetNumParams() > 2) {
+        const gmVariable& bucket = thread->Param(2);
+        request.bucket = bucket.m_type == GM_INT ? bucket.m_value.m_int :
+            bucket.m_type == GM_FLOAT ? (int)bucket.m_value.m_float : 0;
+    }
+    const int id = g_online->submit(std::move(request));
+    if (id == 0) {
+        thread->PushInt(0);
+        return GM_OK;
+    }
+    call.generation = g_onlineState.generation;
+    g_onlineCalls[id] = std::move(call);
+    gmTableObject* context = machine->AllocTableObject();
+    context->Set(machine, 0, thread->GetNumParams() > 0 ? thread->Param(0) : gmVariable::s_null);
+    context->Set(machine, 1, thread->GetNumParams() > 1 ? thread->Param(1) : gmVariable::s_null);
+    onlineRoots(machine)->Set(machine, id, gmVariable(context));
+    thread->PushInt(1);
+    return GM_OK;
+}
+
+online::Request onlineGet(const std::string& path) {
+    online::Request request;
+    request.url = onlineUrl(path);
+    return request;
+}
+
+online::Request onlinePost(const std::string& path, std::string body, std::string contentType) {
+    online::Request request;
+    request.url = onlineUrl(path);
+    request.post = true;
+    request.body = std::move(body);
+    request.contentType = std::move(contentType);
+    return request;
+}
+
+#define ONLINE_REQUIRE(count)                                     \
+    if (a_thread->GetNumParams() < (count)) {                     \
+        a_thread->PushInt(-1);                                    \
+        return GM_OK;                                             \
+    }                                                             \
+    if (!onlineReady()) {                                         \
+        a_thread->PushInt(0);                                     \
+        return GM_OK;                                             \
+    }
+
+std::string onlineSelf() { return "~identity:" + g_onlineState.identity; }
+
+int GM_CDECL gm_wmIndexPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    const std::string query = onlineArg(a_thread, 3);
+    std::string type = "*";
+    const size_t at = ("&" + query).find("&type=");
+    if (at != std::string::npos) {
+        const size_t start = at + 5;
+        type = query.substr(start, query.find('&', start) - start);
+    }
+    return onlineSubmit(a_thread, onlineGet("~index:" + type + ".page" + onlineQuery(query)));
+}
+
+int GM_CDECL gm_wmMetadataAll(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineBase(onlineArg(a_thread, 3)) + "~metadata:*.get"));
+}
+
+int GM_CDECL gm_wmMetadataGet(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    OnlineCall call;
+    call.mode = OnlineMode::Text;
+    return onlineSubmit(a_thread, onlineGet(onlineBase(onlineArg(a_thread, 3)) + "~metadata:" +
+                                            online::urlEncode(onlineArg(a_thread, 4)) + ".get"), call);
+}
+
+int GM_CDECL gm_wmAlbumsPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(3);
+    return onlineSubmit(a_thread, onlineGet("~albums/~link:*.page" + onlineQuery(onlineArg(a_thread, 3))));
+}
+
+int GM_CDECL gm_wmAlbumPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~album:" + onlineArg(a_thread, 3) + "/~link:*.page" +
+                                            onlineQuery(onlineArg(a_thread, 4))));
+}
+
+std::string onlineRatingPath(gmThread* a_thread, const char* op) {
+    return onlineBase(onlineArg(a_thread, 3)) + "~rating:" +
+           online::urlEncode("/~identity:" + g_onlineState.identity) + op;
+}
+
+int GM_CDECL gm_wmRatingGet(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineRatingPath(a_thread, ".get")));
+}
+
+int GM_CDECL gm_wmRatingPut(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    return onlineSubmit(a_thread, onlinePost(onlineRatingPath(a_thread, ".put"), "value=" + onlineArg(a_thread, 4),
+                                             "application/x-www-form-urlencoded"));
+}
+
+int GM_CDECL gm_wmLeaderboardPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    OnlineCall call;
+    call.mode = OnlineMode::JsonLargeInts;
+    return onlineSubmit(a_thread, onlineGet(onlineBase(onlineArg(a_thread, 3)) + "~leaderboard.page" +
+                                            onlineQuery(onlineArg(a_thread, 4))), call);
+}
+
+int GM_CDECL gm_wmLeaderboardNear(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    std::string query = "entrant=" + online::urlEncode("/~identity:" + onlineArg(a_thread, 4));
+    const std::string extra = onlineArg(a_thread, 5);
+    if (!extra.empty()) query += "&" + (extra.starts_with("&") ? extra.substr(1) : extra);
+    OnlineCall call;
+    call.mode = OnlineMode::JsonLargeInts;
+    return onlineSubmit(a_thread, onlineGet(onlineBase(onlineArg(a_thread, 3)) + "~leaderboard.near?" + query), call);
+}
+
+int GM_CDECL gm_wmLeaderboardPost(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    OnlineCall call;
+    call.mode = OnlineMode::JsonLargeInts;
+    return onlineSubmit(a_thread, onlinePost(onlineBase(onlineArg(a_thread, 3)) + "~leaderboard.post",
+                                             "score=" + onlineArg(a_thread, 4), "application/x-www-form-urlencoded"), call);
+}
+
+std::string onlineUserArg(gmThread* a_thread, int index) {
+    const std::string user = onlineArg(a_thread, index);
+    return user.empty() ? g_onlineState.identity : user;
+}
+
+int GM_CDECL gm_wmFollowingPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~identity:" + onlineUserArg(a_thread, 3) + "/~follow:*.page" +
+                                            onlineQuery(onlineArg(a_thread, 4))));
+}
+
+int GM_CDECL gm_wmFollowersPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~identity:" + onlineUserArg(a_thread, 3) + "/~followers.page" +
+                                            onlineQuery(onlineArg(a_thread, 4))));
+}
+
+int GM_CDECL gm_wmLevelHeartsPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~identity:" + onlineUserArg(a_thread, 3) + "/~like:*.page" +
+                                            onlineQuery(onlineArg(a_thread, 4))));
+}
+
+// PS3 hearts act on the level itself; the server maps them to the player's like.
+int onlineHeart(gmThread* a_thread, const char* op) {
+    return onlineSubmit(a_thread, onlineGet("~level:" + onlineArg(a_thread, 3) + op));
+}
+
+int GM_CDECL gm_wmLevelHeartsGet(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineHeart(a_thread, ".get");
+}
+
+int GM_CDECL gm_wmLevelHeartsPost(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineHeart(a_thread, ".put");
+}
+
+int GM_CDECL gm_wmLevelHeartsDelete(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    // Retail also clears the player's rating, without a callback.
+    online::Request rating = onlineGet("~level:" + onlineArg(a_thread, 3) + "/~rating:" +
+                                       online::urlEncode("/~identity:" + g_onlineState.identity) + ".delete");
+    rating.sendSession = true;
+    g_online->submit(std::move(rating));
+    return onlineHeart(a_thread, ".delete");
+}
+
+std::string onlineFollowPath(gmThread* a_thread, const char* op) {
+    return onlineSelf() + "/~follow:" + online::urlEncode("/~identity:" + onlineArg(a_thread, 3)) + op;
+}
+
+int GM_CDECL gm_wmFollowingGet(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineFollowPath(a_thread, ".get")));
+}
+
+int GM_CDECL gm_wmFollowingPut(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    if (onlineArg(a_thread, 3) == g_onlineState.identity) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    return onlineSubmit(a_thread, onlineGet(onlineFollowPath(a_thread, ".put")));
+}
+
+int GM_CDECL gm_wmFollowingDelete(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineFollowPath(a_thread, ".delete")));
+}
+
+int GM_CDECL gm_wmQueuedPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(3);
+    return onlineSubmit(a_thread, onlineGet(onlineSelf() + "/~queued:*.page" + onlineQuery(onlineArg(a_thread, 3))));
+}
+
+std::string onlineQueuedPath(gmThread* a_thread, const char* op) {
+    return onlineSelf() + "/~queued:" + online::urlEncode("/~level:" + onlineArg(a_thread, 3)) + op;
+}
+
+int GM_CDECL gm_wmQueuedGet(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineQueuedPath(a_thread, ".get")));
+}
+
+int GM_CDECL gm_wmQueuedPut(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineQueuedPath(a_thread, ".put")));
+}
+
+int GM_CDECL gm_wmQueuedDelete(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet(onlineQueuedPath(a_thread, ".delete")));
+}
+
+int GM_CDECL gm_wmActivityStreamPage(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    return onlineSubmit(a_thread, onlineGet("~identity:" + onlineUserArg(a_thread, 3) + "/~stream:" +
+                                            onlineArg(a_thread, 4) + ".page" + onlineQuery(onlineArg(a_thread, 5))));
+}
+
+int GM_CDECL gm_wmFeaturedLevelGet(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    OnlineCall call;
+    call.mode = OnlineMode::Text;
+    return onlineSubmit(a_thread, onlineGet("~identity:" + onlineArg(a_thread, 3) + "/~metadata:featuredlevel.get"), call);
+}
+
+int GM_CDECL gm_wmFeaturedLevelPost(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlinePost(onlineSelf() + "/~metadata:featuredlevel.put",
+                                             "/~level:" + onlineArg(a_thread, 3), "text/plain"));
+}
+
+int GM_CDECL gm_wmRecordPost(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    gmMachine* machine = a_thread->GetMachine();
+    std::string body;
+    if (a_thread->Param(4).m_type == GM_TABLE) {
+        auto* table = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(4).m_value.m_ref);
+        gmTableIterator it;
+        for (gmTableNode* node = table->GetFirst(it); node; node = table->GetNext(it)) {
+            const std::string pair = std::string(body.empty() ? "" : "&") + onlineFormText(machine, node->m_key) + "=" +
+                                     onlineFormText(machine, node->m_value);
+            if (body.size() + pair.size() > 2000) break;
+            body += pair;
+        }
+    }
+    return onlineSubmit(a_thread, onlinePost(onlineSelf() + "/~record:" +
+                                             online::urlEncode("/~level:" + onlineArg(a_thread, 3)) + ".post",
+                                             body, "application/x-www-form-urlencoded"));
+}
+
+int GM_CDECL gm_wmUnpublishLevel(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~level:" + onlineArg(a_thread, 3) + ".delete"));
+}
+
+int GM_CDECL gm_wmGetSnapshot(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~level:" + onlineArg(a_thread, 3) + ".latest"));
+}
+
+int GM_CDECL gm_wmGetLevelVersions(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    return onlineSubmit(a_thread, onlineGet("~level:" + onlineArg(a_thread, 3) + "/~version:*.get"));
+}
+
+std::string onlineContentPath(gmThread* a_thread, const char* content) {
+    return "~level:" + onlineArg(a_thread, 3) + "/~version:" + onlineArg(a_thread, 4) + "/~content:" + content + "/data.get";
+}
+
+int GM_CDECL gm_wmGetLevelData(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    OnlineCall call;
+    call.mode = OnlineMode::LevelData;
+    return onlineSubmit(a_thread, onlineGet(onlineContentPath(a_thread, "level")), call);
+}
+
+int GM_CDECL gm_wmGetSoundData(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    OnlineCall call;
+    call.mode = OnlineMode::Sound;
+    return onlineSubmit(a_thread, onlineGet(onlineContentPath(a_thread, "sound")), call);
+}
+
+int GM_CDECL gm_wmGetLevelThumbnail(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    OnlineCall call;
+    call.mode = OnlineMode::Image;
+    auto request = onlineGet(onlineContentPath(a_thread, "image"));
+    call.imageKey = "online:" + request.url;
+    return onlineSubmit(a_thread, std::move(request), call);
+}
+
+int GM_CDECL gm_wmGetContentImage(gmThread* a_thread) {
+    ONLINE_REQUIRE(4);
+    std::string key = onlineArg(a_thread, 3);
+    online::Request request;
+    if (key.find("://") != std::string::npos) request.url = key;
+    else request.url = g_onlineConfig.imageBaseUrl + "/" + (key.starts_with("/") ? key.substr(1) : key);
+    OnlineCall call;
+    call.mode = OnlineMode::Image;
+    call.imageKey = "online:" + request.url;
+    return onlineSubmit(a_thread, std::move(request), call);
+}
+
+int GM_CDECL gm_wmGetLevelDescription(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    OnlineCall call;
+    call.mode = OnlineMode::LevelDescription;
+    return onlineSubmit(a_thread, onlineGet("~level:" + onlineArg(a_thread, 3) + "/~upload:" + onlineArg(a_thread, 4) + ".get"), call);
+}
+
+int GM_CDECL gm_wmSaveLevelAndAssetsToDisk(gmThread* a_thread) {
+    ONLINE_REQUIRE(6);
+    gmMachine* machine = a_thread->GetMachine();
+    const int group = g_nextOnlineBundle++;
+    g_onlineBundles[group].path = onlineArg(a_thread, 5);
+    static const char* contents[] = {"level", "sound", "image"};
+    for (int part = 0; part < 3; ++part) {
+        auto request = onlineGet(onlineContentPath(a_thread, contents[part]));
+        request.sendSession = true;
+        request.bucket = a_thread->Param(2).m_type == GM_INT ? a_thread->Param(2).m_value.m_int : 0;
+        const int id = g_online->submit(std::move(request));
+        OnlineCall call;
+        call.mode = OnlineMode::Bundle;
+        call.generation = g_onlineState.generation;
+        call.bundle = group;
+        call.part = part;
+        g_onlineCalls[id] = call;
+    }
+    gmTableObject* context = machine->AllocTableObject();
+    context->Set(machine, 0, a_thread->Param(0));
+    context->Set(machine, 1, a_thread->Param(1));
+    onlineRoots(machine)->Set(machine, -group, gmVariable(context));
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmPublishLevel(gmThread* a_thread) {
+    ONLINE_REQUIRE(10);
+    gmMachine* machine = a_thread->GetMachine();
+    auto ticketBytes = [&](int index) -> std::optional<std::string> {
+        if (a_thread->Param(index).m_type != GM_TABLE) return std::nullopt;
+        auto* ticket = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(index).m_value.m_ref);
+        auto bytes = saveTicketBytes(machine, ticket);
+        const gmVariable size = ticket->Get(machine, "size");
+        if (bytes && size.m_type == GM_INT && size.m_value.m_int >= 0 && (size_t)size.m_value.m_int < bytes->size())
+            bytes->resize(size.m_value.m_int);
+        return bytes;
+    };
+    const auto level = ticketBytes(3), image = ticketBytes(4), sound = ticketBytes(5);
+    if (!level || !image || !sound) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    const std::string levelId = onlineArg(a_thread, 8), uploadId = onlineArg(a_thread, 9);
+    std::vector<online::FormPart> parts;
+    if (!levelId.empty() && !uploadId.empty())
+        parts.push_back({"baseVersionId", "/~level:" + levelId + "/~version:" + uploadId, ""});
+    parts.push_back({"title", onlineArg(a_thread, 6), ""});
+    parts.push_back({"description", onlineArg(a_thread, 7), ""});
+    parts.push_back({"image", *image, "image/png"});
+    parts.push_back({"level", *level, "application/vnd.soundshapes.level"});
+    parts.push_back({"sound", *sound, "application/vnd.soundshapes.sound"});
+    parts.push_back({"sce_np_language", std::to_string(online::ps3LanguageId(g_onlineConfig.language)), ""});
+    std::string body, contentType;
+    if (!online::buildMultipart(parts, body, contentType)) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    OnlineCall call;
+    call.mode = OnlineMode::Publish;
+    const std::string path = levelId.empty() ? "~level:*.create" : "~level:" + levelId + ".update";
+    return onlineSubmit(a_thread, onlinePost(path, std::move(body), contentType), call);
+}
+
+int GM_CDECL gm_wmGetCloudSave(gmThread* a_thread) {
+    ONLINE_REQUIRE(2);
+    return onlineSubmit(a_thread, onlineGet(onlineSelf() + "/~content:progress/data.get"));
+}
+
+int GM_CDECL gm_wmPostCloudSave(gmThread* a_thread) {
+    ONLINE_REQUIRE(3);
+    std::string body, contentType;
+    online::buildMultipart({{"mutable", "true", ""}, {"deleteLevel", "HARD", ""},
+                            {"file", onlineArg(a_thread, 2), ""}}, body, contentType);
+    OnlineCall call;
+    call.mode = OnlineMode::Text;
+    return onlineSubmit(a_thread, onlinePost(onlineSelf() + "/~content:progress.put", std::move(body), contentType), call);
+}
+
+int GM_CDECL gm_wmGriefPost(gmThread* a_thread) {
+    ONLINE_REQUIRE(5);
+    std::string country = "us";
+    std::string body, contentType;
+    online::buildMultipart({{"reportLanguageId", std::to_string(online::ps3LanguageId(g_onlineConfig.language)), ""},
+                            {"reporterCountryCode", country, ""},
+                            {"item", onlineArg(a_thread, 3), ""},
+                            {"reportReasonId", onlineArg(a_thread, 4), ""},
+                            {"platformId", "1", ""},
+                            {"consoleId", "", ""}}, body, contentType);
+    return onlineSubmit(a_thread, onlinePost("~grief:*.post", std::move(body), contentType));
+}
+
+int GM_CDECL gm_wmPurge(gmThread* a_thread) {
+    if (g_online && a_thread->GetNumParams() > 0) {
+        const gmVariable& bucket = a_thread->Param(0);
+        g_online->purge(bucket.m_type == GM_INT ? bucket.m_value.m_int :
+                        bucket.m_type == GM_FLOAT ? (int)bucket.m_value.m_float : 0);
+    }
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmGameMonkey2QueryString(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    std::string query;
+    if (a_thread->GetNumParams() > 0 && a_thread->Param(0).m_type == GM_TABLE) {
+        auto* table = (gmTableObject*)GM_MOBJECT(machine, a_thread->Param(0).m_value.m_ref);
+        gmTableIterator it;
+        for (gmTableNode* node = table->GetFirst(it); node; node = table->GetNext(it)) {
+            const std::string pair = std::string(query.empty() ? "" : "&") + onlineFormText(machine, node->m_key) + "=" +
+                                     onlineFormText(machine, node->m_value);
+            if (query.size() + pair.size() >= 2000) break;
+            query += pair;
+        }
+    }
+    a_thread->PushNewString(query.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmUrlEncode(gmThread* a_thread) {
+    a_thread->PushNewString(online::urlEncode(onlineArg(a_thread, 0)).c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmIsOnline(gmThread* a_thread) {
+    a_thread->PushInt(onlineReady());
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmUserIdentity(gmThread* a_thread) {
+    a_thread->PushNewString(g_onlineState.identity.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmGetEula(gmThread* a_thread) {
+    a_thread->PushNewString(g_onlineState.eulaText.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmGetEulaVersion(gmThread* a_thread) {
+    a_thread->PushNewString(g_onlineState.eulaVersion.c_str());
+    return GM_OK;
+}
+
+// Server globals are flat objects whose "NN_field" keys become table[NN].field.
+void mergeOnlineGlobals(gmMachine* machine, gmTableObject* out, const std::string& body) {
+    if (body.empty() || body[0] != '{') return;
+    size_t at = 0;
+    const gmVariable parsed = parseJsonValue(machine, body, at);
+    if (parsed.m_type != GM_TABLE) return;
+    auto* table = (gmTableObject*)GM_MOBJECT(machine, parsed.m_value.m_ref);
+    gmTableIterator it;
+    for (gmTableNode* node = table->GetFirst(it); node; node = table->GetNext(it)) {
+        if (node->m_key.m_type != GM_STRING) continue;
+        const std::string key = ((gmStringObject*)GM_MOBJECT(machine, node->m_key.m_value.m_ref))->GetString();
+        const size_t underscore = key.find('_');
+        int index = 0;
+        if (underscore == std::string::npos ||
+            std::from_chars(key.data(), key.data() + underscore, index).ptr != key.data() + underscore)
+            continue;
+        gmVariable entry = out->Get(gmVariable(index));
+        if (entry.m_type != GM_TABLE) {
+            entry = gmVariable(machine->AllocTableObject());
+            out->Set(machine, index, entry);
+        }
+        ((gmTableObject*)GM_MOBJECT(machine, entry.m_value.m_ref))
+            ->Set(machine, key.substr(underscore + 1).c_str(), node->m_value);
+    }
+}
+
+int pushOnlineGlobals(gmThread* a_thread, const std::string (&bodies)[2]) {
+    gmMachine* machine = a_thread->GetMachine();
+    gmTableObject* out = machine->AllocTableObject();
+    for (const auto& body : bodies) mergeOnlineGlobals(machine, out, body);
+    a_thread->PushTable(out);
+    return GM_OK;
+}
+
+int GM_CDECL gm_wmGlobalsFeatured(gmThread* a_thread) { return pushOnlineGlobals(a_thread, g_onlineState.featured); }
+int GM_CDECL gm_wmGlobalsNews(gmThread* a_thread) { return pushOnlineGlobals(a_thread, g_onlineState.news); }
+
+int onlineTransportError(const online::Response& response) {
+    switch ((CURLcode)response.transportError) {
+    case CURLE_COULDNT_RESOLVE_HOST: return -19;   // EError_DNS_ISSUES
+    case CURLE_OPERATION_TIMEDOUT: return -14;     // EError_TIMEOUT
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_PEER_FAILED_VERIFICATION:
+    case CURLE_SSL_CERTPROBLEM:
+    case CURLE_SSL_CACERT_BADFILE: return -16;     // EError_SSL_PROBLEMS
+    default: return -11;                           // EError_UNABLE_TO_GET_TO_WATERMELON
+    }
+}
+
+void onlineFail(int error) {
+    std::fprintf(stderr, "[online] offline (error %d)\n", error);
+    g_onlineState.lastError = error;
+    g_onlineState.phase = OnlinePhase::Offline;
+    ++g_onlineState.generation;
+    if (g_online) {
+        g_online->purgeSession();
+        g_online->setSession("");
+    }
+}
+
+bool onlineHttpOk(const online::Response& response) { return response.status == 200 || response.status == 201; }
+
+// Coordinator requests advance only while their session generation is current.
+void onlineInternal(online::Request request, std::function<void(gmMachine&, const online::Response&)> done) {
+    request.sendSession = true;
+    const int id = g_online->submit(std::move(request));
+    OnlineCall call;
+    call.mode = OnlineMode::Internal;
+    call.generation = g_onlineState.generation;
+    call.internal = std::move(done);
+    g_onlineCalls[id] = std::move(call);
+}
+
+void onlineRequestGlobals() {
+    g_onlineState.phase = OnlinePhase::Globals;
+    g_onlineState.pendingGlobals = 4;
+    const std::string language = online::urlEncode(g_onlineConfig.language);
+    const std::pair<std::string*, std::string> requests[] = {
+        {&g_onlineState.featured[0], "global/featured/~metadata:*.get"},
+        {&g_onlineState.featured[1], "global/featured/" + language + "/~metadata:*.get"},
+        {&g_onlineState.news[0], "global/news/~metadata:*.get"},
+        {&g_onlineState.news[1], "global/news/" + language + "/~metadata:*.get"},
+    };
+    for (const auto& [target, path] : requests) {
+        target->clear();
+        onlineInternal(onlineGet(path), [target](gmMachine&, const online::Response& response) {
+            if (onlineHttpOk(response)) *target = response.body;
+            if (--g_onlineState.pendingGlobals == 0) {
+                g_onlineState.phase = OnlinePhase::Online;
+                std::fprintf(stderr, "[online] online as %s (identity %s)\n",
+                             g_onlineState.displayName.c_str(), g_onlineState.identity.c_str());
+            }
+        });
+    }
+}
+
+void onlineRequestEula() {
+    g_onlineState.phase = OnlinePhase::Eula;
+    onlineInternal(onlineGet("ps3/" + online::urlEncode(g_onlineConfig.region) + "/" +
+                             online::urlEncode(g_onlineConfig.language) + "/~eula.get"),
+                   [](gmMachine&, const online::Response& response) {
+        if (response.transportError) return onlineFail(onlineTransportError(response));
+        if (!onlineHttpOk(response)) return onlineFail(-13);
+        std::string text = response.body;
+        if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
+        std::replace(text.begin(), text.end(), '\t', ' ');
+        g_onlineState.eulaVersion = online::sha1Hex(text);
+        g_onlineState.eulaText = text + "\n";
+        std::fprintf(stderr, "[online] EULA %s:\n%s\n", g_onlineState.eulaVersion.c_str(), text.c_str());
+        g_onlineState.phase = OnlinePhase::EulaCheck;
+    });
+}
+
+void onlineLoginDone(gmMachine& machine, const online::Response& response) {
+    if (response.transportError) return onlineFail(onlineTransportError(response));
+    if (response.status == 401 || response.status == 403) return onlineFail(-12);
+    if (!onlineHttpOk(response)) return onlineFail(-13);
+    std::string session;
+    g_onlineState.authorized = false;
+    if (!response.body.empty() && response.body[0] == '{') {
+        size_t at = 0;
+        const gmVariable parsed = parseJsonValue(&machine, response.body, at);
+        auto field = [&](const gmVariable& table, const char* key) {
+            return table.m_type == GM_TABLE ?
+                ((gmTableObject*)GM_MOBJECT(&machine, table.m_value.m_ref))->Get(&machine, key) : gmVariable::s_null;
+        };
+        auto text = [&](const gmVariable& value) -> std::string {
+            if (value.m_type == GM_STRING) return ((gmStringObject*)GM_MOBJECT(&machine, value.m_value.m_ref))->GetString();
+            if (value.m_type == GM_INT) return std::to_string(value.m_value.m_int);
+            return "";
+        };
+        const gmVariable sessionTable = field(parsed, "session");
+        const gmVariable person = field(sessionTable, "person");
+        session = text(field(sessionTable, "id"));
+        g_onlineState.identity = text(field(person, "id"));
+        g_onlineState.displayName = text(field(person, "display_name"));
+        const gmVariable authorized = field(parsed, "openegg_authorized");
+        // Servers that do not report authorization grant every session they issue.
+        g_onlineState.authorized = !session.empty() && (authorized.m_type != GM_INT || authorized.m_value.m_int != 0);
+    }
+    if (g_onlineState.displayName.empty()) g_onlineState.displayName = g_onlineConfig.onlineId;
+    g_online->setSession(session);
+    std::fprintf(stderr, "[online] login %ld: %s session, %s\n", response.status,
+                 session.empty() ? "no" : "a", g_onlineState.authorized ? "authorized" : "not authorized");
+    // Without an authorized session the server's EULA explains why, so it is still shown.
+    g_onlineState.phase = OnlinePhase::Hello;
+    onlineInternal(onlineGet("~identity:*.hello"), [](gmMachine&, const online::Response& hello) {
+        if (hello.transportError) return onlineFail(onlineTransportError(hello));
+        if (!onlineHttpOk(hello) && g_onlineState.authorized) return onlineFail(-13);
+        onlineRequestEula();
+    });
+}
+
+online::Request onlineLoginRequest() {
+    online::Request request;
+    request.headers.push_back("X-OpenEgg-Client: OpenEgg");
+    request.post = true;
+    if (g_onlineConfig.hasCredentials()) {
+        request.url = g_onlineConfig.serverUrl + "/identity/login/account";
+        request.contentType = "application/json";
+        request.body = "{\"email\":" + online::jsonString(g_onlineConfig.email) +
+                       ",\"password\":" + online::jsonString(g_onlineConfig.password) + "}";
+    } else {
+        request.url = g_onlineConfig.serverUrl + "/identity/login/token/psn";
+        request.contentType = "application/octet-stream";
+        request.body = online::buildTicket(std::stoull(g_onlineConfig.accountId),
+                                           g_onlineConfig.onlineId.empty() ? "Player" : g_onlineConfig.onlineId, "us");
+    }
+    return request;
+}
+
+void onlineGoOnline() {
+    if (g_onlineState.phase != OnlinePhase::Offline) return;
+    g_onlineState.lastError = 0;
+    // EError_UNABLE_TO_GET_TO_WATERMELON: no replacement service is configured.
+    if (!g_online) {
+        g_onlineState.lastError = -11;
+        return;
+    }
+    if (!g_onlineConfig.hasCredentials() && g_onlineConfig.accountId.empty()) {
+        std::fprintf(stderr, "[online] %s needs email/password or accountId\n", g_onlineConfig.path.string().c_str());
+        g_onlineState.lastError = -12;
+        return;
+    }
+    ++g_onlineState.generation;
+    g_onlineState.identity.clear();
+    g_onlineState.displayName.clear();
+    g_onlineState.phase = OnlinePhase::Login;
+    online::Request request = onlineLoginRequest();
+    std::fprintf(stderr, "[online] logging in to %s\n", request.url.c_str());
+    const int id = g_online->submit(std::move(request));
+    OnlineCall call;
+    call.mode = OnlineMode::Internal;
+    call.generation = g_onlineState.generation;
+    call.internal = onlineLoginDone;
+    g_onlineCalls[id] = std::move(call);
+}
+
+void onlineGoOffline() {
+    g_onlineState.phase = OnlinePhase::Offline;
+    g_onlineState.lastError = 0;
+    ++g_onlineState.generation;
+    if (g_online) {
+        g_online->purgeSession();
+        g_online->setSession("");
+    }
+}
+
+int GM_CDECL gm_ocGoOnline(gmThread*) {
+    onlineGoOnline();
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocGoOffline(gmThread*) {
+    onlineGoOffline();
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocIsOnline(gmThread* a_thread) {
+    a_thread->PushInt(g_onlineState.phase == OnlinePhase::Online);
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocIsOffline(gmThread* a_thread) {
+    a_thread->PushInt(g_onlineState.phase == OnlinePhase::Offline);
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocIsConnecting(gmThread* a_thread) {
+    a_thread->PushInt(g_onlineState.phase != OnlinePhase::Offline && g_onlineState.phase != OnlinePhase::Online &&
+                      g_onlineState.phase != OnlinePhase::EulaWait);
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocIsWaitingForEula(gmThread* a_thread) {
+    a_thread->PushInt(g_onlineState.phase == OnlinePhase::EulaWait);
+    return GM_OK;
+}
+
+// PS3: signed into PSN, independent of the game server; a configured server is the PC
+// equivalent. Main.gm itself goes online at boot when this is true.
+int GM_CDECL gm_ocLoggedIntoPlatform(gmThread* a_thread) {
+    a_thread->PushInt(g_online && g_onlineConfig.enabled());
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocGetLastError(gmThread* a_thread) {
+    a_thread->PushInt(g_onlineState.lastError);
+    return GM_OK;
+}
+
+int GM_CDECL gm_ocGetOnlineId(gmThread* a_thread) {
+    const std::string& name = g_onlineState.displayName.empty() ? g_onlineConfig.onlineId : g_onlineState.displayName;
+    a_thread->PushNewString(name.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_onlineTrue(gmThread* a_thread) {
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_onlineFalse(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_networkLanguageCode(gmThread* a_thread) {
+    a_thread->PushNewString(g_onlineConfig.language.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_onlineNoop(gmThread*) { return GM_OK; }
+
+void registerOnlineServices(gmMachine& machine) {
+    const std::pair<const char*, gmCFunction> natives[] = {
+        {"OnlineCoordinator_GoOnline", gm_ocGoOnline},
+        {"OnlineCoordinator_GoOffline", gm_ocGoOffline},
+        {"OnlineCoordinator_IsOnline", gm_ocIsOnline},
+        {"OnlineCoordinator_IsOffline", gm_ocIsOffline},
+        {"OnlineCoordinator_IsConnecting", gm_ocIsConnecting},
+        {"OnlineCoordinator_IsWaitingForEulaAcceptance", gm_ocIsWaitingForEula},
+        {"OnlineCoordinator_IsLoggedIntoPlatform", gm_ocLoggedIntoPlatform},
+        {"OnlineCoordinator_GetLastError", gm_ocGetLastError},
+        {"OnlineCoordinator_GetOnlineID", gm_ocGetOnlineId},
+        {"OnlineCoordinator_HasChatPermissions", gm_onlineTrue},
+        {"OnlineCoordinator_IsReadyGoOffline", gm_onlineTrue},
+        {"OnlineCoordinator_IsSendQueueFull", gm_onlineFalse},
+        {"Network_ActivityStreamPost", gm_onlineFalse},
+        {"Network_GetNetworkLanguageCode", gm_networkLanguageCode},
+        {"Network_SetNetworkLanguageFont", gm_onlineNoop},
+        {"Network_ClearNetworkLanguageFont", gm_onlineNoop},
+        {"Network_WebBrowserLaunch", gm_onlineNoop},
+        {"Watermelon_IsOnline", gm_wmIsOnline},
+        {"Watermelon_GetUserIdentityId", gm_wmUserIdentity},
+        {"Watermelon_GetEula", gm_wmGetEula},
+        {"Watermelon_GetEulaVersion", gm_wmGetEulaVersion},
+        {"WatermelonGlobals_GetFeaturedSearches", gm_wmGlobalsFeatured},
+        {"WatermelonGlobals_GetNews", gm_wmGlobalsNews},
+        {"Watermelon_GameMonkey2QueryString", gm_wmGameMonkey2QueryString},
+        {"Watermelon_UrlEncode", gm_wmUrlEncode},
+        {"Watermelon_Purge", gm_wmPurge},
+        {"Watermelon_Index_Page", gm_wmIndexPage},
+        {"Watermelon_Metadata_All", gm_wmMetadataAll},
+        {"Watermelon_Metadata_Get", gm_wmMetadataGet},
+        {"Watermelon_Albums_Page", gm_wmAlbumsPage},
+        {"Watermelon_Album_Page", gm_wmAlbumPage},
+        {"Watermelon_Queued_Get", gm_wmQueuedGet},
+        {"Watermelon_Rating_Get", gm_wmRatingGet},
+        {"Watermelon_Rating_Put", gm_wmRatingPut},
+        {"Watermelon_Leaderboard_Page", gm_wmLeaderboardPage},
+        {"Watermelon_Leaderboard_Near", gm_wmLeaderboardNear},
+        {"Watermelon_Leaderboard_Post", gm_wmLeaderboardPost},
+        {"Watermelon_Following_Page", gm_wmFollowingPage},
+        {"Watermelon_Followers_Page", gm_wmFollowersPage},
+        {"Watermelon_LevelHearts_Page", gm_wmLevelHeartsPage},
+        {"Watermelon_LevelHearts_Get", gm_wmLevelHeartsGet},
+        {"Watermelon_LevelHearts_Post", gm_wmLevelHeartsPost},
+        {"Watermelon_LevelHearts_Delete", gm_wmLevelHeartsDelete},
+        {"Watermelon_Following_Get", gm_wmFollowingGet},
+        {"Watermelon_Following_Put", gm_wmFollowingPut},
+        {"Watermelon_Following_Delete", gm_wmFollowingDelete},
+        {"Watermelon_Queued_Page", gm_wmQueuedPage},
+        {"Watermelon_Queued_Put", gm_wmQueuedPut},
+        {"Watermelon_Queued_Delete", gm_wmQueuedDelete},
+        {"Watermelon_ActivityStream_Page", gm_wmActivityStreamPage},
+        {"Watermelon_FeaturedLevel_Get", gm_wmFeaturedLevelGet},
+        {"Watermelon_FeaturedLevel_Post", gm_wmFeaturedLevelPost},
+        {"Watermelon_Record_Post", gm_wmRecordPost},
+        {"Watermelon_UnpublishLevel", gm_wmUnpublishLevel},
+        {"Watermelon_GetSnapshot", gm_wmGetSnapshot},
+        {"Watermelon_GetLevelVersions", gm_wmGetLevelVersions},
+        {"Watermelon_GetLevelDescription", gm_wmGetLevelDescription},
+        {"Watermelon_GetLevelData", gm_wmGetLevelData},
+        {"Watermelon_GetSoundData", gm_wmGetSoundData},
+        {"Watermelon_GetLevelThumbnail", gm_wmGetLevelThumbnail},
+        {"Watermelon_GetContentImage", gm_wmGetContentImage},
+        {"Watermelon_SaveLevelAndAssetsToDisk", gm_wmSaveLevelAndAssetsToDisk},
+        {"Watermelon_PublishLevel", gm_wmPublishLevel},
+        {"Watermelon_GetCloudSave", gm_wmGetCloudSave},
+        {"Watermelon_PostCloudSave", gm_wmPostCloudSave},
+        {"Watermelon_Grief_Post", gm_wmGriefPost},
+    };
+    for (const auto& [name, fn] : natives) machine.RegisterLibraryFunction(name, fn);
+}
+
+gmVariable onlineParseJson(gmMachine* machine, const std::string& body, bool largeIntsAsStrings) {
+    if (body.empty() || (body[0] != '{' && body[0] != '[')) return gmVariable::s_null;
+    size_t at = 0;
+    g_jsonLargeIntsAsStrings = largeIntsAsStrings;
+    const gmVariable value = parseJsonValue(machine, body, at);
+    g_jsonLargeIntsAsStrings = false;
+    return value;
+}
+
+std::string onlineInflate(const std::string& bytes) {
+    if (bytes.size() < 2 || (unsigned char)bytes[0] != 0x78) return bytes;
+    auto text = inflateSaveJson(bytes);
+    return text ? *text : std::string();
+}
+
+gmVariable onlineTexture(gmMachine* machine, const std::string& key, const std::string& bytes) {
+    std::vector<uint8_t> pixels;
+    int width = 0, height = 0;
+    if (!loadPng(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), pixels, width, height))
+        return gmVariable::s_null;
+    const auto cached = savedTexture(key, bytes);
+    auto* texture = machine->AllocTableObject();
+    texture->Set(machine, "w", gmVariable((float)cached.texture.w));
+    texture->Set(machine, "h", gmVariable((float)cached.texture.h));
+    texture->Set(machine, "handle", gmVariable(cached.texture.id));
+    texture->Set(machine, "_hostTextureValid", gmVariable((int)cached.texture.valid));
+    texture->Set(machine, "_hostSavedTextureKey", gmVariable(machine->AllocStringObject(key.c_str())));
+    texture->Set(machine, "_hostSavedTextureGeneration", gmVariable(cached.generation));
+    bindMethod(machine, texture, "isValid", gm_textureIsValid);
+    bindMethod(machine, texture, "getDimensions", gm_getDimensions);
+    bindMethod(machine, texture, "getTextureExt", gm_animTextureExt);
+    bindMethod(machine, texture, "getResizeFactor", gm_textureResizeFactor);
+    return gmVariable(texture);
+}
+
+void onlineInvoke(gmMachine& machine, int rootKey, const gmVariable* results, int count) {
+    gmTableObject* roots = onlineRoots(&machine);
+    const gmVariable contextValue = roots->Get(gmVariable(rootKey));
+    roots->Set(&machine, rootKey, gmVariable::s_null);
+    if (contextValue.m_type != GM_TABLE) return;
+    auto* context = (gmTableObject*)GM_MOBJECT(&machine, contextValue.m_value.m_ref);
+    const gmVariable callback = context->Get(gmVariable(0));
+    if (callback.m_type != GM_FUNCTION) return;
+    gmVariable args[4] = {context->Get(gmVariable(1)), gmVariable::s_null, gmVariable::s_null, gmVariable::s_null};
+    for (int i = 0; i < count && i < 3; ++i) args[i + 1] = results[i];
+    // Keep the context rooted while the callback runs.
+    const gmVariable keep = contextValue;
+    machine.GetGlobals()->Set(&machine, "__ss_onlineCallback", keep);
+    if (callFunction(machine, (gmFunctionObject*)GM_MOBJECT(&machine, callback.m_value.m_ref),
+                     gmVariable::s_null, args, count + 1, nullptr) == gmThread::EXCEPTION)
+        std::fprintf(stderr, "[online] script callback raised an exception\n");
+    machine.GetGlobals()->Set(&machine, "__ss_onlineCallback", gmVariable::s_null);
+}
+
+void pumpOnline(gmMachine& machine) {
+    if (!g_online) return;
+    if (g_onlineState.phase == OnlinePhase::EulaCheck || g_onlineState.phase == OnlinePhase::EulaWait) {
+        const gmVariable check = machine.GetGlobals()->Get(&machine, "SAVEDATAHELPER_HasAcceptedEula");
+        bool accepted = true;
+        if (check.m_type == GM_FUNCTION) {
+            gmVariable version(machine.AllocStringObject(g_onlineState.eulaVersion.c_str()));
+            gmVariable result = gmVariable::s_null;
+            callFunction(machine, (gmFunctionObject*)GM_MOBJECT(&machine, check.m_value.m_ref),
+                         gmVariable::s_null, &version, 1, &result);
+            accepted = (result.m_type == GM_INT && result.m_value.m_int != 0) || result.m_type == GM_FLOAT;
+        }
+        if (!accepted) g_onlineState.phase = OnlinePhase::EulaWait;
+        else if (!g_onlineState.authorized) onlineFail(-12);  // EError_WATERMELON_LOGIN_FAIL
+        else onlineRequestGlobals();
+    }
+
+    online::Response response;
+    while (g_online->poll(response)) {
+        auto found = g_onlineCalls.find(response.id);
+        if (found == g_onlineCalls.end()) continue;
+        OnlineCall call = std::move(found->second);
+        g_onlineCalls.erase(found);
+        if (response.purged) {
+            response.status = 0;
+            response.body.clear();
+        }
+        if (call.mode == OnlineMode::Internal) {
+            if (call.generation == g_onlineState.generation && !response.purged) call.internal(machine, response);
+            continue;
+        }
+        const bool ok = onlineHttpOk(response);
+        int error = ok ? 0 : response.status ? (int)response.status : 1;
+        static const bool trace = std::getenv("SS_ONLINE_TRACE") != nullptr;
+        if (trace && ok) std::fprintf(stderr, "[online] %s -> %ld (%zu bytes)\n", call.url.c_str(), response.status, response.body.size());
+        if (!ok && !response.purged)
+            std::fprintf(stderr, "[online] %s -> %ld%s\n", call.url.c_str(), response.status,
+                         response.transportError ? (" (" + std::string(curl_easy_strerror((CURLcode)response.transportError)) + ")").c_str() : "");
+        gmVariable results[3] = {gmVariable::s_null, gmVariable::s_null, gmVariable::s_null};
+        int count = 2;
+        switch (call.mode) {
+        case OnlineMode::Json:
+            results[0] = onlineParseJson(&machine, response.body, false);
+            break;
+        case OnlineMode::JsonLargeInts:
+            results[0] = onlineParseJson(&machine, response.body, true);
+            break;
+        case OnlineMode::Text:
+            results[0] = gmVariable(machine.AllocStringObject(response.body.c_str()));
+            break;
+        case OnlineMode::LevelData: {
+            const std::string text = ok ? onlineInflate(response.body) : std::string();
+            if (!text.empty() && text[0] == '<') {
+                XmlP parser{text, 0};
+                results[0] = gmVariable(parseXmlChildren(&machine, parser));
+            } else results[0] = onlineParseJson(&machine, text, false);
+            if (results[0].m_type == GM_NULL && error == 0) error = 1;
+            break;
+        }
+        case OnlineMode::LevelDescription:
+            results[0] = onlineParseJson(&machine, response.body, false);
+            if (results[0].m_type == GM_NULL && error == 0) error = 1;
+            break;
+        case OnlineMode::Sound:
+            if (ok) results[0] = gmVariable(machine.AllocStringObject(onlineInflate(response.body).c_str()));
+            break;
+        case OnlineMode::Image:
+            if (ok) results[0] = onlineTexture(&machine, call.imageKey, response.body);
+            if (results[0].m_type == GM_NULL && error == 0) error = 1;
+            break;
+        case OnlineMode::Publish: {
+            const gmVariable parsed = onlineParseJson(&machine, response.body, false);
+            std::string id;
+            if (ok && parsed.m_type == GM_TABLE) {
+                const gmVariable value = ((gmTableObject*)GM_MOBJECT(&machine, parsed.m_value.m_ref))->Get(&machine, "id");
+                if (value.m_type == GM_STRING) id = ((gmStringObject*)GM_MOBJECT(&machine, value.m_value.m_ref))->GetString();
+            }
+            const size_t level = id.find("~level:"), upload = id.rfind(':');
+            if (level != std::string::npos && upload != std::string::npos && upload > level + 6) {
+                const size_t start = level + 7, end = id.find('/', start);
+                results[0] = gmVariable(machine.AllocStringObject(id.substr(start, end - start).c_str()));
+                results[1] = gmVariable(machine.AllocStringObject(id.substr(upload + 1).c_str()));
+            } else if (error == 0) error = 1;
+            results[2] = gmVariable(error);
+            onlineInvoke(machine, response.id, results, 3);
+            continue;
+        }
+        case OnlineMode::Bundle: {
+            auto bundle = g_onlineBundles.find(call.bundle);
+            if (bundle == g_onlineBundles.end()) continue;
+            static const char* suffixes[] = {".json.z", ".jef", ".png"};
+            if (ok && writeSaveBytes(bundle->second.path + suffixes[call.part], response.body))
+                bundle->second.sizes[call.part] = (int)response.body.size();
+            if (--bundle->second.remaining > 0) continue;
+            gmTableObject* sizes = machine.AllocTableObject();
+            sizes->Set(&machine, "levelSize", gmVariable(bundle->second.sizes[0]));
+            sizes->Set(&machine, "audioSize", gmVariable(bundle->second.sizes[1]));
+            sizes->Set(&machine, "screenshotSize", gmVariable(bundle->second.sizes[2]));
+            const bool complete = bundle->second.sizes[0] > 0 && bundle->second.sizes[1] > 0 && bundle->second.sizes[2] > 0;
+            g_onlineBundles.erase(bundle);
+            gmVariable bundleResults[2] = {gmVariable(sizes), gmVariable(complete ? 0 : -1)};
+            onlineInvoke(machine, -call.bundle, bundleResults, 2);
+            continue;
+        }
+        case OnlineMode::Internal:
+            break;
+        }
+        results[1] = gmVariable(error);
+        onlineInvoke(machine, response.id, results, count);
+    }
+}
+
+bool startOnline(const std::filesystem::path& path) {
+    std::string error;
+    if (!online::loadConfig(path, g_onlineConfig, error)) {
+        std::fprintf(stderr, "[online] %s: %s; staying offline\n", path.string().c_str(), error.c_str());
+        return false;
+    }
+    if (!g_onlineConfig.enabled()) return true;
+    g_online = std::make_unique<online::Client>();
+    std::fprintf(stderr, "[online] using %s\n", g_onlineConfig.serverUrl.c_str());
+    return true;
+}
+
 int main(int argc, char** argv) {
     g_saveDirectory = std::filesystem::path(argv[0]).parent_path().parent_path() / "saves";
     g_screenshotDirectory = std::filesystem::path(argv[0]).parent_path().parent_path() / "screenshots";
@@ -26931,6 +28079,7 @@ int main(int argc, char** argv) {
     HostFrameProfile profile;
     profile.detailEnabled = std::getenv("SS_PROFILE_DETAIL") != nullptr;
     std::string dumpApiPath;
+    std::filesystem::path onlineConfigPath = std::filesystem::path(argv[0]).parent_path().parent_path() / "online.json";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--profile") profile.enabled = true;
@@ -26948,6 +28097,7 @@ int main(int argc, char** argv) {
         else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (arg == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
         else if (arg == "--save-dir" && i + 1 < argc) g_saveDirectory = argv[++i];
+        else if (arg == "--online-config" && i + 1 < argc) onlineConfigPath = argv[++i];
         else if (arg == "--fullscreen") fullscreen = true;
         else if (arg == "--no-vsync") noVsync = true;
         else if (arg == "--list-displays") listDisplays = true;
@@ -27106,6 +28256,8 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("STRINGSTREAM_Delete", gm_stringStreamDelete);
     machine.RegisterLibraryFunction("MATHUTIL_GETINRANGEI", gm_inRangeInt);
     machine.RegisterLibraryFunction("SYSTEM_getUNIXTimestamp", gm_unixTimestamp);
+    machine.RegisterLibraryFunction("SYSTEM_subtractUNIXTimestringFromServerTimestamp", gm_subtractUnixTimestringFromServerTimestamp);
+    machine.RegisterLibraryFunction("SYSTEM_ServerTimeStampToDayMonthYear", gm_serverTimestampToDayMonthYear);
     machine.RegisterLibraryFunction("Watermelon_PackScore", gm_packScore);
     machine.RegisterLibraryFunction("Watermelon_UnpackScore", gm_unpackScore);
     machine.RegisterLibraryFunction("Watermelon_BaseKeyValue", gm_baseKeyValue);
@@ -27230,8 +28382,8 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("MATH_MAX", gm_mathMax);
     machine.RegisterLibraryFunction("MATH_POW", gm_mathPow);
     machine.RegisterLibraryFunction("MATH_SIGN", gm_mathSign);
-    machine.RegisterLibraryFunction("MATH_MINI", gm_mathMin);
-    machine.RegisterLibraryFunction("MATH_MAXI", gm_mathMax);
+    machine.RegisterLibraryFunction("MATH_MINI", gm_mathMinI);
+    machine.RegisterLibraryFunction("MATH_MAXI", gm_mathMaxI);
     machine.RegisterLibraryFunction("MATRIX4", gm_createMatrix);
     machine.RegisterLibraryFunction("MATH_MOD", gm_mathMod);
     machine.RegisterLibraryFunction("MATH_ATAN2", gm_mathAtan2);
@@ -27246,8 +28398,9 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("GAME_GetPostDrawList", gm_createDrawList);
     // The PS3 scripts omit the wrapper around their two empty home-input setup hooks.
     machine.RegisterLibraryFunction("setupInputPS3HomeScreen", gm_dlNop);
-    machine.RegisterLibraryFunction("OnlineCoodrinator_isOnline", gm_coodrinatorIsOnline);
-    registerOfflineServices(machine);
+    machine.RegisterLibraryFunction("OnlineCoodrinator_isOnline", gm_onlineFalse);
+    startOnline(onlineConfigPath);
+    registerOnlineServices(machine);
     machine.RegisterLibraryFunction("TRIANGLELFO", gm_triangleLfo);
     machine.RegisterLibraryFunction("SAWLFO", gm_sawLfo);
     machine.RegisterLibraryFunction("PULSELFO", gm_pulseLfo);
@@ -27899,6 +29052,7 @@ int main(int argc, char** argv) {
         profile.mark(0);
         ensureVideoLibrary(machine);
         if (!browsing) {
+            pumpOnline(machine);
             gcPacer.beforeExecute(machine);
             machine.Execute((gmuint32)dt);
             stepEntityManager(machine);
