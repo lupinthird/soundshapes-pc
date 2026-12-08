@@ -12,7 +12,8 @@ works offline.
 cp pc/online.example.json pc/online.json
 ```
 
-Then edit `pc/online.json`. `.gitignore` excludes it because it can contain a
+Then edit `pc/online.json`, or use Settings > Online Options when the
+experimental settings overlay is present (see `settings-overlay.md`). `.gitignore` excludes it because it can contain a
 password. Use `--online-config PATH` to load a different file.
 
 | Field | Meaning |

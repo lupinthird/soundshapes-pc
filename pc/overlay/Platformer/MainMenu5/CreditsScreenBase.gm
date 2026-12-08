@@ -1,0 +1,802 @@
+global CreditsScreenBase = function(p) {
+    return {
+    
+        Process=p,
+        
+        CREDITS_BUTTON_WIDTH = SW * 4 * 4,
+        CREDITS_BUTTON_HEIGHT = SW * 4,
+        
+        SYNC_BUTTON_WIDTH = SW * 4 * 5,
+        SYNC_BUTTON_HEIGHT = SW * 4,
+        
+        TEXT_HEIGHT = SW * 2,
+        
+		BUTTON_WIDTH = SW * 12.0 * 4.0,
+		BUTTON_HEIGHT = SW * 4.8,
+		BUTTON_TEXT_HEIGHT = SW * 4.8 / 3.0,
+		BUTTON_Y_PADDING = SW * 2.0 / 3.0,
+        
+        DEBUG_TEXT_HEIGHT = SW * 1.2,
+        EULA_TEXT_HEIGHT = SW * 1.2,
+        
+        widgets={},
+        
+        constructor=function() {
+            // create pre and post draw buffers
+            this.preDrawList=this.Process.setupPreDrawList(8192*2*2*2,128*8*8);
+                    // dunno if I need the post draw
+            // this.postDrawList=this.Process.setupPostDrawList(8192*2,128*8*8);
+            
+            this.texturesToUnload=ARRAYHELPER_Create();
+            this.pulselfo=TRIANGLELFO();
+            this.pulselfo.setRate(700);
+            this.pulselfo.setRange(0,1);
+            
+            this.pInfo = PRINTINFO();
+        },
+        
+        destructor=function() {
+            this.unloadTextures();
+        },
+        
+        init=function() {
+            // constants
+            local os=SYSTEM_GetOSID();
+            this.scrWidth=SW*2*2*16;
+            if (os==OSID_NGP || os==OSID_VITATV) {
+                this.scrHeight=this.scrWidth*(544.0/960.0);
+            } else {
+                this.scrHeight=this.scrWidth*(9.0/16.0);
+            }
+
+            if (os==OSID_PS4) {
+				this.BUTTON_HEIGHT = SW * 4.0f;
+			}
+			            
+            // this.topButtonHeight = this.scrHeight / 2.0;
+            
+            this.pixTolocal=this.scrWidth/Video.getScreenWidth();
+            
+            // save texture paths
+        
+            this.quadShape = Video.beginShape(SHAPETYPE_TRIANGLEFAN, 4);
+            this.quadShape.plotVertex(-0.5, -0.5);
+            this.quadShape.plotVertex(0.5, -0.5);
+            this.quadShape.plotVertex(0.5, 0.5);
+            this.quadShape.plotVertex(-0.5, 0.5);
+            this.quadShape.endShape();
+            
+            // paused flag
+            this.isPaused=false;
+            
+            // PC overlay: the PS3 Cloud Sync and Delete Cloud Save buttons are
+            // replaced by display and online-service settings from the PC host.
+            this.settingsPage = "main";
+            local button = this.addPCSettingButton(_("Resolution"), function() {
+                return "Resolution: " + PCHost.getResolutionLabel();
+            });
+            button.onButtonRelease = function() {
+                PCHost.cycleResolution();
+            };
+            
+            button = this.addPCSettingButton(_("Fullscreen"), function() {
+                if (PCHost.isFullscreen()) {
+                    return "Fullscreen: On";
+                }
+                return "Fullscreen: Off";
+            });
+            button.onButtonRelease = function() {
+                PCHost.setFullscreen(!PCHost.isFullscreen());
+            };
+            
+            button = this.addSettingsButton(_("Online Options"));
+            this.onlineOptionsButton = button;
+            button.onButtonRelease = function() {
+                this.parent.showSettingsPage("online");
+            };
+            
+            button = this.addSettingsButton(_("Reset Local Progress"));
+            button.onButtonRelease = function() {
+                // if (!SAVEDATAHELPER_CanPlayCampaign()) {
+                    // GenericOkDialogProcess(_("File System"), _("You don't have enough space to save.  Try deleting some levels and retry afterwards."), _("Ok"), {});
+                    // return;
+                // }
+                if (GAMEUPDATEDATA.isSaveBusy()) {
+                    GenericOkDialogProcess(_("File System"), _("There's already a save in progress.  Wait for the icon to disappear and try again."), _("Ok"), {});
+                    return;
+                    //GAMEUPDATEDATA.abortLoad();
+                }
+                GenericYesNoProcess(
+                    _("Reset Local Progress"),
+                    _("Are you sure you want to reset your local game progress and entity unlocks?  This cannot be undone."),
+                    _("Yes"),
+                    _("No"),
+                    {
+                        execute = function() {
+                        
+                            local cbd = {
+                                isDone = false
+                            };
+                            
+                            this.parent.addPopup({
+                                width = SW * 4.0 * 8.0,
+                                titleTable = {
+                                    text = _("Reset Local Progress")
+                                },
+                                bodyTable = {
+                                    {
+                                        type = "text",
+                                        text = _("Deleting")
+                                    },
+                                    {
+                                        type = "function",
+                                        height = 0,
+                                        isExiting = false,
+                                        cbd = cbd,
+                                        timer = 0,
+                                        MIN_TIME = 800,
+                                        update = function(msElapsed) {
+                                            if (this.timer < this.MIN_TIME) {
+                                                this.timer += msElapsed;
+                                                return;
+                                            }
+                                            if (!this.isExiting && this.cbd.isDone) {
+                                                this.parent.addPopup({
+                                                    width = SW * 4.0 * 8.0,
+                                                    titleTable = {
+                                                        text = _("Reset Local Progress")
+                                                    },
+                                                    bodyTable = {
+                                                        {
+                                                            type = "text",
+                                                            text = _("Local progress reset.")
+                                                        }
+                                                    },
+                                                    buttonTable = {
+                                                        {
+                                                            text = _("Ok"),
+                                                            button = JOYSTICK0_ACCEPT,
+                                                            data = {}
+                                                        }
+                                                    }
+                                                });
+                                                this.parent.setSlideTarget(-1, 0);
+                                                this.parent.endCurrentPopup();
+                                                this.isExiting = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            
+                            SAVEDATAHELPER_DeleteSave(
+                                true, 
+                                {
+                                    cbd = cbd,
+                                    execute = function(success) {
+                                        this.cbd.isDone = true;
+                                    }
+                                }
+                            );
+                            local proc = GameSystem.getProcess("Platformer_MainMenu5_CampaignScreen");
+                            if (?proc) {
+                                proc.isAsideShowing = true;
+                                proc.bsidesButton.setupWhatever(!proc.isAsideShowing);
+                                proc.recordPlayer.setupRecord(null, null, false);
+                                global WIN_ASIDES_CELEBRATION_PERC = null;
+                            }
+                            proc = GameSystem.getProcess("Platformer_MainMenu5_EditScreen2");
+                            if (?proc) {
+                                if (!DLCHELPER_HasBeatSchoolDLC()) {
+                                    proc.trophyButton.disableAndHide();
+                                }
+                                proc.resumePanelLoad();
+                            }
+                        }
+                    },
+                    {}
+                );
+            };
+            
+            this.setupTabs();
+            
+            button = this.addSettingsButton(_("Credits"));
+            button.onButtonRelease = function() {
+                /*
+                local popup = {
+                    width = SW * 4.0 * 10.0,
+                    titleTable = {
+                        text = _("Credits")
+                    },
+                    bodyTable = {
+                        {
+                            type = "customVerticalScrolling",
+                            height = SW * 4.0 * 5.0, // good?
+                            scrollableHeight = SW * 4.0 * 5.0,
+                            draw = this.drawCredits
+                        }
+                    },
+                    buttonTable = {
+                        {
+                            button = JOYSTICK0_ACCEPT,
+                            text = _("Ok")
+                        }
+                    }
+                };
+                */
+                local popup=MakeCreditsPopupTable();
+                local proc = GameSystem.runProcess("Platformer_PopupProcess");
+                proc.configure({popup});
+            };
+            
+            // PC overlay: a second page of buttons edits pc/online.json.
+            this.mainSettingsButtons = this.settingsButtonList;
+            this.settingsButtonList = null;
+            this.settingsPage = "online";
+            this.addOnlineSettingButton("Server URL", "serverUrl", false);
+            this.addOnlineSettingButton("Username", "onlineId", false);
+            this.addOnlineSettingButton("Email", "email", false);
+            this.addOnlineSettingButton("Password", "password", true);
+            button = this.addSettingsButton(_("Back"));
+            button.onButtonRelease = function() {
+                this.parent.showSettingsPage("main");
+            };
+            this.onlineSettingsButtons = this.settingsButtonList;
+            this.settingsButtonList = this.mainSettingsButtons;
+            this.settingsPage = "main";
+            
+            this.addButtonInput(this.settingsButtonList);
+            
+            local pInfo = PRINTINFO();
+            pInfo.shouldMakeShapes = true;
+            this.versionDrawList = Video.createDrawList(128, 256);
+            this.versionDrawList.setDebugID("version drawlist");
+            this.versionDrawList.pushMatrix();
+            this.versionDrawList.translate(this.scrWidth / 2.0, this.DEBUG_TEXT_HEIGHT * 0.8);
+// local mina=0.7;
+            // this.versionDrawList.setColour("cory_white",mina+(1-mina)*this.pulselfo.getValue());
+            this.versionDrawList.setColour("cory_white");
+            FONTHELPER_SetNormalSmallFont(this.versionDrawList);
+            if(!?this.versionTable){
+                this.versionTable = {"%6 / Script: %1.%2 / Code: %3.%4 / %5", SCRIPT_VERSION_MAJOR, SCRIPT_VERSION_MINOR, VERSION_MAJOR, VERSION_MINOR, VERSION_TIMESTAMP, SCRIPT_VERSION_NAME}; 
+            }
+            this.versionDrawList.printUntranslated(
+                0.0,
+                this.DEBUG_TEXT_HEIGHT / 3.0,
+                0.0,
+                this.versionTable ,
+                this.DEBUG_TEXT_HEIGHT,
+                TEXTALIGN_CENTER,
+                pInfo
+            );
+            this.versionDrawList.popMatrix();
+            
+            pInfo.shouldDraw = false;
+            this.preDrawList.print(0, 0, 0, "{TRIANGLE} EULA", this.EULA_TEXT_HEIGHT, TEXTALIGN_CENTER, pInfo);
+            pInfo.shouldDraw = true;
+            
+            this.eulaButton = this.addButton(
+                this.scrWidth / 2.0, 
+                this.EULA_TEXT_HEIGHT * 2.6, 
+                pInfo.right - pInfo.left, 
+                this.EULA_TEXT_HEIGHT * 2.0,
+                JOYSTICK0_TRIANGLE,
+                "EULA");
+            
+            pInfo.shouldMakeShapes = true;
+            
+            local eulaDrawList = Video.createDrawList(128, 256);
+            eulaDrawList.setDebugID("EULA button drawList");
+            eulaDrawList.pushMatrix();
+            eulaDrawList.translate(this.eulaButton.cx, this.eulaButton.cy);
+            eulaDrawList.setColour("cory_white");
+            eulaDrawList.print(0, -this.EULA_TEXT_HEIGHT / 3.0, 0, this.eulaButton.text, this.EULA_TEXT_HEIGHT, TEXTALIGN_CENTER, pInfo);
+            eulaDrawList.popMatrix();
+            
+            this.eulaButton.drawList = eulaDrawList;
+            this.eulaButton.drawLabel = function(drawList) {
+                if (this.isVisible()) {
+                    drawList.callDrawList(this.drawList);
+                }
+            };
+            
+            this.eulaButton.onButtonRelease = function() {
+                if (!this.isDisabled()) {
+                    if (GAMEUPDATEDATA.isSaveBusy()) {
+                        // GenericOkDialogProcess(_("File System"), _("There's already a save in progress.  Wait for the icon to disappear and try again."), _("Ok"), {});
+                        // return;
+                        GAMEUPDATEDATA.abortLoad();
+                    }
+                    EulaProcess(null, true);
+                }
+            };
+            
+            return true;
+        },
+        
+        onScroll = function() {
+            //this.creditsButton.fingers.clear();
+            
+            // if scroll, invalidate all input so no accidental touches/clicks
+            for (i=0;?this.settingsButtonList[i];i+=1) {
+                local t=this.settingsButtonList[i];
+                t.touchID=null;
+            }
+        },
+        
+        setOrigin=function(newOrigin,z) {
+            this.origin=newOrigin;
+            this.originZ=z;
+        },
+        
+        unloadTextures=function() {
+            if (?this.texturesToUnload) {
+                for(i = 0; i < this.texturesToUnload.size; i+=1){
+                    Video.unloadTexture(this.texturesToUnload[i],FILEHELPER_AREA_GAMEDATA);
+                }
+            }
+        },
+        
+        addWidget=function() {
+        
+            local t = {};
+            
+            t.parent=this;
+            t.ofsX=0;
+            t.ofsY=0;
+            t.disabled=false;
+            t.visible=true;
+
+            t.setIsDisabled=function(flag) {
+                this.disabled=flag;
+            };
+            
+            t.isDisabled=function() {
+                return this.disabled;
+            };
+            
+            t.setIsVisible=function(flag) {
+                this.visible=flag;
+            };
+            
+            t.isVisible=function() {
+                return this.visible;
+            };
+            
+            t.disableAndHide=function() {
+                this.setIsDisabled(true);
+                this.setIsVisible(false);
+            };
+            
+            t.activateAndShow=function() {
+                this.setIsDisabled(false);
+                this.setIsVisible(true);
+            };
+            
+            t.getTouchPos=function(tid) {
+                return this.parent.getTouchPos(tid);
+            };
+            
+            
+            if (?widgetTable) {
+                widgetTable[tableCount(widgetTable)] = t;
+            } else {
+                this.widgets[tableCount(this.widgets)] = t;
+            }
+            return t;
+        },
+        
+        addButton=function(cx,cy,w,h,keyCode,text) {
+            local button = this.addWidget();
+            
+            button.cx = cx;
+            button.cy = cy;
+            button.w = w;
+            button.h = h;
+            button.keyCode = keyCode;
+            button.text = text;
+            
+            // button.getTouchPos = function(tid) {
+                // this.parent.getTouchPos(tid);
+            // };
+                
+            button.onTouchDown = function(panel, id) {
+//GameSystem.traceTick("onTouchDown event ",id);
+                if (panel != PANEL_FRONT || ?this.touchID) { return; }
+                local point = this.getTouchPos(id);
+                if (this.isPointInRect(this.cx, this.cy, this.w, this.h, point.x, point.y) && !this.parent.parentProc.isExiting()) {
+                    this.touchID = id;
+                    return this.onButtonPress();
+                }
+            };
+            
+            button.onTouchUp = function(panel, id) {
+//if (this.text=="Cloud Sync") {GameSystem.traceTick(this.text," got onTouchUp event ",id);}
+                local retval=null; // should this be false?  i'm just copying exactly what the fn was doing before
+                if  (
+                        panel != PANEL_FRONT
+                        || !?this.touchID
+                        || id != this.touchID
+                        || this.parent.parentProc.isExiting()
+                    ) {
+//if (this.text=="Cloud Sync") {GameSystem.traceTick("    early out ",panel != PANEL_FRONT," ",!?this.touchID," ",id,"!=?",this.touchID," ",this.parent.parentProc.isExiting());}
+                    return retval;
+                }
+
+                local point = this.getTouchPos(id);
+                if (this.isPointInRect(this.cx, this.cy, this.w, this.h, point.x, point.y)) {
+                    local retval=this.onButtonRelease();
+                    //this.touchID = null;
+                }
+                
+                // i've released so touchID no longer valid
+                this.touchID = null;
+
+                return retval;
+            };
+            
+            button.onKeyPress = function(kc) {
+                if (?this.keyCode && kc == this.keyCode && !this.parent.parentProc.isExiting()) {
+					return this.onButtonRelease();
+                }
+            };
+            
+            button.onKeyRelease = function(kc) {
+			if (?this.keyCode && kc == this.keyCode && !this.parent.parentProc.isExiting()) {
+                    // return this.onButtonRelease();
+                }
+            };
+            
+            button.isTouched = function() {
+                return ?this.touchID;
+            };
+
+            button.isPointInRect = function(cx, cy, w, h, px, py) {
+                return this.parent.isPointInRect(cx, cy, w, h, px, py);
+            };
+            
+            button.update = function(msElapsed) {
+                this.buttonUpdate(msElapsed);
+                if (!?this.touchId) { return; }
+                local point = this.getTouchPos(this.touchID);
+                if (!this.isPointInRect(this.cx, this.cy, this.w, this.h, point.x, point.y)) {
+                    this.touchID = null;
+                    this.onSlideOff();
+                }
+            };
+            
+            if (?keyCode && ?text) {
+                // button.text = KeyToStringMap[button.keyCode] + " " + text;
+                button.text = {"%1 %2", KeyToStringMap[keyCode], text};
+            }
+            
+            return button;
+        },
+        
+        // PC overlay: a settings button whose label is printed every frame.
+        addPCSettingButton = function(text, getLabel) {
+            local button = this.addSettingsButton(text);
+            button.getLabel = getLabel;
+            button.draw = function(drawList, z) {
+                drawList.setColour(GAME_GetSelectedTextColourName());
+                FONTHELPER_SetNormalMediumFont(drawList);
+                drawList.printUntranslated(0, -this.parent.BUTTON_TEXT_HEIGHT / 3.0, 0, this.getLabel(), this.parent.BUTTON_TEXT_HEIGHT, TEXTALIGN_CENTER);
+            };
+            return button;
+        },
+        
+        // PC overlay: edits one online.json field through the host text-entry box.
+        addOnlineSettingButton = function(title, key, isPassword) {
+            local button = this.addPCSettingButton(title, function() {
+                return this.labelText + ": " + PCHost.getOnlineSettingLabel(this.settingKey);
+            });
+            button.labelText = title;
+            button.settingKey = key;
+            button.isPassword = isPassword;
+            button.onButtonRelease = function() {
+                local ime = {
+                    defaultTxt = PCHost.getOnlineSetting(this.settingKey),
+                    titleTxt = this.labelText,
+                    maxLen = 256,
+                    password = this.isPassword
+                };
+                if (Input.openIME(ime) != 0) {
+                    this.parent.imeButton = this;
+                }
+            };
+            button.settingUpdate = button.update;
+            button.update = function(msElapsed) {
+                this.settingUpdate(msElapsed);
+                if (?this.parent.imeButton && this.parent.imeButton == this && Input.getIMEStatus() > 1) {
+                    this.parent.imeButton = null;
+                    PCHost.setOnlineSetting(this.settingKey, Input.getStringIME());
+                }
+            };
+            return button;
+        },
+        
+        // PC overlay: switches between the main and online settings pages.
+        showSettingsPage = function(page) {
+            if (page == "online") {
+                this.settingsButtonList = this.onlineSettingsButtons;
+            } else {
+                this.settingsButtonList = this.mainSettingsButtons;
+            }
+            this.settingsPage = page;
+            this.addButtonInput(this.settingsButtonList);
+            if (page != "online") {
+                this.onlineOptionsButton.select();
+            }
+            Audio.playSound(GetSoundPath()+"/fx/button-high.wav", C4, 0, 0, 0.4);
+        },
+        
+        addSettingsButton = function(text) {
+            local button = this.addButton(this.scrWidth / 2.0, 0, this.BUTTON_WIDTH, this.BUTTON_HEIGHT, null, text);
+            
+            if (!?this.settingsButtonList) {
+                this.settingsButtonList = {};
+                this.buttonShadow = QUADSHADOWED(this.BUTTON_WIDTH, this.BUTTON_HEIGHT);
+            }
+            
+            button.page = this.settingsPage;
+            button.index = tableCount(this.settingsButtonList);
+            this.settingsButtonList[tableCount(this.settingsButtonList)] = button;
+            
+            if (?button.text) {
+                local pInfo = PRINTINFO();
+                pInfo.shouldMakeShapes=true;
+                button.textDrawList = Video.createDrawList(128, 128);
+                button.textDrawList.setDebugID("credits button");
+                
+                button.textDrawList.setColour(GAME_GetSelectedTextColourName());
+                FONTHELPER_SetNormalMediumFont(button.textDrawList);
+                button.textDrawList.print(0, -this.BUTTON_TEXT_HEIGHT / 3.0, 0, button.text, this.BUTTON_TEXT_HEIGHT, TEXTALIGN_CENTER, pInfo);
+            }
+            
+            button.drawLabel = function(drawList, z) {
+                if (this.page != this.parent.settingsPage) { return; }
+                drawList.pushMatrix();
+                drawList.translate(this.cx, this.cy, z);
+                this.parent.buttonShadow.draw(drawList);
+                if (this.selected) {
+                    drawList.setColour("cory_selected");
+                } else{
+                    drawList.setColour("cory_white");
+                }
+                drawList.pushMatrix();
+                drawList.scale(this.w, this.h);
+                drawList.drawShape(this.parent.quadShape);
+                drawList.popMatrix();
+                this.draw(drawList, z);
+                drawList.popMatrix();
+            };
+            
+            // if you want, override THIS ONE
+            button.draw = function(drawList, z) {
+                // if (this.disabled) {
+                    // drawList.setColour(GAME_GetDisabledTextColourName());
+                // } else {
+                    // drawList.setColour(GAME_GetSelectedTextColourName());
+                // }
+                // FONTHELPER_SetNormalMediumFont(drawList);
+                // drawList.print(0, -this.parent.BUTTON_TEXT_HEIGHT / 3.0, 0, this.text, this.parent.BUTTON_TEXT_HEIGHT, TEXTALIGN_CENTER);
+                // GameSystem.trace(?this.textDrawList);
+                drawList.callDrawList(this.textDrawList);
+            };
+            
+            button.select = function() {
+                if (?this.parent.selectedButton) {
+                    this.parent.selectedButton.deselect();
+                }
+                this.parent.selectedButton = this;
+                this.selected = true;
+            };
+            
+            button.deselect = function() {
+                this.selected = false;
+            };
+            
+            button.selected = false;
+            
+            local numButtons = tableCount(this.settingsButtonList);
+            local topButtonHeight = (this.scrHeight + (numButtons - 1) * (this.BUTTON_HEIGHT + this.BUTTON_Y_PADDING)) / 2.0;
+            for (i = 0; i < numButtons; i += 1) {
+                this.settingsButtonList[i].cy = topButtonHeight;
+                topButtonHeight -= this.BUTTON_HEIGHT + this.BUTTON_Y_PADDING;
+            }
+            
+            return button;
+        },
+        
+        isPointInRect=function(cx,cy,w,h,px,py) {
+            if(px>=cx-w/2 && px<=cx+w/2 && py>=cy-h/2 && py<=cy+h/2) {
+                return true;
+            }
+            return false;
+        },
+        
+        getTouchPos=function(tid) {
+            if (tid=="mouse") {
+                p=SYSTEMHELPER_GetMouseWorldPos();
+                p->x=p.x-this.origin.x;
+                p->y=p.y-this.origin.y;
+                return p;
+            } else {
+                p=SYSTEMHELPER_GetFrontTouchWorldPos(tid);
+                p->x=p.x-this.origin.x;
+                p->y=p.y-this.origin.y;
+                return p;
+            }
+        },
+        
+        onMusicTrigger=function(step20,step40,step80,step100) {
+        },
+        
+        setPause=function(flag) {
+            this.isPaused=flag;
+        },
+        
+        update=function(msElapsed) {
+            this.pulselfo.update(msElapsed);
+            if (this.isPaused||!?this.origin) {
+                return;
+            }
+                        
+            local counter = 0;
+            while(?this.widgets[counter]) {
+                this.widgets[counter].update(msElapsed);
+                counter += 1;
+            }
+            
+            if (SAVEDATAHELPER_GetAcceptedEula() == "") {
+                this.eulaButton.disableAndHide();
+            } else {
+                this.eulaButton.setIsVisible(true);
+                this.eulaButton.setIsDisabled(false);
+            }
+        },
+        
+        preDraw=function() {
+            
+            // if (!this.isOnScreen()) {
+                // GameSystem.trace("REGION ", this.region, " should be culled");
+            // }
+            
+            // if (!?this.origin) {
+            if (!?this.origin || !this.isOnScreen()) {
+                // GameSystem.trace("CULLED REGION ", this.region);
+                this.preDrawList.reset();
+                return;
+            }
+            
+            local drawList=this.preDrawList;
+    
+            local z=this.originZ+ZINCER;
+            
+            drawList.reset();
+            drawList.setColour(1,1,1);
+            
+            drawList.pushMatrix();
+            drawList.translate(this.origin.x,this.origin.y,z);
+            
+            drawList.pushAttributes();
+            drawList.setColourMask(true);
+            drawList.setAttrDepthTest(false);
+            drawList.setAttrDepthWrite(false);
+            drawList.setAttrStencil(VIDEOPARAMS_ALWAYS,VIDEOPARAMS_REPLACE,this.region);
+            drawList.pushMatrix();
+            drawList.translate(this.scrWidth/2,this.scrHeight/2);
+            drawList.scale(this.scrWidth,this.scrHeight);
+            drawList.setColour(1,1,1);
+            drawList.drawShape(this.quadShape);
+            drawList.popMatrix();
+            drawList.setAttrStencil(VIDEOPARAMS_EQUAL,VIDEOPARAMS_KEEP,this.region);
+            // drawList.setAttrStencil(VIDEOPARAMS_EQUAL,VIDEOPARAMS_KEEP,255);
+            drawList.setColourMask(false);
+            drawList.setAttrDepthTest(true);
+            drawList.setAttrDepthWrite(true);
+            
+            // drawList.pushMatrix();
+            // drawList.translate(SW*2, this.scrHeight/2,0);
+            
+            // local y=-SW*2;
+            // local yinc=SW*2;
+            // drawList.setColour(1,1,1);
+            // local yp = yinc;
+            
+            // drawList.printUntranslated(0,yp,z,SCRIPT_VERSION_NAME,yinc,TEXTALIGN_LEFT);
+            // // drawList.printUntranslated(0,this.levelWidth-2*this.parent.levelTextLeftPadding,0,0,level.title,this.parent.levelTextSize,TEXTALIGN_LEFT);
+            // yp-= yinc;
+
+            // local stream = STRINGSTREAM_Create();
+            // STRINGSTREAM_Append(stream, "Script: ");
+            // STRINGSTREAM_Append(stream, SCRIPT_VERSION_MAJOR);
+            // STRINGSTREAM_Append(stream, ".");
+            // STRINGSTREAM_Append(stream, SCRIPT_VERSION_MINOR);
+
+            // drawList.printUntranslated(0,yp,z,STRINGSTREAM_GetString(stream),yinc,TEXTALIGN_LEFT);
+            // yp-= yinc;
+
+            // STRINGSTREAM_Delete(stream);
+
+            // stream = STRINGSTREAM_Create();
+            // STRINGSTREAM_Append(stream, "Code: ");
+            // STRINGSTREAM_Append(stream, VERSION_MAJOR);
+            // STRINGSTREAM_Append(stream, ".");
+            // STRINGSTREAM_Append(stream, VERSION_MINOR);
+
+            // drawList.printUntranslated(0,yp,z,STRINGSTREAM_GetString(stream),yinc,TEXTALIGN_LEFT);
+            // yp-= yinc;
+
+            // STRINGSTREAM_Delete(stream);
+
+            // drawList.printUntranslated(0,yp,z,VERSION_TIMESTAMP,yinc,TEXTALIGN_LEFT);
+            // yp-= yinc;
+            
+            // drawList.popMatrix();
+            
+            
+            // drawList.pushMatrix();
+            // drawList.translate(this.scrWidth / 2.0, this.DEBUG_TEXT_HEIGHT * 1.5);
+// local mina=0.7;
+            // drawList.setColour("cory_white",mina+(1-mina)*this.pulselfo.getValue());
+            // FONTHELPER_SetNormalSmallFont(drawList);
+            // if(!?this.versionTable){
+                // this.versionTable = {"%6 / Script: %1.%2 / Code: %3.%4 / %5", SCRIPT_VERSION_MAJOR, SCRIPT_VERSION_MINOR, VERSION_MAJOR, VERSION_MINOR, VERSION_TIMESTAMP, SCRIPT_VERSION_NAME}; 
+            // }
+            // drawList.printUntranslated(
+                // 0.0,
+                // this.DEBUG_TEXT_HEIGHT / 3.0,
+                // 0.0,
+                // this.versionTable ,
+                // this.DEBUG_TEXT_HEIGHT,
+                // TEXTALIGN_CENTER
+            // );
+            // drawList.popMatrix();
+            
+            drawList.callDrawList(this.versionDrawList);
+            
+            
+            local counter = 0;
+            drawList.pushMatrix();
+            while(?this.widgets[counter]) {
+                this.widgets[counter].drawLabel(drawList, z);
+                counter += 1;
+            }
+            drawList.popMatrix();
+            
+            drawList.popAttributes();
+            drawList.popMatrix();
+        },
+        
+        callback_changeScreen=function(newRegion) {
+            if (this.region==newRegion) {
+                MainSequencer.setBPM(100,true);
+            }
+        },
+    
+        //@TODO: Andrew is this correct - or is there something better?
+        /*
+        onKeyPress=function(kc) {
+			if (!?this.widgets) {
+				return;
+			}
+			
+            foreach(widget in this.widgets) {
+                widget.onKeyPress(kc);
+            }
+        },
+
+        onKeyRelease=function(kc) {
+			if (!?this.widgets) {
+				return;
+			}
+            foreach(widget in this.widgets) {
+                widget.onKeyRelease(kc);
+            }
+        }
+        */
+
+    };
+};
+

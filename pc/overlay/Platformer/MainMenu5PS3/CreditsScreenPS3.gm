@@ -1,0 +1,198 @@
+global CreditsScreenPS3 = function(p) {
+
+    local baseTable = CreditsScreenBase(p);
+
+    // baseTable.resizeButton = baseTable.addButton(
+        // SW * 16 * 4 * .75,
+        // SW * 9 * 4 * 0.25,
+        // SW * 4,
+        // SW * 4,
+        // JOYSTICK0_L1,
+        // _("Resize")
+    // );
+    // baseTable.resizeButton.drawLabel = function(drawList, z) {
+        // drawList.pushMatrix();
+        // drawList.translate(this.cx - this.w / 2.0, this.cy - this.h / 2.0, z);
+        // drawList.setColour("cory_white");
+        // drawList.pushMatrix();
+        // drawList.scale(this.w, this.h);
+        // drawList.drawShape(this.parent.quadShape);
+        // drawList.popMatrix();
+        // drawList.translate(this.w / 2.0, this.h / 2.0);
+        // drawList.setColour("cory_brown");
+        // drawList.print(0, SW * 1.2 / 3.0, 0, this.text, SW * 1.2, TEXTALIGN_CENTER);
+        // drawList.popMatrix();
+    // };
+    baseTable.addButtonInput = function(buttonList) {
+        
+        local numButtons = tableCount(buttonList);
+        for (i = 0; i < numButtons; i += 1) {
+            if (i != 0) {
+                buttonList[i].up = function() {
+                    return this.parent.settingsButtonList[this.index - 1];
+                };
+            }
+            if (?buttonList[i + 1]) {
+                buttonList[i].down = function() {
+                    return this.parent.settingsButtonList[this.index + 1];
+                };
+            }
+        }
+        
+        if (?buttonList[0]) {
+            buttonList[0].select();
+        }
+        
+    };
+    
+    baseTable.upButton = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        JOYSTICK0_UP
+    );
+    baseTable.upButton.onButtonRelease = function() {
+        if (?this.parent.selectedButton && ?this.parent.selectedButton.up()) {
+            this.parent.selectedButton.up().select();
+            Audio.playSound(GetSoundPath()+"/fx/button-high.wav", C4, 0, 0, 0.4);
+        }
+    };
+    baseTable.upButtonAlt = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        JOYSTICK0_LS_UP
+    );
+    baseTable.upButtonAlt.onButtonRelease = baseTable.upButton.onButtonRelease;
+    baseTable.upButtonAlt2 = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        KEYBOARD_UP
+    );
+    baseTable.upButtonAlt2.onButtonRelease = baseTable.upButton.onButtonRelease;
+    
+    baseTable.downButton = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        JOYSTICK0_DOWN
+    );
+    baseTable.downButton.onButtonRelease = function() {
+        if (?this.parent.selectedButton && ?this.parent.selectedButton.down()) {
+            this.parent.selectedButton.down().select();
+            Audio.playSound(GetSoundPath()+"/fx/button-high.wav", C4, 0, 0, 0.4);
+        }
+    };
+    baseTable.downButtonAlt = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        JOYSTICK0_LS_DOWN
+    );
+    baseTable.downButtonAlt.onButtonRelease = baseTable.downButton.onButtonRelease;
+    baseTable.downButtonAlt2 = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        KEYBOARD_DOWN
+    );
+    baseTable.downButtonAlt2.onButtonRelease = baseTable.downButton.onButtonRelease;
+    
+    baseTable.selectedButtonSelect = baseTable.addButton(
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        JOYSTICK0_ACCEPT
+    );
+    baseTable.selectedButtonSelect.onButtonRelease = function() {
+        if (?this.parent.selectedButton) {
+            this.parent.selectedButton.onButtonRelease();
+        }
+    };
+    
+    
+    baseTable.setupTabs = function() {
+    
+        // PC overlay: Resize Screen is replaced by the host resolution setting.
+
+        this.tabPadding = SW * 2.0;
+        this.minimumTabSize = 12.0 * SW;
+	    this.tabHeight = 3.8 * SW;
+		this.tabTextHeight = SW * 1.2;
+        
+        local pInfo = PRINTINFO();
+        this.tabShadow = QUADSHADOWED(this.scrHeight - SW * 3, SW);
+        this.preDrawList.print(0, 0, 0, "Home", this.tabTextHeight, TEXTALIGN_CENTER, pInfo);
+        tabWidth = MATH_MAX(pInfo.right - pInfo.left + this.tabPadding, this.minimumTabSize);
+        this.homeTab = this.addButton(
+            this.scrWidth / 2.0,
+            this.scrHeight / 2.0,
+            tabWidth,
+            this.tabHeight,
+            JOYSTICK0_CANCEL,
+            _("Home")
+        );
+        this.homeTab.shape = VIDEOHELPER_DrawFilledRoundedRectCentered(
+            this.homeTab.shape,
+            0,
+            0,
+            0,
+            this.homeTab.w,
+            this.homeTab.h,
+            0.2
+        );
+        local pInfo = PRINTINFO();
+        pInfo.shouldMakeShapes = true;
+        this.homeTab.tabDrawList = Video.createDrawList(128, 128);
+        this.homeTab.tabDrawList.setDebugID("credits screen ps3");
+        // this.homeTab.tabDrawList.setColour("cory_red");
+        this.homeTab.tabDrawList.drawShape(this.homeTab.shape);
+        this.homeTab.tabDrawList.setColour("cory_brown");
+        FONTHELPER_SetNormalSmallFont(this.homeTab.tabDrawList);
+        this.homeTab.tabDrawList.print(0, -this.tabTextHeight / 1.5, 0, this.homeTab.text, this.tabTextHeight, TEXTALIGN_CENTER, pInfo);
+        this.homeTab.drawLabel = function(drawList, z) {
+            drawList.pushMatrix();
+            drawList.translate(this.cx, this.cy, z + ZINCER);
+            // drawList.setColour("cory_red");
+            // drawList.drawShape(this.shape);
+            // drawList.setColour("cory_brown");
+            // FONTHELPER_SetNormalSmallFont(drawList);
+            // drawList.print(0, -this.parent.tabTextHeight / 1.5, 0, this.text, this.parent.tabTextHeight, TEXTALIGN_CENTER);
+            
+            if (?WIN_ASIDES_CELEBRATION_PERC) {
+                drawList.setColour("cory_white");
+            } else {
+                drawList.setColour("cory_red");
+            }
+            
+            drawList.callDrawList(this.tabDrawList);
+            
+            drawList.popMatrix();
+            drawList.pushMatrix();
+            drawList.translate(this.parent.scrWidth / 2.0, this.parent.scrHeight - (SW / 2.0 * this.parent.parentProc.homeYOfs), z + 20.0 * ZINCER);
+            //this.parent.tabShadow.draw(drawList);
+            drawList.popMatrix();
+        };
+        this.homeTab.update = function(msElapsed) {
+             this.cy = this.parent.scrHeight - (this.h * this.parent.parentProc.homeYOfs - this.h * 0.75);
+        };
+        this.homeTab.onButtonRelease = function() {
+            if (this.parent.settingsPage == "online") {
+                this.parent.showSettingsPage("main");
+                return;
+            }
+            this.parent.parentProc.currentRegion = this.parent.parentProc.HOME_REGION;
+            this.parent.parentProc.callback_changeScreen(this.parent.parentProc.HOME_REGION);
+        };
+    };
+    
+    return baseTable;
+};

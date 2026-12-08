@@ -44,6 +44,8 @@ struct Config {
 
 // Loads `path`. A missing file leaves the config disabled without an error.
 bool loadConfig(const std::filesystem::path& path, Config& config, std::string& error);
+// Writes every field back to `config.path` (used by the PC settings screen).
+bool saveConfig(const Config& config, std::string& error);
 
 // Retail cellHttpUtilEscapeUri: unreserved A-Z a-z 0-9 - _ . * stay literal.
 std::string urlEncode(std::string_view text);

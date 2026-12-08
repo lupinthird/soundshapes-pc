@@ -254,6 +254,12 @@ comparison.
 
 Observed by the user; outstanding confirmations are noted below:
 
+- Credits text showed literal `{(C)}`, `{TM}` and `{(R)}`. The ELF text
+  decoder (0x44540) maps these to U+00A9, U+2122 and U+00AE before checking the
+  FontSpecialChars icon names; the host now does the same, and the Helvetica
+  atlases contain all three glyphs. Other braced text that is not an icon name
+  still prints literally.
+
 - In `colinUFO`, reaching the UFO checkpoint no longer spawns the ship.
   Previously, even when the ship spawned, input still moved the player ball
   rather than transferring control to the UFO. The user additionally reports

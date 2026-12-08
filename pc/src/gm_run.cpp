@@ -16604,6 +16604,19 @@ int nextCodePoint(const std::string& text, size_t& i) {
     return lead;
 }
 
+// The ELF's special-character lookup (0x44540) maps these braced names to
+// font code points before trying the FontSpecialChars icon table.
+int nextTextCodePoint(const std::string& text, size_t& i) {
+    static const std::pair<const char*, int> tokens[] = {{"{(R)}", 0xAE}, {"{(C)}", 0xA9}, {"{TM}", 0x2122}};
+    if (text[i] == '{')
+        for (const auto& [token, code] : tokens)
+            if (text.compare(i, std::strlen(token), token) == 0) {
+                i += std::strlen(token);
+                return code;
+            }
+    return nextCodePoint(text, i);
+}
+
 float glyphAdvance(int ch, float size) {
     if (!g_currentFont) return 0.0f;
     const auto it = g_currentFont->glyphs.find(ch);
@@ -16644,7 +16657,7 @@ float lineWidth(const std::string& line, float size) {
             i = end;
             continue;
         }
-        w += glyphAdvance(nextCodePoint(line, i), size);
+        w += glyphAdvance(nextTextCodePoint(line, i), size);
     }
     return w;
 }
@@ -16891,7 +16904,7 @@ int GM_CDECL gm_dlPrint(gmThread* a_thread) {
                 i = end;
                 continue;
             }
-            const int ch = nextCodePoint(line, i);
+            const int ch = nextTextCodePoint(line, i);
             const auto it = font->glyphs.find(ch);
             if (it == font->glyphs.end()) continue;
             const HostGlyph& g = it->second;
@@ -28075,6 +28088,415 @@ bool startOnline(const std::filesystem::path& path) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// PC-only host services. Input.openIME/getIMEStatus/getIMEResults/getStringIME
+// are retail natives (ELF 0x73b58-0x741a4); the PS3 drew a system keyboard, so
+// the host draws a keyboard text-entry box instead. PCHost.* is host-only API
+// for the filesystem-overlay settings screen (resolution, fullscreen, online).
+SDL_Window* g_window = nullptr;
+
+struct HostIme {
+    bool open = false;
+    int status = 0;  // 0 idle, 1 open, 2 finished (scripts test > 1)
+    bool password = false;
+    int maxLen = 256;
+    std::string text, original, title;
+};
+HostIme g_ime;
+
+size_t utf8Length(const std::string& text) {
+    size_t n = 0;
+    for (unsigned char c : text) n += (c & 0xC0) != 0x80;
+    return n;
+}
+
+void releaseHeldHostInput() {
+    std::vector<int> held;
+    for (const auto& [scancode, down] : g_keyboardDown)
+        if (down) held.push_back(scancode);
+    for (const int scancode : held) hostKey(scancode, false);
+    for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+        if (g_gamepadDown[(size_t)button]) hostPadButton(button, false);
+    g_padX = g_padY = g_padRX = g_padRY = 0;
+}
+
+void finishHostIme(bool accepted) {
+    if (!g_ime.open) return;
+    // ELF getIMEResults always reports success, so a cancel returns the original text.
+    if (!accepted) g_ime.text = g_ime.original;
+    g_ime.open = false;
+    g_ime.status = 2;
+    if (g_window) SDL_StopTextInput(g_window);
+}
+
+void appendHostImeText(const char* typed) {
+    for (const char* p = typed; p && *p;) {
+        const unsigned char lead = (unsigned char)*p;
+        const int bytes = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+        if ((int)utf8Length(g_ime.text) >= g_ime.maxLen) return;
+        if (lead >= 0x20 && lead != 0x7F) g_ime.text.append(p, (size_t)bytes);
+        for (int i = 0; i < bytes && *p; ++i) ++p;
+    }
+}
+
+// Returns true when the event was consumed by the open text-entry box.
+bool hostImeEvent(const SDL_Event& event) {
+    if (!g_ime.open) return false;
+    if (event.type == SDL_EVENT_TEXT_INPUT) {
+        appendHostImeText(event.text.text);
+        return true;
+    }
+    if (event.type == SDL_EVENT_KEY_DOWN) {
+        const SDL_Keycode key = event.key.key;
+        const bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
+        if (key == SDLK_RETURN || key == SDLK_KP_ENTER) finishHostIme(true);
+        else if (key == SDLK_ESCAPE) finishHostIme(false);
+        else if (key == SDLK_BACKSPACE) {
+            if (ctrl) g_ime.text.clear();
+            while (!g_ime.text.empty()) {
+                const unsigned char c = (unsigned char)g_ime.text.back();
+                g_ime.text.pop_back();
+                if ((c & 0xC0) != 0x80) break;
+            }
+        } else if (ctrl && key == SDLK_V) {
+            if (char* clip = SDL_GetClipboardText()) {
+                std::string line = clip;
+                SDL_free(clip);
+                line.erase(std::remove_if(line.begin(), line.end(), [](char c) { return c == '\r' || c == '\n'; }), line.end());
+                appendHostImeText(line.c_str());
+            }
+        }
+        return true;
+    }
+    if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        if (event.gbutton.button == SDL_GAMEPAD_BUTTON_START || event.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)
+            finishHostIme(true);
+        else if (event.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) finishHostIme(false);
+        return true;
+    }
+    return event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+}
+
+void drawHostIme(gmMachine& machine) {
+    gmVariable list = machine.GetGlobals()->Get(&machine, "__ss_imeDrawList");
+    if (list.m_type != GM_TABLE) {
+        list = makeDrawList(&machine, false);
+        machine.GetGlobals()->Set(&machine, "__ss_imeDrawList", list);
+    }
+    callMethod(machine, list, "reset", nullptr, 0, nullptr);
+    auto* table = (gmTableObject*)GM_MOBJECT(&machine, list.m_value.m_ref);
+    const auto paint = [&](float r, float g, float b, float a) { listOf(table).colors.back() = {r, g, b, a}; };
+    const auto rect = [&](float l, float bottom, float r, float top) {
+        emitTri(table, l, bottom, r, bottom, r, top);
+        emitTri(table, l, bottom, r, top, l, top);
+    };
+    const auto print = [&](const std::string& text, float x, float baseline, float size, int align) {
+        const gmVariable args[] = {
+            gmVariable(x), gmVariable(baseline), gmVariable(0.0f),
+            gmVariable(machine.AllocStringObject(text.c_str())), gmVariable(size), gmVariable(align)
+        };
+        callMethod(machine, list, "printUntranslated", args, 6, nullptr);
+    };
+    paint(0, 0, 0, 0.6f);
+    rect(-1, -0.5f, 1, 0.5f);
+    paint(g_startupBackground.r, g_startupBackground.g, g_startupBackground.b, 1);
+    rect(-0.62f, -0.17f, 0.62f, 0.19f);
+    paint(1, 1, 1, 1);
+    rect(-0.58f, -0.045f, 0.58f, 0.055f);
+    paint(g_startupInk.r, g_startupInk.g, g_startupInk.b, 1);
+    print(g_ime.title.empty() ? "Enter Text" : g_ime.title, 0, 0.1f, 0.045f, kTextAlignCenter);
+    std::string shown = g_ime.password ? std::string(utf8Length(g_ime.text), '*') : g_ime.text;
+    // Keep the end of long entries (URLs) visible.
+    constexpr size_t kVisible = 44;
+    if (utf8Length(shown) > kVisible) {
+        size_t cut = shown.size();
+        for (size_t kept = 0; cut > 0 && kept < kVisible - 3; ) {
+            --cut;
+            if (((unsigned char)shown[cut] & 0xC0) != 0x80) ++kept;
+        }
+        shown = "..." + shown.substr(cut);
+    }
+    if ((SDL_GetTicks() / 500) % 2 == 0) shown += "_";
+    print(shown, -0.56f, -0.01f, 0.04f, kTextAlignLeft);
+    print("Enter: OK     Esc: Cancel     Ctrl+V: Paste", 0, -0.12f, 0.028f, kTextAlignCenter);
+}
+
+int GM_CDECL gm_inputOpenIME(gmThread* a_thread) {
+    gmMachine* machine = a_thread->GetMachine();
+    if (g_ime.open) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    HostIme ime;
+    auto stringField = [&](gmTableObject* table, const char* key) {
+        const gmVariable value = table->Get(machine, key);
+        return value.m_type == GM_STRING ? std::string(((gmStringObject*)GM_MOBJECT(machine, value.m_value.m_ref))->GetString())
+                                         : std::string();
+    };
+    if (a_thread->ParamType(0) == GM_TABLE) {
+        gmTableObject* info = a_thread->ParamTable(0);
+        ime.original = stringField(info, "defaultTxt");
+        ime.title = stringField(info, "titleTxt");
+        const gmVariable maxLen = info->Get(machine, "maxLen");
+        if (maxLen.m_type == GM_INT && maxLen.m_value.m_int > 0) ime.maxLen = maxLen.m_value.m_int;
+        const gmVariable password = info->Get(machine, "password");
+        ime.password = password.m_type == GM_INT && password.m_value.m_int != 0;
+    } else {
+        ime.original = a_thread->ParamString(0, "");
+        if (a_thread->GetNumParams() >= 3) {
+            ime.title = a_thread->ParamString(1, "");
+            ime.maxLen = a_thread->ParamInt(2, (gmint)ime.maxLen);
+        } else if (a_thread->GetNumParams() >= 2) ime.maxLen = a_thread->ParamInt(1, (gmint)ime.maxLen);
+    }
+    ime.text = ime.original;
+    ime.open = true;
+    ime.status = 1;
+    releaseHeldHostInput();
+    g_ime = std::move(ime);
+    if (g_window) SDL_StartTextInput(g_window);
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_inputGetIMEStatus(gmThread* a_thread) {
+    a_thread->PushInt(g_ime.status);
+    return GM_OK;
+}
+
+int GM_CDECL gm_inputGetIMEResults(gmThread* a_thread) {
+    a_thread->PushInt(0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_inputGetStringIME(gmThread* a_thread) {
+    a_thread->PushNewString(g_ime.text.c_str());
+    if (g_ime.status == 2) g_ime.status = 0;
+    return GM_OK;
+}
+
+struct DisplaySettings {
+    int width = 1280, height = 720;
+    bool resolutionChosen = false;
+    bool fullscreen = false;
+};
+DisplaySettings g_display;
+std::filesystem::path g_displayConfigPath;
+
+bool loadDisplaySettings(const std::filesystem::path& path, DisplaySettings& out) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return false;
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    const std::string text = buffer.str();
+    auto valueAt = [&](const char* key) -> const char* {
+        const size_t found = text.find(std::string("\"") + key + "\"");
+        if (found == std::string::npos) return nullptr;
+        const size_t colon = text.find(':', found);
+        if (colon == std::string::npos) return nullptr;
+        const char* value = text.c_str() + colon + 1;
+        while (*value == ' ' || *value == '\t' || *value == '\n' || *value == '\r') ++value;
+        return value;
+    };
+    int width = 0, height = 0;
+    if (const char* w = valueAt("width")) width = std::atoi(w);
+    if (const char* h = valueAt("height")) height = std::atoi(h);
+    if (width >= 320 && height >= 180 && width <= 16384 && height <= 16384) {
+        out.width = width;
+        out.height = height;
+        out.resolutionChosen = true;
+    }
+    if (const char* f = valueAt("fullscreen")) out.fullscreen = std::strncmp(f, "true", 4) == 0;
+    return true;
+}
+
+void saveDisplaySettings() {
+    if (g_displayConfigPath.empty()) return;
+    std::ofstream file(g_displayConfigPath, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        std::fprintf(stderr, "cannot write %s\n", g_displayConfigPath.string().c_str());
+        return;
+    }
+    file << "{\n    \"width\": " << g_display.width << ",\n    \"height\": " << g_display.height
+         << ",\n    \"fullscreen\": " << (g_display.fullscreen ? "true" : "false") << "\n}\n";
+}
+
+SDL_DisplayID hostWindowDisplay() {
+    const SDL_DisplayID display = g_window ? SDL_GetDisplayForWindow(g_window) : 0;
+    return display ? display : SDL_GetPrimaryDisplay();
+}
+
+std::pair<int, int> modePixels(const SDL_DisplayMode& mode) {
+    return {(int)std::lround(mode.w * mode.pixel_density), (int)std::lround(mode.h * mode.pixel_density)};
+}
+
+// 16:9 sizes the monitor reports, largest first (the window is locked to 16:9).
+std::vector<std::pair<int, int>> hostDisplayResolutions() {
+    std::vector<std::pair<int, int>> sizes;
+    int count = 0;
+    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(hostWindowDisplay(), &count);
+    for (int i = 0; modes && i < count; ++i) {
+        const auto size = modePixels(*modes[i]);
+        if (std::abs(size.first * 9 - size.second * 16) > 32) continue;
+        if (std::find(sizes.begin(), sizes.end(), size) == sizes.end()) sizes.push_back(size);
+    }
+    SDL_free(modes);
+    if (sizes.empty()) sizes.push_back({1280, 720});
+    std::sort(sizes.begin(), sizes.end(), std::greater<>());
+    return sizes;
+}
+
+std::pair<int, int> hostCurrentResolution() {
+    if (g_display.resolutionChosen || !g_window) return {g_display.width, g_display.height};
+    int width = 0, height = 0;
+    SDL_GetWindowSizeInPixels(g_window, &width, &height);
+    return {width, height};
+}
+
+void applyDisplaySettings() {
+    if (!g_window) return;
+    if (g_display.fullscreen) {
+        const SDL_DisplayID display = hostWindowDisplay();
+        const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
+        const bool desktopSize = !g_display.resolutionChosen ||
+            (desktop && modePixels(*desktop) == std::make_pair(g_display.width, g_display.height));
+        SDL_DisplayMode chosen{};
+        bool found = false;
+        if (!desktopSize) {
+            int count = 0;
+            SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count);
+            for (int i = 0; modes && i < count && !found; ++i)
+                if (modePixels(*modes[i]) == std::make_pair(g_display.width, g_display.height)) {
+                    chosen = *modes[i];
+                    found = true;
+                }
+            SDL_free(modes);
+        }
+        // Borderless at the desktop size, otherwise an exclusive display mode.
+        SDL_SetWindowFullscreenMode(g_window, found ? &chosen : nullptr);
+        SDL_SetWindowFullscreen(g_window, true);
+    } else {
+        SDL_SetWindowFullscreen(g_window, false);
+        SDL_SyncWindow(g_window);
+        const float density = SDL_GetWindowPixelDensity(g_window);
+        SDL_SetWindowAspectRatio(g_window, 16.0f / 9.0f, 16.0f / 9.0f);
+        SDL_SetWindowSize(g_window, logicalWindowExtent(g_display.width, density),
+                          logicalWindowExtent(g_display.height, density));
+    }
+    SDL_SyncWindow(g_window);
+}
+
+int GM_CDECL gm_pcResolutionLabel(gmThread* a_thread) {
+    const auto [width, height] = hostCurrentResolution();
+    a_thread->PushNewString((std::to_string(width) + " x " + std::to_string(height)).c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_pcCycleResolution(gmThread* a_thread) {
+    const auto sizes = hostDisplayResolutions();
+    const auto current = hostCurrentResolution();
+    size_t next = 0;
+    const auto found = std::find(sizes.begin(), sizes.end(), current);
+    if (found != sizes.end()) next = (size_t)(found - sizes.begin() + 1) % sizes.size();
+    else {
+        // Pick the largest mode smaller than the current size.
+        while (next < sizes.size() && sizes[next].first >= current.first) ++next;
+        if (next == sizes.size()) next = 0;
+    }
+    g_display.width = sizes[next].first;
+    g_display.height = sizes[next].second;
+    g_display.resolutionChosen = true;
+    applyDisplaySettings();
+    saveDisplaySettings();
+    a_thread->PushInt(1);
+    return GM_OK;
+}
+
+int GM_CDECL gm_pcIsFullscreen(gmThread* a_thread) {
+    a_thread->PushInt(g_display.fullscreen ? 1 : 0);
+    return GM_OK;
+}
+
+int GM_CDECL gm_pcSetFullscreen(gmThread* a_thread) {
+    g_display.fullscreen = a_thread->ParamInt(0, g_display.fullscreen ? 0 : 1) != 0;
+    if (!g_display.resolutionChosen && !g_display.fullscreen) g_display.resolutionChosen = true;
+    applyDisplaySettings();
+    saveDisplaySettings();
+    a_thread->PushInt(g_display.fullscreen ? 1 : 0);
+    return GM_OK;
+}
+
+std::string* onlineSettingField(const char* key) {
+    if (!key) return nullptr;
+    if (std::strcmp(key, "serverUrl") == 0) return &g_onlineConfig.serverUrl;
+    if (std::strcmp(key, "onlineId") == 0) return &g_onlineConfig.onlineId;
+    if (std::strcmp(key, "email") == 0) return &g_onlineConfig.email;
+    if (std::strcmp(key, "password") == 0) return &g_onlineConfig.password;
+    return nullptr;
+}
+
+int GM_CDECL gm_pcGetOnlineSetting(gmThread* a_thread) {
+    const std::string* field = onlineSettingField(a_thread->ParamString(0, nullptr));
+    a_thread->PushNewString(field ? field->c_str() : "");
+    return GM_OK;
+}
+
+int GM_CDECL gm_pcOnlineSettingLabel(gmThread* a_thread) {
+    const char* key = a_thread->ParamString(0, nullptr);
+    const std::string* field = onlineSettingField(key);
+    std::string label;
+    if (!field || field->empty()) label = "(not set)";
+    else if (std::strcmp(key, "password") == 0) label = std::string(std::min<size_t>(utf8Length(*field), 12), '*');
+    else label = *field;
+    const size_t limit = (size_t)std::max(8, a_thread->ParamInt(1, 28));
+    if (utf8Length(label) > limit) {
+        size_t cut = 0, kept = 0;
+        for (; cut < label.size(); ++cut)
+            if (((unsigned char)label[cut] & 0xC0) != 0x80 && kept++ == limit - 3) break;
+        label = label.substr(0, cut) + "...";
+    }
+    a_thread->PushNewString(label.c_str());
+    return GM_OK;
+}
+
+int GM_CDECL gm_pcSetOnlineSetting(gmThread* a_thread) {
+    const char* key = a_thread->ParamString(0, nullptr);
+    std::string* field = onlineSettingField(key);
+    const char* value = a_thread->ParamString(1, nullptr);
+    if (!field || !value) {
+        a_thread->PushInt(0);
+        return GM_OK;
+    }
+    std::string text = value;
+    if (std::strcmp(key, "serverUrl") == 0) {
+        while (!text.empty() && (text.back() == '/' || text.back() == ' ')) text.pop_back();
+        while (!text.empty() && text.front() == ' ') text.erase(text.begin());
+        if (text.size() >= 4 && text.compare(text.size() - 4, 4, "/otg") == 0) text.resize(text.size() - 4);
+    }
+    *field = text;
+    if (g_onlineConfig.path.empty())
+        g_onlineConfig.path = std::filesystem::path(g_saveDirectory).parent_path() / "online.json";
+    std::string error;
+    const bool saved = online::saveConfig(g_onlineConfig, error);
+    if (!saved) std::fprintf(stderr, "[online] %s\n", error.c_str());
+    if (g_onlineConfig.enabled() && !g_online) g_online = std::make_unique<online::Client>();
+    a_thread->PushInt(saved ? 1 : 0);
+    return GM_OK;
+}
+
+void registerPcHostLibrary(gmMachine& machine) {
+    machine.RegisterLibraryFunction("openIME", gm_inputOpenIME, "Input");
+    machine.RegisterLibraryFunction("getIMEStatus", gm_inputGetIMEStatus, "Input");
+    machine.RegisterLibraryFunction("getIMEResults", gm_inputGetIMEResults, "Input");
+    machine.RegisterLibraryFunction("getStringIME", gm_inputGetStringIME, "Input");
+    machine.RegisterLibraryFunction("getResolutionLabel", gm_pcResolutionLabel, "PCHost");
+    machine.RegisterLibraryFunction("cycleResolution", gm_pcCycleResolution, "PCHost");
+    machine.RegisterLibraryFunction("isFullscreen", gm_pcIsFullscreen, "PCHost");
+    machine.RegisterLibraryFunction("setFullscreen", gm_pcSetFullscreen, "PCHost");
+    machine.RegisterLibraryFunction("getOnlineSetting", gm_pcGetOnlineSetting, "PCHost");
+    machine.RegisterLibraryFunction("getOnlineSettingLabel", gm_pcOnlineSettingLabel, "PCHost");
+    machine.RegisterLibraryFunction("setOnlineSetting", gm_pcSetOnlineSetting, "PCHost");
+}
+
 int main(int argc, char** argv) {
     g_saveDirectory = std::filesystem::path(argv[0]).parent_path().parent_path() / "saves";
     g_screenshotDirectory = std::filesystem::path(argv[0]).parent_path().parent_path() / "screenshots";
@@ -28096,6 +28518,10 @@ int main(int argc, char** argv) {
     profile.detailEnabled = std::getenv("SS_PROFILE_DETAIL") != nullptr;
     std::string dumpApiPath;
     std::filesystem::path onlineConfigPath = std::filesystem::path(argv[0]).parent_path().parent_path() / "online.json";
+    const std::filesystem::path pcRoot = std::filesystem::path(argv[0]).parent_path().parent_path();
+    g_displayConfigPath = pcRoot / "display.json";
+    loadDisplaySettings(g_displayConfigPath, g_display);
+    bool resolutionArg = false, fullscreenArg = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--profile") profile.enabled = true;
@@ -28114,7 +28540,8 @@ int main(int argc, char** argv) {
         else if (arg == "--frames" && i + 1 < argc) frames = std::stoi(argv[++i]);
         else if (arg == "--save-dir" && i + 1 < argc) g_saveDirectory = argv[++i];
         else if (arg == "--online-config" && i + 1 < argc) onlineConfigPath = argv[++i];
-        else if (arg == "--fullscreen") fullscreen = true;
+        else if (arg == "--fullscreen") fullscreen = fullscreenArg = true;
+        else if (arg == "--windowed") fullscreenArg = true;
         else if (arg == "--no-vsync") noVsync = true;
         else if (arg == "--list-displays") listDisplays = true;
         else if (arg == "--display") {
@@ -28132,9 +28559,28 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--resolution expects 720p, 1080p, 1440p, 2160p/4k or a 16:9 WIDTHxHEIGHT such as 2560x1440\n");
                 return 1;
             }
+            resolutionArg = true;
         }
         else if (arg == "--dump-api" && i + 1 < argc) dumpApiPath = argv[++i];
     }
+    // The settings screen's saved choices apply unless the command line overrides them.
+    if (resolutionArg) {
+        g_display.width = requestedW;
+        g_display.height = requestedH;
+        g_display.resolutionChosen = true;
+    } else if (g_display.resolutionChosen) {
+        requestedW = g_display.width;
+        requestedH = g_display.height;
+    } else {
+        g_display.width = requestedW;
+        g_display.height = requestedH;
+    }
+    if (fullscreenArg) g_display.fullscreen = fullscreen;
+    else fullscreen = g_display.fullscreen;
+    // Loose script overrides (for example a modified settings screen) take
+    // precedence over the archives; explicit --assets directories win over it.
+    if (std::error_code ec; std::filesystem::is_directory(pcRoot / "overlay", ec))
+        assetDirectories.insert(assetDirectories.begin(), (pcRoot / "overlay").string());
     if (!communityLevels.empty()) {
         if (levelPathSpecified || level.empty() || level == "." || level == ".." ||
             level.find_first_of("/\\") != std::string::npos) {
@@ -28545,6 +28991,7 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("getMousePosVec", gm_mousePos, "Input");
     machine.RegisterLibraryFunction("isAltPressed", gm_altPressed, "Input");
     machine.RegisterLibraryFunction("isShiftPressed", gm_shiftPressed, "Input");
+    registerPcHostLibrary(machine);
     machine.RegisterLibraryFunction("isControlPressed", gm_controlPressed, "Input");
     const char* keys[] = {
         "KEYBOARD_UP", "KEYBOARD_DOWN", "KEYBOARD_LEFT", "KEYBOARD_RIGHT", "KEYBOARD_SPACE", "KEYBOARD_ENTER",
@@ -28890,6 +29337,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     g_draw = &draw;
+    g_window = window;
     // Simulation and music are paced by the wall clock, so this only affects presentation.
     if (noVsync && !SDL_GL_SetSwapInterval(0))
         std::fprintf(stderr, "--no-vsync: could not disable vsync: %s\n", SDL_GetError());
@@ -28916,6 +29364,7 @@ int main(int argc, char** argv) {
             draw.setOutputRect(output.x, output.y, width, height);
         }
     };
+    if (fullscreen && g_display.resolutionChosen) applyDisplaySettings();
     refreshFramebufferSize();
     if (fullscreen || screenW != requestedW || screenH != requestedH)
         std::fprintf(stderr, "%srendering at %dx%d\n", fullscreen ? "fullscreen: " : "requested size unavailable; ",
@@ -28971,6 +29420,7 @@ int main(int argc, char** argv) {
         refreshFramebufferSize();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if (hostImeEvent(event)) continue;
             if (event.type == SDL_EVENT_QUIT) quit = true;
             else if (event.type == SDL_EVENT_KEY_DOWN) {
                 if (!hostShortcutKey(machine, active, event.key)) hostKey((int)event.key.scancode, true);
@@ -29013,7 +29463,9 @@ int main(int argc, char** argv) {
         }
         SDL_UpdateJoysticks();
         refreshGamepad(pad);
-        if (pad) {
+        if (g_ime.open) {
+            // The text-entry box is modal, like the PS3 system keyboard.
+        } else if (pad) {
             notePad("gamepad", SDL_GetGamepadName(pad));
             pollGamepadButtons(pad);
             pollGamepadAxes(pad);
@@ -29187,7 +29639,15 @@ int main(int argc, char** argv) {
         viewRect(left, right, bottom, top);
         const bool screenshot = g_screenshotRequested && presentFrame && draw.ready();
         std::vector<uint8_t> screenshotPixels;
-        if (presentFrame && draw.ready())
+        if (presentFrame && draw.ready() && g_ime.open) {
+            draw.flush(screenW, screenH, left, right, bottom, top, nullptr, false);
+            const bool savedAspect = g_aspectView;
+            g_aspectView = true;
+            drawHostIme(machine);
+            flushDeferredDrawLists();
+            g_aspectView = savedAspect;
+            draw.flush(screenW, screenH, -8.0f/9, 8.0f/9, -0.5f, 0.5f, screenshot ? &screenshotPixels : nullptr);
+        } else if (presentFrame && draw.ready())
             draw.flush(screenW, screenH, left, right, bottom, top, screenshot ? &screenshotPixels : nullptr);
         else draw.clearCommands();
         if (screenshot) {
