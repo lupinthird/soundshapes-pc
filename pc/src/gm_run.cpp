@@ -4,6 +4,7 @@
 #include "jef.hpp"
 #include "overlay_patch.hpp"
 #include "shape_cache.hpp"
+#include "entity_audio.hpp"
 #include "gmFunctionObject.h"
 #include "gmIncGC.h"
 #include "gmMachine.h"
@@ -14214,7 +14215,7 @@ void updateEntityVoices(gmMachine* machine, gmTableObject* receiver) {
     auto* owner = entityVoiceOwner(machine, receiver);
     auto* voices = entityVoices(machine, owner, false);
     if (!voices) return;
-    const float global = fieldFloat(owner, machine, "_hostGlobalVolume", 1.0f);
+    const float global = entityGlobalVolume(machine, owner);
     for (int i = 0; i < voices->Count();) {
         const gmVariable value = voices->Get(i);
         auto* voice = value.m_type == GM_TABLE ? (gmTableObject*)GM_MOBJECT(machine, value.m_value.m_ref) : nullptr;
@@ -14239,7 +14240,7 @@ int playOwnedEntitySound(gmMachine* machine, gmTableObject* owner, const std::st
                          double note, float volume, float pan, double gate) {
     if (!owner) return 0;
     updateEntityVoices(machine, owner);
-    const float effective = volume * fieldFloat(owner, machine, "_hostGlobalVolume", 1.0f);
+    const float effective = volume * entityGlobalVolume(machine, owner);
     const int id = playSampleFile(path, note, effective, pan, gate);
     auto* voices = entityVoices(machine, owner, true);
     auto* voice = machine->AllocTableObject();
@@ -14266,8 +14267,8 @@ int GM_CDECL gm_entityGlobalVolume(gmThread* thread) {
     auto* machine = thread->GetMachine();
     auto* owner = entityVoiceOwner(machine, thisTable(thread));
     if (!owner) return GM_EXCEPTION;
-    if (thread->GetNumParams()) owner->Set(machine, "_hostGlobalVolume", gmVariable(thread->ParamFloatOrInt(0, 1)));
-    else thread->PushFloat(fieldFloat(owner, machine, "_hostGlobalVolume", 1));
+    if (thread->GetNumParams()) setEntityGlobalVolume(machine, owner, thread->ParamFloatOrInt(0, 1));
+    else thread->PushFloat(entityGlobalVolume(machine, owner));
     return GM_OK;
 }
 
@@ -14296,7 +14297,7 @@ int GM_CDECL gm_entityVoiceVolume(gmThread* thread) {
         if (thread->GetNumParams() == 1) thread->PushFloat(fieldFloat(voice, machine, "volume", 0));
         else {
             const float volume = thread->ParamFloatOrInt(1, 0);
-            const float effective = volume * fieldFloat(owner, machine, "_hostGlobalVolume", 1);
+            const float effective = volume * entityGlobalVolume(machine, owner);
             if (effective != fieldFloat(voice, machine, "effective", 0)) {
                 g_audio.setVolume(id, effective);
                 voice->Set(machine, "volume", gmVariable(volume));
@@ -14349,7 +14350,7 @@ int playEntityMixerSound(gmMachine* machine, gmTableObject* receiver, int channe
     const float gate = fieldFloat(channel, machine, "gateSteps", 0) * (float)g_seqMs;
     const double gateMs = std::isfinite(gate) ? std::trunc((double)gate) : 0;
     const float volume = level * audibility * fieldFloat(owner, machine, "_hostLimitVolPerc", 1) *
-        fieldFloat(owner, machine, "_hostGlobalVolume", 1);
+        entityGlobalVolume(machine, owner);
     return playOwnedEntitySound(machine, owner, path, note, volume, pan, gateMs);
 }
 
