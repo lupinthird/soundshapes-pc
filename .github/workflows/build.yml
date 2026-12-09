@@ -92,7 +92,14 @@ jobs:
       - name: Bootstrap vcpkg (Windows)
         if: runner.os == 'Windows'
         run: '& "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics'
-      - run: cmake --preset ${{ matrix.preset }}
+      - name: Configure
+        shell: bash
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          cmake --preset "$PRESET" \
+            -DSS_BUILD_NUMBER="$GITHUB_RUN_NUMBER" \
+            -DSS_BUILD_REVISION="$GITHUB_SHA"
       - name: Build
         id: build
         run: cmake --build --preset ${{ matrix.preset }} --parallel 2
@@ -103,9 +110,12 @@ jobs:
         env:
           PRESET: ${{ matrix.preset }}
         run: |
-          name="soundshapes-$PRESET"
+          info="pc/build-$PRESET/build-info.txt"
+          version=$(sed -n 's/^full_version=//p' "$info")
+          name="soundshapes-$version-$PRESET"
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage"
+          cp "$info" "$stage/build-info.txt"
           ext=""
           [ "$RUNNER_OS" = Windows ] && ext=".exe"
           for exe in gm_run psarc_extract ss_assets; do

@@ -1,0 +1,4 @@
+project_version=@SS_PROJECT_VERSION@
+build_number=@SS_BUILD_NUMBER@
+full_version=@SS_FULL_VERSION@
+revision=@SS_BUILD_REVISION@

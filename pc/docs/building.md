@@ -23,6 +23,29 @@ The existing `cmake -S pc -B pc/build` entry point also works. For generators
 such as Visual Studio, pass `--config Release` to the build and `-C Release`
 to CTest.
 
+## Version and build metadata
+
+The root `VERSION` file is the source of truth for the project version
+(currently `0.9`). Update it when preparing a new project version.
+Both CMake entry points set `PROJECT_VERSION` from this file and generate
+`build-info.txt` in the build directory with the project version, build
+number, combined version, and source revision.
+
+Local builds default to build number `0` and revision `unknown`. To supply
+these explicitly:
+
+```sh
+cmake --preset default -DSS_BUILD_NUMBER=123 -DSS_BUILD_REVISION="$(git rev-parse HEAD)"
+```
+
+CI supplies GitHub Actions' automatically increasing `github.run_number`
+and the full commit SHA. All platforms in a run share the same build number;
+rerunning a workflow keeps that number. The counter belongs to the workflow
+and does not reset when `VERSION` changes. CI artifacts include `build-info.txt`
+and use names such as `soundshapes-0.9.123-windows`. No version-bump commits
+or repository write permissions are needed. The legacy Makefile is unchanged;
+use CMake for versioned build metadata.
+
 ## Static dependencies on each platform
 
 Clone [vcpkg](https://github.com/microsoft/vcpkg), check out the revision in
