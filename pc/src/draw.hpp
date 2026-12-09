@@ -90,13 +90,26 @@ public:
                std::vector<uint8_t>* capture = nullptr, bool present = true);
     bool capture(std::vector<uint8_t>& pixels, int& width, int& height);
     bool ready() const { return ready_; }
-    // Place the flushed width x height image at (x, y) in a larger framebuffer, black elsewhere.
-    void setOutputRect(int x, int y, int framebufferW, int framebufferH);
+    // Place the width x height game image at (x, y) in a larger framebuffer, black elsewhere.
+    void setOutputRect(int x, int y, int width, int height, int framebufferW, int framebufferH);
+    // Render frames at width x height offscreen and scale them into the output rect;
+    // 0 renders straight into the window at the output size.
+    void setRenderSize(int width, int height);
     void setOutputGamma(float gamma) { outputGamma_ = gamma; }
 
 private:
     bool ready_ = false;
-    int outX_ = 0, outY_ = 0, fbW_ = 0, fbH_ = 0;
+    int outX_ = 0, outY_ = 0, outW_ = 0, outH_ = 0, fbW_ = 0, fbH_ = 0;
+    int renderW_ = 0, renderH_ = 0;
+    // Offscreen scene (multisampled like the window) and its single-sample resolve.
+    unsigned sceneFbo_ = 0, sceneColour_ = 0, sceneDepth_ = 0, resolveFbo_ = 0, resolveTexture_ = 0;
+    int sceneW_ = 0, sceneH_ = 0, samples_ = 0;
+    unsigned scaleProgram_ = 0;
+    int locScaleGamma_ = -1, locScaleRect_ = -1;
+    bool ensureScene();
+    void releaseScene();
+    void resolveScene();
+    void presentScene();
     float outputGamma_ = 1;
     bool framebufferGammaApplied_ = false;
     unsigned gammaProgram_ = 0, gammaTexture_ = 0;

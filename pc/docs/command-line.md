@@ -7,7 +7,7 @@ Run from the `pc` directory, for example `./build/gm_run --fullscreen --display 
 | Option | Meaning |
 | --- | --- |
 | `--resolution R` | Window size in real pixels: `720p` (default), `1080p`, `1440p`, `2160p`/`4k`, or a 16:9 `WIDTHxHEIGHT` such as `2560x1440`. On scaled desktops the window is sized so the image still has this many pixels. |
-| `--fullscreen` | Borderless fullscreen at the display's own resolution (`--resolution` is ignored). |
+| `--fullscreen` | Borderless fullscreen on the desktop mode. A chosen resolution (`--resolution` or the Settings screen) sets the render size, scaled to the display; otherwise it renders at the display's own resolution. |
 | `--display N` | Open on display `N` (numbered from 1). With `--fullscreen`, this picks the monitor that becomes fullscreen. |
 | `--no-vsync` | Present frames without waiting for the display refresh (for testing; may tear). Game and music timing are unaffected. |
 | `--list-displays` | Print the display numbers, names, pixel sizes and refresh rates, then exit. |

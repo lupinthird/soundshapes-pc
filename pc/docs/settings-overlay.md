@@ -52,8 +52,9 @@ Main page: Resolution, Fullscreen, Online Options, Reset Local Progress (retail)
 Credits (retail). The retail Home tab and EULA button are unchanged.
 
 - **Resolution** cycles through the monitor's 16:9 modes, largest first.
-- **Fullscreen** toggles fullscreen at the selected resolution (exclusive mode
-  when a resolution was chosen, otherwise borderless at the desktop size).
+- **Fullscreen** toggles borderless fullscreen at the desktop mode. The game
+  renders offscreen at the selected resolution and scales it to the display
+  (with black bars on non-16:9 monitors), so the monitor mode never changes.
 - **Online Options** opens a second page: Server URL, Username (`onlineId`),
   Email, Password and Back. Circle/Escape on this page also returns to the main
   page. Each field opens the host text-entry box (Enter: OK, Esc: cancel,

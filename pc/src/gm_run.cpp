@@ -28568,29 +28568,10 @@ std::pair<int, int> hostCurrentResolution() {
 void applyDisplaySettings() {
     if (!g_window) return;
     if (g_display.fullscreen) {
-        const SDL_DisplayID display = hostWindowDisplay();
-        const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
-        const auto desktopPixels = desktop ? modePixels(*desktop) : std::pair<int, int>{0, 0};
-        const OutputRect desktopOutput = fitGameOutput(desktopPixels.first, desktopPixels.second);
-        const bool desktopNeedsBars = desktopOutput.width != desktopPixels.first ||
-                                      desktopOutput.height != desktopPixels.second;
-        const bool desktopSize = !g_display.resolutionChosen ||
-            (desktop && desktopPixels == std::make_pair(g_display.width, g_display.height));
-        SDL_DisplayMode chosen{};
-        bool found = false;
-        if (!desktopSize && !desktopNeedsBars) {
-            int count = 0;
-            SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count);
-            for (int i = 0; modes && i < count && !found; ++i)
-                if (modePixels(*modes[i]) == std::make_pair(g_display.width, g_display.height)) {
-                    chosen = *modes[i];
-                    found = true;
-                }
-            SDL_free(modes);
-        }
-        // Keep non-16:9 displays at their desktop mode so monitor scaling cannot
-        // stretch a 16:9 exclusive mode; the renderer supplies the black bars.
-        SDL_SetWindowFullscreenMode(g_window, found ? &chosen : nullptr);
+        // Fullscreen stays at the desktop mode: exclusive mode changes are emulated or
+        // ignored by some compositors (Wayland) and stretch 16:9 modes on other aspect
+        // ratios. The renderer draws at the chosen resolution and scales it instead.
+        SDL_SetWindowFullscreenMode(g_window, nullptr);
         SDL_SetWindowFullscreen(g_window, true);
     } else {
         SDL_SetWindowFullscreen(g_window, false);
@@ -29604,11 +29585,15 @@ int main(int argc, char** argv) {
         int width = 0, height = 0;
         if (SDL_GetWindowSizeInPixels(window, &width, &height) && width > 0 && height > 0) {
             output = fitGameOutput(width, height);
-            screenW = output.width;
-            screenH = output.height;
-            g_outputW = output.width;
-            g_outputH = output.height;
-            draw.setOutputRect(output.x, output.y, width, height);
+            // A fullscreen resolution choice sets the render size, scaled to the display.
+            const bool scaled = g_display.fullscreen && g_display.resolutionChosen &&
+                (g_display.width != output.width || g_display.height != output.height);
+            screenW = scaled ? g_display.width : output.width;
+            screenH = scaled ? g_display.height : output.height;
+            g_outputW = screenW;
+            g_outputH = screenH;
+            draw.setRenderSize(scaled ? screenW : 0, scaled ? screenH : 0);
+            draw.setOutputRect(output.x, output.y, output.width, output.height, width, height);
         }
     };
     if (fullscreen && g_display.resolutionChosen) applyDisplaySettings();

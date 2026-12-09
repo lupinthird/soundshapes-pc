@@ -43,6 +43,17 @@ PFNGLUNIFORM1IPROC pUniform1i;
 PFNGLUNIFORMMATRIX4FVPROC pUniformMatrix4fv;
 PFNGLDELETESHADERPROC pDeleteShader;
 PFNGLACTIVETEXTUREPROC pActiveTexture;
+PFNGLGENFRAMEBUFFERSPROC pGenFramebuffers;
+PFNGLDELETEFRAMEBUFFERSPROC pDeleteFramebuffers;
+PFNGLBINDFRAMEBUFFERPROC pBindFramebuffer;
+PFNGLFRAMEBUFFERRENDERBUFFERPROC pFramebufferRenderbuffer;
+PFNGLFRAMEBUFFERTEXTURE2DPROC pFramebufferTexture2D;
+PFNGLCHECKFRAMEBUFFERSTATUSPROC pCheckFramebufferStatus;
+PFNGLGENRENDERBUFFERSPROC pGenRenderbuffers;
+PFNGLDELETERENDERBUFFERSPROC pDeleteRenderbuffers;
+PFNGLBINDRENDERBUFFERPROC pBindRenderbuffer;
+PFNGLRENDERBUFFERSTORAGEMULTISAMPLEPROC pRenderbufferStorageMultisample;
+PFNGLBLITFRAMEBUFFERPROC pBlitFramebuffer;
 
 bool loadGL() {
     auto load = [](auto& fn, const char* name) {
@@ -61,7 +72,16 @@ bool loadGL() {
            load(pUniform3f, "glUniform3f") && load(pUniform2f, "glUniform2f") &&
            load(pUniform1f, "glUniform1f") &&
            load(pUniform1i, "glUniform1i") && load(pUniformMatrix4fv, "glUniformMatrix4fv") &&
-           load(pDeleteShader, "glDeleteShader") && load(pActiveTexture, "glActiveTexture");
+           load(pDeleteShader, "glDeleteShader") && load(pActiveTexture, "glActiveTexture") &&
+           load(pGenFramebuffers, "glGenFramebuffers") && load(pDeleteFramebuffers, "glDeleteFramebuffers") &&
+           load(pBindFramebuffer, "glBindFramebuffer") &&
+           load(pFramebufferRenderbuffer, "glFramebufferRenderbuffer") &&
+           load(pFramebufferTexture2D, "glFramebufferTexture2D") &&
+           load(pCheckFramebufferStatus, "glCheckFramebufferStatus") &&
+           load(pGenRenderbuffers, "glGenRenderbuffers") && load(pDeleteRenderbuffers, "glDeleteRenderbuffers") &&
+           load(pBindRenderbuffer, "glBindRenderbuffer") &&
+           load(pRenderbufferStorageMultisample, "glRenderbufferStorageMultisample") &&
+           load(pBlitFramebuffer, "glBlitFramebuffer");
 }
 
 // Frame depth range: z maps linearly so that zFar -> +1 and zNear -> -1 in NDC.
@@ -116,6 +136,18 @@ uniform float uGamma;
 out vec4 frag;
 void main() {
     vec4 colour = texelFetch(uFrame, ivec2(gl_FragCoord.xy), 0);
+    frag = vec4(pow(clamp(colour.rgb, 0.0, 1.0), vec3(uGamma)), colour.a);
+}
+)";
+
+// Scales the offscreen frame into the output rect (x, y, width, height) with display gamma.
+const char* kScaledOutputFrag = R"(#version 330 core
+uniform sampler2D uFrame;
+uniform float uGamma;
+uniform vec4 uRect;
+out vec4 frag;
+void main() {
+    vec4 colour = texture(uFrame, (gl_FragCoord.xy - uRect.xy) / uRect.zw);
     frag = vec4(pow(clamp(colour.rgb, 0.0, 1.0), vec3(uGamma)), colour.a);
 }
 )";
@@ -342,6 +374,18 @@ bool Draw::init(void* sdlWindow) {
     locGamma_ = pGetUniform(gammaProgram_, "uGamma");
     pUseProgram(gammaProgram_);
     pUniform1i(pGetUniform(gammaProgram_, "uFrame"), 0);
+    unsigned sfs = compile(GL_FRAGMENT_SHADER, kScaledOutputFrag);
+    scaleProgram_ = pCreateProgram();
+    pAttach(scaleProgram_, cvs);
+    pAttach(scaleProgram_, sfs);
+    pLink(scaleProgram_);
+    pGetProgramiv(scaleProgram_, GL_LINK_STATUS, &ok);
+    if (!ok) return false;
+    locScaleGamma_ = pGetUniform(scaleProgram_, "uGamma");
+    locScaleRect_ = pGetUniform(scaleProgram_, "uRect");
+    pUseProgram(scaleProgram_);
+    pUniform1i(pGetUniform(scaleProgram_, "uFrame"), 0);
+    pDeleteShader(sfs);
     pDeleteShader(gfs);
     pDeleteShader(vs);
     pDeleteShader(pvs);
@@ -393,10 +437,12 @@ bool Draw::init(void* sdlWindow) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_MULTISAMPLE);
+    if (!SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &samples_)) samples_ = 0;
     return true;
 }
 
 void Draw::shutdown() {
+    if (gl_) releaseScene();
     if (gl_) SDL_GL_DestroyContext(static_cast<SDL_GLContext>(gl_));
     gl_ = nullptr;
     ready_ = false;
@@ -468,18 +514,109 @@ void Draw::destroyTexture(int id) {
 
 void Draw::clearCommands() { cmds_.clear(); }
 
-void Draw::setOutputRect(int x, int y, int framebufferW, int framebufferH) {
+void Draw::setOutputRect(int x, int y, int width, int height, int framebufferW, int framebufferH) {
     outX_ = std::max(0, x);
     outY_ = std::max(0, y);
+    outW_ = width;
+    outH_ = height;
     fbW_ = framebufferW;
     fbH_ = framebufferH;
 }
 
+void Draw::setRenderSize(int width, int height) {
+    renderW_ = width > 0 && height > 0 ? width : 0;
+    renderH_ = renderW_ ? height : 0;
+}
+
+void Draw::releaseScene() {
+    if (sceneFbo_) pDeleteFramebuffers(1, &sceneFbo_);
+    if (resolveFbo_) pDeleteFramebuffers(1, &resolveFbo_);
+    if (sceneColour_) pDeleteRenderbuffers(1, &sceneColour_);
+    if (sceneDepth_) pDeleteRenderbuffers(1, &sceneDepth_);
+    if (resolveTexture_) glDeleteTextures(1, &resolveTexture_);
+    sceneFbo_ = resolveFbo_ = sceneColour_ = sceneDepth_ = resolveTexture_ = 0;
+    sceneW_ = sceneH_ = 0;
+}
+
+bool Draw::ensureScene() {
+    if (sceneFbo_ && sceneW_ == renderW_ && sceneH_ == renderH_) return true;
+    releaseScene();
+    int maxSamples = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+    const int samples = std::clamp(samples_, 0, std::max(0, maxSamples));
+    pGenRenderbuffers(1, &sceneColour_);
+    pBindRenderbuffer(GL_RENDERBUFFER, sceneColour_);
+    pRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, renderW_, renderH_);
+    pGenRenderbuffers(1, &sceneDepth_);
+    pBindRenderbuffer(GL_RENDERBUFFER, sceneDepth_);
+    pRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_DEPTH24_STENCIL8, renderW_, renderH_);
+    pBindRenderbuffer(GL_RENDERBUFFER, 0);
+    pGenFramebuffers(1, &sceneFbo_);
+    pBindFramebuffer(GL_FRAMEBUFFER, sceneFbo_);
+    pFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, sceneColour_);
+    pFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, sceneDepth_);
+    bool complete = pCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glGenTextures(1, &resolveTexture_);
+    glBindTexture(GL_TEXTURE_2D, resolveTexture_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, renderW_, renderH_, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    pGenFramebuffers(1, &resolveFbo_);
+    pBindFramebuffer(GL_FRAMEBUFFER, resolveFbo_);
+    pFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resolveTexture_, 0);
+    complete = complete && pCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    pBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!complete) {
+        SDL_Log("offscreen %dx%d target unavailable; rendering at the window size", renderW_, renderH_);
+        releaseScene();
+        renderW_ = renderH_ = 0;
+        return false;
+    }
+    sceneW_ = renderW_;
+    sceneH_ = renderH_;
+    return true;
+}
+
+void Draw::resolveScene() {
+    pBindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo_);
+    pBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolveFbo_);
+    pBlitFramebuffer(0, 0, sceneW_, sceneH_, 0, 0, sceneW_, sceneH_, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    pBindFramebuffer(GL_FRAMEBUFFER, resolveFbo_);
+}
+
+void Draw::presentScene() {
+    pBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, fbW_, fbH_);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(outX_, outY_, outW_, outH_);
+    pUseProgram(scaleProgram_);
+    pUniform1f(locScaleGamma_, outputGamma_);
+    pUniform4f(locScaleRect_, (float)outX_, (float)outY_, (float)outW_, (float)outH_);
+    pActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, resolveTexture_);
+    const DrawVert triangle[] = {{-1, -1}, {3, -1}, {-1, 3}};
+    pBindBuf(GL_ARRAY_BUFFER, vbo_);
+    pBufferData(GL_ARRAY_BUFFER, sizeof triangle, triangle, GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glEnable(GL_BLEND);
+}
+
 bool Draw::capture(std::vector<uint8_t>& pixels, int& width, int& height) {
-    if (!ready_ || !SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(window_), &width, &height) ||
-        width <= 0 || height <= 0) return false;
-    width -= 2 * outX_;
-    height -= 2 * outY_;
+    if (!ready_) return false;
+    if (renderW_ > 0) {
+        width = renderW_;
+        height = renderH_;
+    } else {
+        if (!SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(window_), &width, &height) ||
+            width <= 0 || height <= 0) return false;
+        width -= 2 * outX_;
+        height -= 2 * outY_;
+    }
     if (width <= 0 || height <= 0) return false;
     flush(width, height, -1, 1, -1, 1, &pixels, false);
     return !pixels.empty();
@@ -543,7 +680,14 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         return (cmd.type == DrawCmd::Clear && (cmd.clearFlags & ColourSurface)) ||
                (cmd.type == DrawCmd::Triangles && !cmd.verts.empty());
     });
-    const bool letterboxed = outX_ > 0 || outY_ > 0;
+    const bool offscreen = renderW_ > 0 && ensureScene();
+    const int viewX = offscreen ? 0 : outX_, viewY = offscreen ? 0 : outY_;
+    if (offscreen) {
+        width = renderW_;
+        height = renderH_;
+    }
+    pBindFramebuffer(GL_FRAMEBUFFER, offscreen ? sceneFbo_ : 0);
+    const bool letterboxed = !offscreen && (outX_ > 0 || outY_ > 0);
     if (letterboxed && colourChanged) {
         glViewport(0, 0, fbW_, fbH_);
         glClearColor(0, 0, 0, 1);
@@ -560,7 +704,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         }
         glScissor(outX_, outY_, width, height);
     }
-    glViewport(outX_, outY_, width, height);
+    glViewport(viewX, viewY, width, height);
     // Map this frame's z extent onto the depth range; larger z is nearer (LEQUAL passes).
     float zMin = 0, zMax = 0;
     bool anyZ = false;
@@ -765,7 +909,8 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     if (colourChanged) framebufferGammaApplied_ = false;
-    const bool applyGamma = outputGamma_ != 1 && (present || capture) && !framebufferGammaApplied_;
+    if (offscreen) framebufferGammaApplied_ = false;
+    const bool applyGamma = !offscreen && outputGamma_ != 1 && (present || capture) && !framebufferGammaApplied_;
     if (applyGamma) {
         // Display gamma follows all blending, without changing the MSAA/depth/stencil target.
         const int framebufferWidth = fbW_ > 0 ? fbW_ : width;
@@ -795,9 +940,18 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         glViewport(outX_, outY_, width, height);
         framebufferGammaApplied_ = true;
     }
+    const bool shotRequested = present && std::getenv("SS_SHOT");
+    if (offscreen && (capture || shotRequested)) resolveScene();
     if (capture) {
         capture->resize((size_t)width * height * 4);
-        glReadPixels(outX_, outY_, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
+        glReadPixels(viewX, viewY, width, height, GL_RGBA, GL_UNSIGNED_BYTE, capture->data());
+        if (offscreen && outputGamma_ != 1) {
+            uint8_t curve[256];
+            for (int i = 0; i < 256; ++i)
+                curve[i] = (uint8_t)std::lround(std::pow(i / 255.0f, outputGamma_) * 255.0f);
+            for (size_t i = 0; i < capture->size(); i += 4)
+                for (int c = 0; c < 3; ++c) (*capture)[i + c] = curve[(*capture)[i + c]];
+        }
     }
     if (const char* shot = present ? std::getenv("SS_SHOT") : nullptr) {
         static int shots = 0;
@@ -808,7 +962,7 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         if (hit) {
             std::vector<unsigned char> buf((size_t)width * (size_t)height * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
-            glReadPixels(outX_, outY_, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
+            glReadPixels(viewX, viewY, width, height, GL_RGB, GL_UNSIGNED_BYTE, buf.data());
             std::ofstream out(path, std::ios::binary);
             out << "P6\n" << width << " " << height << "\n255\n";
             for (int y = height - 1; y >= 0; --y)
@@ -827,5 +981,9 @@ void Draw::flush(int width, int height, float left, float right, float bottom, f
         framebufferGammaApplied_ = false;
     }
     if (letterboxed) glDisable(GL_SCISSOR_TEST);
+    if (offscreen && present) {
+        resolveScene();
+        presentScene();
+    }
     if (present) SDL_GL_SwapWindow(static_cast<SDL_Window*>(window_));
 }
