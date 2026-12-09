@@ -1,6 +1,7 @@
 #include "audio.hpp"
 #include "draw.hpp"
 #include "fsa.hpp"
+#include "game_output.hpp"
 #include "jef.hpp"
 #include "overlay_patch.hpp"
 #include "shape_cache.hpp"
@@ -27008,24 +27009,6 @@ bool parseResolution(const std::string& text, int& width, int& height) {
     return true;
 }
 
-// Screens wider than 16:9 (21:9, 32:9) are pillarboxed to a centred 16:9 image.
-// Anything else fills the framebuffer: 16:9 exactly, or slightly stretched when taller.
-struct OutputRect {
-    int x = 0, y = 0, width = 0, height = 0;
-};
-
-OutputRect fitGameOutput(int framebufferW, int framebufferH) {
-    OutputRect rect{0, 0, framebufferW, framebufferH};
-    if (framebufferW <= 0 || framebufferH <= 0) return rect;
-    const int width = (int)((long long)framebufferH * 16 / 9);
-    // Ignore rounding-sized differences such as 1366x768.
-    if (framebufferW - width > 1) {
-        rect.width = width;
-        rect.x = (framebufferW - width) / 2;
-    }
-    return rect;
-}
-
 // SDL sizes windows in logical units; the pixel density can differ from the display's UI scale.
 int logicalWindowExtent(int pixels, float density) {
     if (!(density > 0)) density = 1;
@@ -28577,11 +28560,15 @@ void applyDisplaySettings() {
     if (g_display.fullscreen) {
         const SDL_DisplayID display = hostWindowDisplay();
         const SDL_DisplayMode* desktop = SDL_GetDesktopDisplayMode(display);
+        const auto desktopPixels = desktop ? modePixels(*desktop) : std::pair<int, int>{0, 0};
+        const OutputRect desktopOutput = fitGameOutput(desktopPixels.first, desktopPixels.second);
+        const bool desktopNeedsBars = desktopOutput.width != desktopPixels.first ||
+                                      desktopOutput.height != desktopPixels.second;
         const bool desktopSize = !g_display.resolutionChosen ||
-            (desktop && modePixels(*desktop) == std::make_pair(g_display.width, g_display.height));
+            (desktop && desktopPixels == std::make_pair(g_display.width, g_display.height));
         SDL_DisplayMode chosen{};
         bool found = false;
-        if (!desktopSize) {
+        if (!desktopSize && !desktopNeedsBars) {
             int count = 0;
             SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &count);
             for (int i = 0; modes && i < count && !found; ++i)
@@ -28591,7 +28578,8 @@ void applyDisplaySettings() {
                 }
             SDL_free(modes);
         }
-        // Borderless at the desktop size, otherwise an exclusive display mode.
+        // Keep non-16:9 displays at their desktop mode so monitor scaling cannot
+        // stretch a 16:9 exclusive mode; the renderer supplies the black bars.
         SDL_SetWindowFullscreenMode(g_window, found ? &chosen : nullptr);
         SDL_SetWindowFullscreen(g_window, true);
     } else {
@@ -29600,7 +29588,7 @@ int main(int argc, char** argv) {
         SDL_SetWindowAspectRatio(window, 16.0f / 9.0f, 16.0f / 9.0f);
     }
     // The compositor or display may not grant the requested size; render at what we got,
-    // pillarboxing displays wider than 16:9.
+    // fitting a centred 16:9 image with black bars where needed.
     OutputRect output{0, 0, screenW, screenH};
     auto refreshFramebufferSize = [&]() {
         int width = 0, height = 0;
