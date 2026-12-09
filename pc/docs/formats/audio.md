@@ -266,8 +266,9 @@ GameMonkey XML table elements (there is no single root element):
   than retail ones, whose volumes are mostly 0.3–0.6.
 - The base file has 258 entity-type entries; the patch archive's copy has 312.
 - Root `Main.gm` calls `Platformer_Mixer_Init` during menu startup, so the
-  data applies to the menu path. A direct host `--level` launch skips that
-  initialization and every type then uses the defaults above.
+  data applies to the menu path. A direct host `--level` launch skips root
+  `Main.gm`, so the host calls `Platformer_Mixer_Init` itself before starting
+  `Platformer_Main`.
 
 ### XML value typing
 

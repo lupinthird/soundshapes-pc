@@ -9808,11 +9808,8 @@ const std::vector<SampleFile>& samplesIn(const std::string& dir) {
     if (found != g_sampleDirs.end()) return found->second;
     std::vector<SampleFile> files;
     if (g_vfs && !dir.empty()) {
-        const std::string prefix = dir.back() == '/' ? dir : dir + "/";
-        for (const std::string& path : g_vfs->list()) {
-            if (path.size() <= prefix.size() || path.compare(0, prefix.size(), prefix) != 0) continue;
-            const std::string file = path.substr(prefix.size());
-            if (file.find('/') != std::string::npos) continue;
+        for (const std::string& path : g_vfs->listDirectory(dir)) {
+            const std::string file = path.substr(path.find_last_of('/') + 1);
             const auto v = file.find('V');
             const auto dot = file.find('.');
             if (v == std::string::npos || dot == std::string::npos || v == 0) continue;
@@ -9825,6 +9822,7 @@ const std::vector<SampleFile>& samplesIn(const std::string& dir) {
             files.push_back(std::move(sample));
         }
     }
+    if (files.empty() && !dir.empty()) std::fprintf(stderr, "audio: no instrument samples in '%s'\n", dir.c_str());
     auto inserted = g_sampleDirs.emplace(dir, std::move(files));
     return inserted.first->second;
 }
@@ -9836,7 +9834,12 @@ std::shared_ptr<const Sample> loadSampleFile(const std::string& path) {
         Sample decoded;
         if (g_vfs) {
             const auto bytes = g_vfs->read(resolved);
-            if (bytes) decoded = g_audio.decode(bytes->data(), bytes->size());
+            if (!bytes) std::fprintf(stderr, "audio: failed to read sample '%s'\n", resolved.c_str());
+            else {
+                decoded = g_audio.decode(bytes->data(), bytes->size());
+                if (decoded.mono.empty())
+                    std::fprintf(stderr, "audio: failed to decode sample '%s' (%zu bytes)\n", resolved.c_str(), bytes->size());
+            }
         }
         found = g_samples.emplace(resolved, std::make_shared<const Sample>(std::move(decoded))).first;
     }
@@ -19531,6 +19534,13 @@ gmVariable startLevel(gmMachine& machine, Vfs& vfs, const std::string& level, co
         if (machine.ExecuteString(text->c_str(), nullptr, true, "Platformer/Main.gm")) return none;
         existing = machine.GetGlobals()->Get(&machine, "Platformer_Main");
     }
+    // Direct launches bypass Main.gm's init, which loads per-entity mixer
+    // volumes and pans from Platformer/mixer.dat.
+    const gmVariable mixerInit = machine.GetGlobals()->Get(&machine, "Platformer_Mixer_Init");
+    if (mixerInit.m_type == GM_FUNCTION &&
+        machine.GetGlobals()->Get(&machine, "__ss_mixerData").m_type != GM_TABLE &&
+        failed(callFunction(machine, (gmFunctionObject*)GM_MOBJECT(&machine, mixerInit.m_value.m_ref),
+                            none, nullptr, 0, nullptr))) return none;
     ensureGlobalVertexBuffers(machine);
     if (existing.m_type != GM_FUNCTION) {
         std::fprintf(stderr, "Platformer_Main is not a function\n");

@@ -21,6 +21,7 @@ public:
     // Text .z assets may retain a file-level zlib stream after archive decoding.
     std::optional<std::string> readText(std::string_view path) const;
     std::vector<std::string> list() const;
+    std::vector<std::string> listDirectory(std::string_view directory) const;
     std::string nativeFileRoot() const;
 
 private:

@@ -359,3 +359,17 @@ std::vector<std::string> Vfs::list() const {
         for (const auto& path : archive->paths) append(path);
     return paths;
 }
+
+std::vector<std::string> Vfs::listDirectory(std::string_view directory) const {
+    std::string prefix = lowerCopy(normalize(directory));
+    while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
+    if (!prefix.empty()) prefix += '/';
+    std::vector<std::string> paths;
+    for (const auto& path : list()) {
+        const std::string key = lowerCopy(path);
+        if (key.starts_with(prefix) && key.size() > prefix.size() &&
+            key.find('/', prefix.size()) == std::string::npos)
+            paths.push_back(path);
+    }
+    return paths;
+}
