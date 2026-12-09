@@ -42,7 +42,7 @@ That is how missing recolouring usually shows up.
 | --- | --- | --- |
 | Editor toolbox icon | `Platformer/images/EntityMenu/Icons/<entityType>.png` (and/or `PS3_…`) | RGBA, 174×174 at PS3 size. Without it, the cell shows the item's label. |
 | Editor outline / ghost | `Platformer/images/outlines/<entityType>.png` | RGBA. |
-| Controller glyphs used in text (`{CROSS}`, `{L1}`, …) | `Platformer/extFont/<NAME>.fsa` or `.png` | See `iconTokenAt` in `gm_run.cpp` for the name list. |
+| Controller glyphs used in text (`{CROSS}`, `{L1}`, …) | `PS3_Platformer/extFont/<NAME>.png` | See `iconTokenAt` in `gm_run.cpp` for the name list. PC (Xbox) glyphs placed at the same path in `pc/overlay` are the default; a Sony controller switches back to the archive's PlayStation glyphs. |
 | Level screenshot | `Platformer/levels/<level>.png` | 640×360, written by the editor’s save screenshot and shown in level lists. |
 
 Textures are loaded with

@@ -316,7 +316,11 @@ std::optional<std::vector<uint8_t>> Vfs::read(std::string_view path) const {
         std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
         return in.bad() ? std::nullopt : std::optional(std::move(bytes));
     }
-    const auto key = lowerCopy(norm);
+    return readArchive(norm);
+}
+
+std::optional<std::vector<uint8_t>> Vfs::readArchive(std::string_view path) const {
+    const auto key = lowerCopy(normalize(path));
     for (auto archive = archives_.rbegin(); archive != archives_.rend(); ++archive) {
         const auto it = archive->byLower.find(key);
         if (it != archive->byLower.end()) return readEntry(*archive, it->second);

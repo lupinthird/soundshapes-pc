@@ -1100,7 +1100,7 @@ struct TexRec {
     int h = 128;
     bool valid = false;
 };
-TexRec ensureTexture(const std::string& path);
+TexRec ensureTexture(const std::string& path, bool archiveOnly = false);
 
 struct Colour {
     float r = 1.0f;
@@ -2014,6 +2014,34 @@ static void closeGamepad(SDL_Gamepad*& pad) {
 static SDL_Gamepad* tryOpenGamepad(SDL_JoystickID id) {
     if (!SDL_IsGamepad(id)) return nullptr;
     return SDL_OpenGamepad(id);
+}
+
+// Text glyphs default to the PC (Xbox) set; Sony pads use the retail PlayStation set.
+static bool g_playstationGlyphs = false;
+constexpr Uint16 kSonyVendorId = 0x054C;
+
+static bool isPlayStationName(const char* name) {
+    if (!name) return false;
+    std::string lower(name);
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    for (const char* key : {"playstation", "dualshock", "dualsense", "sony", "ps3", "ps4", "ps5", "wireless controller"})
+        if (lower.find(key) != std::string::npos) return true;
+    return false;
+}
+
+static bool isPlayStationGamepad(SDL_Gamepad* pad) {
+    switch (SDL_GetGamepadType(pad)) {
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5:
+        return true;
+    default:
+        return SDL_GetGamepadVendor(pad) == kSonyVendorId;
+    }
+}
+
+static bool isPlayStationJoystick(SDL_Joystick* joy) {
+    return SDL_GetJoystickVendor(joy) == kSonyVendorId || isPlayStationName(SDL_GetJoystickName(joy));
 }
 
 static float normAxis(Sint16 raw);
@@ -8866,6 +8894,7 @@ int GM_CDECL gm_videoAspect(gmThread* a_thread) {
 
 void emitQuad(gmTableObject* list, float x1, float y1, float x2, float y2);
 int textureId(const std::string& path);
+int archiveTextureId(const std::string& path);
 int GM_CDECL gm_setNormalFont(gmThread* a_thread);
 int GM_CDECL gm_setHeavyFont(gmThread* a_thread);
 int GM_CDECL gm_setFont(gmThread* a_thread);
@@ -16768,12 +16797,17 @@ float glyphAdvance(int ch, float size) {
     return it->second.adv * size;
 }
 
+// PC controller glyphs in pc/overlay/PS3_Platformer/extFont override the
+// retail PlayStation set, which is read from the archive for Sony pads.
 int iconTexture(const std::string& name) {
-    static std::unordered_map<std::string, int> cache;
-    const auto found = cache.find(name);
-    if (found != cache.end()) return found->second;
-    const int id = textureId("Platformer/extFont/" + name + ".png");
-    cache[name] = id;
+    static std::unordered_map<std::string, int> cache[2];
+    auto& styleCache = cache[g_playstationGlyphs ? 1 : 0];
+    const auto found = styleCache.find(name);
+    if (found != styleCache.end()) return found->second;
+    const std::string path = "PS3_Platformer/extFont/" + name + ".png";
+    int id = g_playstationGlyphs ? archiveTextureId(path) : 0;
+    if (id <= 0) id = textureId(path);
+    styleCache[name] = id;
     return id;
 }
 
@@ -17571,14 +17605,16 @@ void colourGeneratedTexture(std::vector<uint8_t>& rgba, const Colour& fill, cons
     }
 }
 
-TexRec ensureTexture(const std::string& path) {
-    const std::string resolved = resolveTextureAssetPath(path);
-    auto found = g_textures.find(resolved);
+// archiveOnly skips directory overrides such as pc/overlay and reads the retail asset.
+TexRec ensureTexture(const std::string& path, bool archiveOnly) {
+    const std::string resolved = archiveOnly ? path : resolveTextureAssetPath(path);
+    const std::string key = archiveOnly ? "archive:" + resolved : resolved;
+    auto found = g_textures.find(key);
     if (found != g_textures.end() && (found->second.id > 0 || !g_draw || !g_draw->ready())) return found->second;
     TexRec rec;
-    pngSize(resolved.c_str(), rec.w, rec.h);
+    if (!archiveOnly) pngSize(resolved.c_str(), rec.w, rec.h);
     if (g_vfs) {
-        const auto bytes = g_vfs->read(resolved);
+        const auto bytes = archiveOnly ? g_vfs->readArchive(resolved) : g_vfs->read(resolved);
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
         if (bytes && loadPng(bytes->data(), bytes->size(), rgba, w, h)) {
@@ -17591,11 +17627,12 @@ TexRec ensureTexture(const std::string& path) {
             chargePs3Texture("tex:" + resolved, ps3TextureBytes(w, h, bpp, indexed));
         }
     }
-    if (rec.id > 0 || !g_draw || !g_draw->ready()) g_textures[resolved] = rec;
+    if (rec.id > 0 || !g_draw || !g_draw->ready()) g_textures[key] = rec;
     return rec;
 }
 
 int textureId(const std::string& path) { return ensureTexture(path).id; }
+int archiveTextureId(const std::string& path) { return ensureTexture(path, true).id; }
 
 struct StartupScreen {
     const char* path;
@@ -29703,17 +29740,21 @@ int main(int argc, char** argv) {
             // The text-entry box is modal, like the PS3 system keyboard.
         } else if (pad) {
             closeRawJoy();
+            g_playstationGlyphs = isPlayStationGamepad(pad);
             notePad("gamepad", SDL_GetGamepadName(pad));
             pollGamepadButtons(pad);
             pollGamepadAxes(pad);
         } else {
             openRawJoystick();
+            g_playstationGlyphs = false;
             if (g_rawJoy) {
+                g_playstationGlyphs = isPlayStationJoystick(g_rawJoy);
                 notePad("joystick", SDL_GetJoystickName(g_rawJoy));
                 pollRawJoystick(g_rawJoy);
             }
 #ifdef __linux__
             else if (openLinuxPad()) {
+                g_playstationGlyphs = isPlayStationName(g_linuxPad.name);
                 notePad("js", g_linuxPad.name);
                 pollLinuxPad();
             }
