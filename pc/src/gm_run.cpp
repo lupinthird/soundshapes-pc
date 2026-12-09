@@ -1,5 +1,6 @@
 #include "audio.hpp"
 #include "draw.hpp"
+#include "directional_input.hpp"
 #include "fsa.hpp"
 #include "game_output.hpp"
 #include "jef.hpp"
@@ -1439,6 +1440,7 @@ std::unordered_map<std::string, int> g_keyCode;
 std::unordered_map<int, bool> g_keyDown;
 std::unordered_map<int, bool> g_keyboardDown;
 std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> g_gamepadDown{};
+DirectionalInput g_directions;
 int g_keySeq = 155;
 float g_padX = 0, g_padY = 0, g_padRX = 0, g_padRY = 0;
 bool g_inputEnabled = true;
@@ -1584,6 +1586,28 @@ bool keyDown(int code) {
 }
 
 void setDown(const char* name, bool down) { g_keyDown[keyOf(nullptr, name)] = down; }
+
+constexpr const char* kDirectionKeys[] = {
+    "JOYSTICK0_LEFT", "JOYSTICK0_RIGHT", "JOYSTICK0_UP", "JOYSTICK0_DOWN"
+};
+
+void updateDirections(DirectionalInput::Source source, DirectionalInput::State state) {
+    g_directions.update(source, state, [](size_t direction, bool down) {
+        // Callbacks can query any direction, not just the one that changed.
+        for (size_t i = 0; i < g_directions.held.size(); ++i)
+            setDown(kDirectionKeys[i], g_directions.held[i]);
+        dispatchProcessKey(kDirectionKeys[direction], down);
+    });
+}
+
+void refreshKeyboardDirections() {
+    updateDirections(DirectionalInput::Keyboard, {
+        g_keyboardDown[SDL_SCANCODE_LEFT] || g_keyboardDown[SDL_SCANCODE_A],
+        g_keyboardDown[SDL_SCANCODE_RIGHT] || g_keyboardDown[SDL_SCANCODE_D],
+        g_keyboardDown[SDL_SCANCODE_UP] || g_keyboardDown[SDL_SCANCODE_W],
+        g_keyboardDown[SDL_SCANCODE_DOWN] || g_keyboardDown[SDL_SCANCODE_S]
+    });
+}
 
 void refreshActionKeys() {
     const bool jump = g_keyboardDown[SDL_SCANCODE_X] || g_keyboardDown[SDL_SCANCODE_SPACE] ||
@@ -1830,6 +1854,10 @@ const char* keyboardName(int scancode) {
 void hostKey(int scancode, bool down) {
     if (g_keyboardDown[scancode] == down) return;
     g_keyboardDown[scancode] = down;
+    const bool direction = scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_DOWN ||
+                           scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_RIGHT ||
+                           scancode == SDL_SCANCODE_W || scancode == SDL_SCANCODE_S ||
+                           scancode == SDL_SCANCODE_A || scancode == SDL_SCANCODE_D;
     struct Map {
         int scan;
         const char* name;
@@ -1867,7 +1895,7 @@ void hostKey(int scancode, bool down) {
     for (const auto& m : maps) {
         if (m.scan != scancode) continue;
         setDown(m.name, down);
-        if (m.also) setDown(m.also, down);
+        if (m.also && !direction) setDown(m.also, down);
     }
     const char* rawKey = keyboardName(scancode);
     if (rawKey) setDown(rawKey, down);
@@ -1877,22 +1905,19 @@ void hostKey(int scancode, bool down) {
     if (scancode == SDL_SCANCODE_SPACE || scancode == SDL_SCANCODE_X) setDown("KEYBOARD_X", down);
     if (scancode == SDL_SCANCODE_Z) setDown("JOYSTICK0_CROSS", down);
     refreshActionKeys();
+    refreshKeyboardDirections();
     if (!g_machine) return;
     const char* pressed = nullptr;
     if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_Z || scancode == SDL_SCANCODE_SPACE)
         pressed = "JOYSTICK0_ACCEPT";
     else if (scancode == SDL_SCANCODE_ESCAPE) pressed = "JOYSTICK0_CANCEL";
-    else if (scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_W) pressed = "JOYSTICK0_UP";
-    else if (scancode == SDL_SCANCODE_DOWN || scancode == SDL_SCANCODE_S) pressed = "JOYSTICK0_DOWN";
-    else if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_A) pressed = "JOYSTICK0_LEFT";
-    else if (scancode == SDL_SCANCODE_RIGHT || scancode == SDL_SCANCODE_D) pressed = "JOYSTICK0_RIGHT";
     else if (scancode == SDL_SCANCODE_Q) pressed = "JOYSTICK0_L1";
     else if (scancode == SDL_SCANCODE_E) pressed = "JOYSTICK0_R1";
     // Keyboard Return/Z and Escape stand in for CROSS and CIRCLE, which precede their aliases.
     if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_Z) dispatchProcessKey("JOYSTICK0_CROSS", down);
     else if (scancode == SDL_SCANCODE_ESCAPE) dispatchProcessKey("JOYSTICK0_CIRCLE", down);
     if (pressed) dispatchProcessKey(pressed, down);
-    else if (rawKey) dispatchProcessKey(rawKey, down);
+    else if (rawKey && !direction) dispatchProcessKey(rawKey, down);
     const char* typed = nullptr;
     if (scancode == SDL_SCANCODE_X || scancode == SDL_SCANCODE_SPACE) typed = "KEYBOARD_X";
     else if (scancode == SDL_SCANCODE_UP || scancode == SDL_SCANCODE_W) typed = "KEYBOARD_UP";
@@ -1914,15 +1939,19 @@ void hostPadButton(int button, bool down) {
     if (g_gamepadDown[(size_t)button] == down) return;
     const bool wasJump = keyDown(keyOf(nullptr, "KEYBOARD_X"));
     g_gamepadDown[(size_t)button] = down;
+    if (button == SDL_GAMEPAD_BUTTON_DPAD_LEFT || button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ||
+        button == SDL_GAMEPAD_BUTTON_DPAD_UP || button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
+        updateDirections(DirectionalInput::Buttons, {
+            g_gamepadDown[SDL_GAMEPAD_BUTTON_DPAD_LEFT], g_gamepadDown[SDL_GAMEPAD_BUTTON_DPAD_RIGHT],
+            g_gamepadDown[SDL_GAMEPAD_BUTTON_DPAD_UP], g_gamepadDown[SDL_GAMEPAD_BUTTON_DPAD_DOWN]
+        });
+        return;
+    }
     struct Map {
         int button;
         const char* name;
     };
     const Map maps[] = {
-        {SDL_GAMEPAD_BUTTON_DPAD_UP, "JOYSTICK0_UP"},
-        {SDL_GAMEPAD_BUTTON_DPAD_DOWN, "JOYSTICK0_DOWN"},
-        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, "JOYSTICK0_LEFT"},
-        {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "JOYSTICK0_RIGHT"},
         {SDL_GAMEPAD_BUTTON_SOUTH, "JOYSTICK0_CROSS"},
         {SDL_GAMEPAD_BUTTON_EAST, "JOYSTICK0_CIRCLE"},
         {SDL_GAMEPAD_BUTTON_WEST, "JOYSTICK0_SQUARE"},
@@ -1963,8 +1992,20 @@ void hostPadAxis(float x, float y, float rx, float ry) {
     g_padRY = ry;
 }
 
+static void applyStickKeys(float x, float y, float rx, float ry);
+
+static void releasePadInput() {
+    for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
+        hostPadButton(button, false);
+    applyStickKeys(0, 0, 0, 0);
+    updateDirections(DirectionalInput::Hat, {});
+    setDown("JOYSTICK0_L2", false);
+    setDown("JOYSTICK0_R2", false);
+}
+
 static void closeGamepad(SDL_Gamepad*& pad) {
     if (pad) {
+        releasePadInput();
         SDL_CloseGamepad(pad);
         pad = nullptr;
     }
@@ -1982,6 +2023,7 @@ static bool g_loggedPad = false;
 
 static void closeRawJoy() {
     if (!g_rawJoy) return;
+    releasePadInput();
     SDL_CloseJoystick(g_rawJoy);
     g_rawJoy = nullptr;
 }
@@ -2020,8 +2062,6 @@ static void openRawJoystick() {
     }
     SDL_free(ids);
 }
-
-static void applyStickKeys(float x, float y, float rx, float ry);
 
 #ifdef __linux__
 struct LinuxPad {
@@ -2117,20 +2157,7 @@ static void pollLinuxPad() {
     applyStickKeys(x, y, rx, ry);
     const float hx = axisAt(g_linuxPad.ihx, 1.0f);
     const float hy = axisAt(g_linuxPad.ihy, -1.0f);
-    if (hx < -0.5f) {
-        setDown("JOYSTICK0_LEFT", true);
-        setDown("JOYSTICK0_RIGHT", false);
-    } else if (hx > 0.5f) {
-        setDown("JOYSTICK0_RIGHT", true);
-        setDown("JOYSTICK0_LEFT", false);
-    }
-    if (hy < -0.5f) {
-        setDown("JOYSTICK0_DOWN", true);
-        setDown("JOYSTICK0_UP", false);
-    } else if (hy > 0.5f) {
-        setDown("JOYSTICK0_UP", true);
-        setDown("JOYSTICK0_DOWN", false);
-    }
+    updateDirections(DirectionalInput::Hat, {hx < -0.5f, hx > 0.5f, hy > 0.5f, hy < -0.5f});
 }
 #endif
 
@@ -2163,12 +2190,9 @@ static void notePad(const char* kind, const char* name) {
 }
 
 static void pollGamepadButtons(SDL_Gamepad* pad) {
-    static bool prev[32]{};
     const int n = SDL_GAMEPAD_BUTTON_COUNT < 32 ? SDL_GAMEPAD_BUTTON_COUNT : 32;
     for (int i = 0; i < n; ++i) {
         const bool down = SDL_GetGamepadButton(pad, (SDL_GamepadButton)i) != 0;
-        if (down == prev[i]) continue;
-        prev[i] = down;
         hostPadButton(i, down);
     }
 }
@@ -2179,32 +2203,31 @@ static void pollRawJoystick(SDL_Joystick* joy) {
         if (i >= naxes) return 0.0f;
         return sign * normAxis(SDL_GetJoystickAxis(joy, i));
     };
-    hostPadAxis(axis(0, 1.0f), axis(1, -1.0f), axis(2, 1.0f), axis(3, -1.0f));
+    applyStickKeys(axis(0, 1.0f), axis(1, -1.0f), axis(2, 1.0f), axis(3, -1.0f));
     if (naxes > 5) {
         setDown("JOYSTICK0_L2", axis(4, 1.0f) > 0.5f);
         setDown("JOYSTICK0_R2", axis(5, 1.0f) > 0.5f);
     }
     if (SDL_GetNumJoystickHats(joy) > 0) {
         const Uint8 hat = SDL_GetJoystickHat(joy, 0);
-        setDown("JOYSTICK0_UP", (hat & SDL_HAT_UP) != 0);
-        setDown("JOYSTICK0_DOWN", (hat & SDL_HAT_DOWN) != 0);
-        setDown("JOYSTICK0_LEFT", (hat & SDL_HAT_LEFT) != 0);
-        setDown("JOYSTICK0_RIGHT", (hat & SDL_HAT_RIGHT) != 0);
+        updateDirections(DirectionalInput::Hat, {
+            (hat & SDL_HAT_LEFT) != 0, (hat & SDL_HAT_RIGHT) != 0,
+            (hat & SDL_HAT_UP) != 0, (hat & SDL_HAT_DOWN) != 0
+        });
     }
-    static bool prev[32]{};
     const int nbtn = SDL_GetNumJoystickButtons(joy);
     const int n = nbtn < 32 ? nbtn : 32;
     for (int i = 0; i < n; ++i) {
         const bool down = SDL_GetJoystickButton(joy, i) != 0;
-        if (down == prev[i]) continue;
-        prev[i] = down;
         hostJoystickButton(i, down);
     }
 }
 
 static void adoptGamepad(SDL_Gamepad*& pad, SDL_JoystickID id) {
+    if (pad && SDL_GetGamepadID(pad) == id) return;
     SDL_Gamepad* g = tryOpenGamepad(id);
     if (!g) return;
+    closeRawJoy();
     closeGamepad(pad);
     pad = g;
 }
@@ -2241,40 +2264,16 @@ static void hostJoystickButton(int button, bool down) {
 }
 
 static void applyStickKeys(float x, float y, float rx, float ry) {
-    hostPadAxis(x, y, rx, ry);
     const float dead = 0.2f;
-    if (x < -dead) {
-        setDown("JOYSTICK0_LEFT", true);
-        setDown("JOYSTICK0_RIGHT", false);
-        setDown("JOYSTICK0_LS_LEFT", true);
-        setDown("JOYSTICK0_LS_RIGHT", false);
-    } else if (x > dead) {
-        setDown("JOYSTICK0_RIGHT", true);
-        setDown("JOYSTICK0_LEFT", false);
-        setDown("JOYSTICK0_LS_RIGHT", true);
-        setDown("JOYSTICK0_LS_LEFT", false);
-    } else {
-        setDown("JOYSTICK0_LEFT", false);
-        setDown("JOYSTICK0_RIGHT", false);
-        setDown("JOYSTICK0_LS_LEFT", false);
-        setDown("JOYSTICK0_LS_RIGHT", false);
-    }
-    if (y < -dead) {
-        setDown("JOYSTICK0_DOWN", true);
-        setDown("JOYSTICK0_UP", false);
-        setDown("JOYSTICK0_LS_DOWN", true);
-        setDown("JOYSTICK0_LS_UP", false);
-    } else if (y > dead) {
-        setDown("JOYSTICK0_UP", true);
-        setDown("JOYSTICK0_DOWN", false);
-        setDown("JOYSTICK0_LS_UP", true);
-        setDown("JOYSTICK0_LS_DOWN", false);
-    } else {
-        setDown("JOYSTICK0_DOWN", false);
-        setDown("JOYSTICK0_UP", false);
-        setDown("JOYSTICK0_LS_DOWN", false);
-        setDown("JOYSTICK0_LS_UP", false);
-    }
+    // Radial deadzone: hide resting-stick drift without snapping diagonals to an axis.
+    const bool leftLive = std::hypot(x, y) > dead, rightLive = std::hypot(rx, ry) > dead;
+    hostPadAxis(leftLive ? x : 0, leftLive ? y : 0, rightLive ? rx : 0, rightLive ? ry : 0);
+    const auto stick = DirectionalInput::stick(x, y, g_directions.sources[DirectionalInput::Stick]);
+    setDown("JOYSTICK0_LS_LEFT", stick[DirectionalInput::Left]);
+    setDown("JOYSTICK0_LS_RIGHT", stick[DirectionalInput::Right]);
+    setDown("JOYSTICK0_LS_UP", stick[DirectionalInput::Up]);
+    setDown("JOYSTICK0_LS_DOWN", stick[DirectionalInput::Down]);
+    updateDirections(DirectionalInput::Stick, stick);
     if (rx < -dead) {
         setDown("JOYSTICK0_RS_LEFT", true);
         setDown("JOYSTICK0_RS_RIGHT", false);
@@ -28330,7 +28329,8 @@ void releaseHeldHostInput() {
     for (const int scancode : held) hostKey(scancode, false);
     for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button)
         if (g_gamepadDown[(size_t)button]) hostPadButton(button, false);
-    g_padX = g_padY = g_padRX = g_padRY = 0;
+    applyStickKeys(0, 0, 0, 0);
+    updateDirections(DirectionalInput::Hat, {});
 }
 
 void finishHostIme(bool accepted) {
@@ -29468,11 +29468,13 @@ int main(int argc, char** argv) {
     if (machine.GetGlobals()->Get(&machine, "VIDEOHELPER_DrawCircle").m_type != GM_FUNCTION)
         machine.RegisterLibraryFunction("VIDEOHELPER_DrawCircle", gm_drawCircle);
 
+#ifdef __linux__
     // Kernel js* (xpad / xpadneo) for Xbox USB and Bluetooth. HIDAPI opens the
     // same pad and then reports empty axes, which hid the working joystick.
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "0");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
     SDL_SetHint(SDL_HINT_JOYSTICK_LINUX_CLASSIC, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -29676,17 +29678,12 @@ int main(int argc, char** argv) {
                 y = y * density - output.y;
                 hostMouseEvent(mapped, output.width, output.height);
             }
-            else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) hostPadButton((int)event.gbutton.button, true);
-            else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) hostPadButton((int)event.gbutton.button, false);
-            else if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && pad && event.gaxis.which == SDL_GetGamepadID(pad)) {
-                pollGamepadAxes(pad);
-            } else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN)
-                hostJoystickButton((int)event.jbutton.button, true);
-            else if (event.type == SDL_EVENT_JOYSTICK_BUTTON_UP)
-                hostJoystickButton((int)event.jbutton.button, false);
-            else if (event.type == SDL_EVENT_JOYSTICK_AXIS_MOTION && pad) {
-                SDL_Joystick* joy = SDL_GetGamepadJoystick(pad);
-                if (joy && event.jaxis.which == SDL_GetJoystickID(joy)) pollGamepadAxes(pad);
+            else if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+                     pad && event.gbutton.which == SDL_GetGamepadID(pad)) {
+                hostPadButton((int)event.gbutton.button, event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            } else if ((event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || event.type == SDL_EVENT_JOYSTICK_BUTTON_UP) &&
+                       !pad && g_rawJoy && event.jbutton.which == SDL_GetJoystickID(g_rawJoy)) {
+                hostJoystickButton((int)event.jbutton.button, event.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN);
             }
             else if (event.type == SDL_EVENT_GAMEPAD_ADDED) adoptGamepad(pad, event.gdevice.which);
             else if (event.type == SDL_EVENT_JOYSTICK_ADDED) {
@@ -29705,6 +29702,7 @@ int main(int argc, char** argv) {
         if (g_ime.open) {
             // The text-entry box is modal, like the PS3 system keyboard.
         } else if (pad) {
+            closeRawJoy();
             notePad("gamepad", SDL_GetGamepadName(pad));
             pollGamepadButtons(pad);
             pollGamepadAxes(pad);
