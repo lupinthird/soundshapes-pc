@@ -37,6 +37,19 @@ and then `loadTableFromJsonFile("N.json")`. If both fail, `Main.gm` falls back
 to `setupLevelFromXMLFile` with `N.xml.z` and then `N.xml`. A missing level
 must return null so these fallbacks and the error popup run.
 
+The XML loaders honour the file area like the JSON ones: area 1 reads the
+archives, and area 0 reads save data (old `myLevels/N.xml.z` saves), inflating
+zlib data in either case. The retail archives hold 65 `.xml.z` development
+levels, 44 of them without a JSON counterpart; `--level NAME` loads these through
+the same fallback. Community directories may contain `.ZML` files, the PS3 save
+name for `.xml.z`; see [community-levels.md](../community-levels.md).
+
+Retail `EntityBase.gm` defines `ENTITYBASE_getSocket` inside
+`ENTITYBASE_calculateAndRecordScreenExtents`, so the global exists only after
+an entity registers. Some old levels attach a ground-walking entity before any
+entity registers, so the host runs that function once with a stub entity after
+loading `EntityBase.gm`.
+
 ### Saving
 
 `Main.gm` saves the JSON (compressed) with

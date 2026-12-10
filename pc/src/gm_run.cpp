@@ -490,6 +490,28 @@ bool GM_CDECL machineCallback(gmMachine* machine, gmMachineCommand command, cons
     return false;
 }
 
+// Retail EntityBase.gm defines the global ENTITYBASE_getSocket inside
+// ENTITYBASE_calculateAndRecordScreenExtents, so it exists only after some entity
+// has registered. In older levels (e.g. market1-7) the first registering entity
+// attaches to ground during configure and would call null, aborting the load.
+// Run the enclosing function once with a stub entity, as a prior registration would.
+void defineEntityBaseSocketLookup(gmMachine* machine, const char* path) {
+    const std::string_view entityBase = "Platformer/EntityBase.gm";
+    const std::string_view loaded = path ? path : "";
+    if (loaded.size() != entityBase.size() ||
+        !std::equal(loaded.begin(), loaded.end(), entityBase.begin(), [](char a, char b) {
+            return std::tolower((unsigned char)a) == std::tolower((unsigned char)b);
+        })) return;
+    gmTableObject* globals = machine->GetGlobals();
+    if (globals->Get(machine, "ENTITYBASE_getSocket").m_type == GM_FUNCTION ||
+        globals->Get(machine, "ENTITYBASE_calculateAndRecordScreenExtents").m_type != GM_FUNCTION) return;
+    machine->ExecuteString(
+        "ENTITYBASE_calculateAndRecordScreenExtents({"
+        " getAABBForScreenRegistration = function() { return { minx = 0, miny = 0, maxx = 0, maxy = 0 }; },"
+        " recordScreenExtents = function(minx, miny, maxx, maxy) {} });",
+        nullptr, true, "host:EntityBaseSocket");
+}
+
 int GM_CDECL gm_loadScript(gmThread* a_thread) {
     GM_CHECK_NUM_PARAMS(1);
     gmMachine* machine = a_thread->GetMachine();
@@ -504,6 +526,7 @@ int GM_CDECL gm_loadScript(gmThread* a_thread) {
         return GM_OK;
     }
     const int errors = machine->ExecuteString(text->c_str(), nullptr, true, path);
+    if (!errors) defineEntityBaseSocketLookup(machine, path);
     a_thread->PushInt(errors ? 0 : 1);
     return errors ? GM_EXCEPTION : GM_OK;
 }
@@ -15378,11 +15401,15 @@ int GM_CDECL gm_getProcess(gmThread* a_thread) {
 int GM_CDECL gm_loadXml(gmThread* a_thread) {
     gmMachine* machine = a_thread->GetMachine();
     const char* path = a_thread->ParamString(0, "");
-    if (!g_vfs) {
-        a_thread->Push(gmVariable(GM_NULL, 0));
-        return GM_OK;
+    std::optional<std::string> text;
+    const int area = (int)a_thread->ParamFloatOrInt(1, 1);
+    if (area == 0) {
+        // Old user levels in save data (`myLevels/N.xml.z`) hold zlib-compressed XML.
+        text = readSave(path);
+        if (text && text->size() >= 2 && (*text)[0] == '\x78') text = inflateSaveJson(*text);
+    } else if (g_vfs) {
+        text = g_vfs->readText(path);
     }
-    const auto text = g_vfs->readText(path);
     if (!text || text->empty()) {
         machine->GetLog().LogEntry("missing xml %s", path);
         a_thread->Push(gmVariable(GM_NULL, 0));
@@ -28862,9 +28889,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "failed to open community level directory: %s\n", communityLevels.c_str());
             return 1;
         }
-        const auto levelData = vfs.readText(levelPath + "/" + level + ".json.z");
+        auto levelData = vfs.readText(levelPath + "/" + level + ".json.z");
+        if (!levelData || levelData->empty()) levelData = vfs.readText(levelPath + "/" + level + ".xml.z");
         if (!levelData || levelData->empty()) {
-            std::fprintf(stderr, "missing or invalid community level: %s/%s.ZSN\n",
+            std::fprintf(stderr, "missing or invalid community level: %s/%s.ZSN (or .ZML)\n",
                          communityLevels.c_str(), level.c_str());
             return 1;
         }
@@ -28885,13 +28913,22 @@ int main(int argc, char** argv) {
     g_machine = &machine;
     machine.SetDebugMode(true);
     if (!communityLevels.empty()) {
-        const auto text = vfs.readText(levelPath + "/" + level + ".json.z");
+        // Main.gm falls back from the JSON level to the old XML format, so accept either.
+        auto text = vfs.readText(levelPath + "/" + level + ".json.z");
+        const bool xml = !text || text->empty();
+        if (xml) text = vfs.readText(levelPath + "/" + level + ".xml.z");
         if (!text || text->empty()) {
             std::fprintf(stderr, "failed to read community level: %s\n", level.c_str());
             return 1;
         }
-        size_t at = 0;
-        const gmVariable data = parseJsonValue(&machine, *text, at);
+        gmVariable data(GM_NULL, 0);
+        if (xml) {
+            XmlP parser{*text, 0};
+            data = gmVariable(parseXmlChildren(&machine, parser));
+        } else {
+            size_t at = 0;
+            data = parseJsonValue(&machine, *text, at);
+        }
         gmVariable entities(GM_NULL, 0);
         if (data.m_type == GM_TABLE) {
             auto* table = (gmTableObject*)GM_MOBJECT(&machine, data.m_value.m_ref);

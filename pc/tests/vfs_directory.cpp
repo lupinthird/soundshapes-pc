@@ -33,6 +33,15 @@ int main() {
         std::fputs("Missing directory returned files\n", stderr);
         ok = false;
     }
+
+    const auto community = root / "community";
+    fs::create_directories(community);
+    std::ofstream(community / "OLD.ZML") << "<element key=\"bpm\" value=\"100\"/>";
+    if (!vfs.mountCommunityLevels(community.string()) ||
+        vfs.readText("__community_levels/old.xml.z") != std::optional<std::string>("<element key=\"bpm\" value=\"100\"/>")) {
+        std::fputs("Community .xml.z level did not resolve to its .ZML file\n", stderr);
+        ok = false;
+    }
     fs::remove_all(root);
     return ok ? 0 : 1;
 }

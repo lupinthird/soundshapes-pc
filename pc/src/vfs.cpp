@@ -198,6 +198,13 @@ std::optional<std::string> Vfs::communityFilename(std::string_view path) const {
         if (name.empty() || name == "." || name == "..") return std::nullopt;
         return name + ".ZSN";
     }
+    // Pre-JSON levels were saved as compressed GameMonkey XML; the PS3 save
+    // naming maps ".xml.z" to ".ZML" just as ".json.z" maps to ".ZSN".
+    if (lower.ends_with(".xml.z")) {
+        name.resize(name.size() - 6);
+        if (name.empty() || name == "." || name == "..") return std::nullopt;
+        return name + ".ZML";
+    }
     if (lower.ends_with(".jef") || lower.ends_with(".png")) return name;
     return std::nullopt;
 }
