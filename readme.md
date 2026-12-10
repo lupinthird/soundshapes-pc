@@ -1,6 +1,6 @@
 # Sound Shapes PC host
 
-An unofficial, work-in-progress PC host for **Sound Shapes**, aimed at owners
+An unofficial PC host for **Sound Shapes**, aimed at owners
 of the game on PlayStation Vita, PlayStation 3, or PlayStation 4 who are
 interested in preservation, experimentation, and running it on a PC.
 It is not affiliated with or endorsed by Sony or the original developers.
@@ -8,7 +8,6 @@ It is not affiliated with or endorsed by Sony or the original developers.
 The host runs the game's existing GameMonkey scripts and assets, supplying
 the rendering, audio, input, physics, and native APIs they expect. It is not
 a ground-up recreation of the game. The runtime is **`gm_run`**.
-Compatibility and exact PS3 behavior are still being developed.
 
 **The current asset-loading path targets PS3 data.** Owning the Vita or PS4
 edition does not mean that edition's files have been verified to work here.
