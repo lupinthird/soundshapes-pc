@@ -27982,7 +27982,7 @@ void onlineLoginDone(gmMachine& machine, const online::Response& response) {
 
 online::Request onlineLoginRequest() {
     online::Request request;
-    request.headers.push_back("X-OpenEgg-Client: OpenEgg");
+    request.headers.push_back("X-Corb-Client: SSPC");
     request.post = true;
     if (g_onlineConfig.hasCredentials()) {
         request.url = g_onlineConfig.serverUrl + "/identity/login/account";
