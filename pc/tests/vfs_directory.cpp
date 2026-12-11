@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 int main() {
     namespace fs = std::filesystem;
@@ -31,6 +32,33 @@ int main() {
     }
     if (!vfs.listDirectory("Platformer/sounds/missing").empty()) {
         std::fputs("Missing directory returned files\n", stderr);
+        ok = false;
+    }
+
+    fs::create_directories(root / "PS3_Platformer");
+    fs::create_directories(root / "PS4_Platformer");
+    std::ofstream(root / "Main.gm") << "root";
+    std::ofstream(root / "Platformer/Main.gm") << "shared";
+    std::ofstream(root / "Platformer/Shared.gm") << "shared";
+    std::ofstream(root / "PS3_Platformer/Main.gm") << "ps3";
+    std::ofstream(root / "PS3_Platformer/PS3Fallback.gm") << "ps3";
+    std::ofstream(root / "Platformer/PS3Fallback.gm") << "shared";
+    std::ofstream(root / "PS4_Platformer/Main.gm") << "ps4";
+
+    for (const auto& [path, expected] : {
+             std::pair{"\\platformer\\\\MAIN.GM", "ps4"},
+             std::pair{"Platformer/PS3Fallback.gm", "ps3"},
+             std::pair{"Platformer/Shared.gm", "shared"},
+             std::pair{"PS3_Platformer/Main.gm", "ps3"},
+             std::pair{"Main.gm", "root"}}) {
+        if (vfs.readScript(path) != std::optional<std::string>(expected)) {
+            std::fprintf(stderr, "Incorrect script lookup for '%s'\n", path);
+            ok = false;
+        }
+    }
+    if (vfs.readText("Platformer/Main.gm") != std::optional<std::string>("shared") ||
+        vfs.readScript("Platformer/Missing.gm")) {
+        std::fputs("Script search changed literal text lookup or resolved a missing script\n", stderr);
         ok = false;
     }
 

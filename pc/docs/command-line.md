@@ -31,6 +31,10 @@ not change layout or gameplay.
 | `--community-levels DIR` | See [community-levels.md](community-levels.md). |
 | `--online-config PATH` | Online service settings (default `pc/online.json`). See [online.md](online.md). |
 
+For scripts requested as `Platformer/<path>.gm`, the host searches
+`PS4_Platformer/`, then `PS3_Platformer/`, then `Platformer/`. Explicit
+console paths and root scripts such as `Main.gm` are loaded as requested.
+
 ## Asset tools
 
 Build `ss_assets` with `make -C pc ss_assets`. Its specs and authoring guide are

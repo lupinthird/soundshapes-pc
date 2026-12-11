@@ -521,7 +521,7 @@ int GM_CDECL gm_loadScript(gmThread* a_thread) {
     auto* fn = (gmFunctionObject*)GM_MOBJECT(machine, fnVar->m_value.m_ref);
     auto* vfs = (Vfs*)fn->m_cUserData;
     const char* path = a_thread->ParamString(0, "");
-    const auto text = vfs->readText(path);
+    const auto text = vfs->readScript(path);
     if (!text) {
         machine->GetLog().LogEntry("ERROR: Could not load script %s", path);
         a_thread->PushInt(0);
@@ -6980,7 +6980,7 @@ gmVariable startProcess(gmMachine& machine, const std::string& name, bool replac
         for (char& c : path)
             if (c == '_') c = '/';
         path += ".gm";
-        const auto text = g_vfs->readText(path);
+        const auto text = g_vfs->readScript(path);
         if (!text) {
             machine.GetLog().LogEntry("ERROR: Could not load script %s", path.c_str());
             return none;
@@ -14000,7 +14000,7 @@ int createEntity(gmThread* a_thread, bool isPlayer) {
         for (char& c : path)
             if (c == '_') c = '/';
         path += ".gm";
-        if (const auto text = g_vfs->readText(path)) machine->ExecuteString(text->c_str(), nullptr, true, path.c_str());
+        if (const auto text = g_vfs->readScript(path)) machine->ExecuteString(text->c_str(), nullptr, true, path.c_str());
         fnVar = machine->GetGlobals()->Get(machine, type);
     }
     auto* constructionRoots = entityObjectIDRegistry(machine, "__ss_constructingEntities");
@@ -19557,7 +19557,7 @@ gmVariable startLevel(gmMachine& machine, Vfs& vfs, const std::string& level, co
     }
     gmVariable existing = machine.GetGlobals()->Get(&machine, "Platformer_Main");
     if (existing.m_type != GM_FUNCTION) {
-        const auto text = vfs.readText("Platformer/Main.gm");
+        const auto text = vfs.readScript("Platformer/Main.gm");
         if (!text) {
             std::fprintf(stderr, "failed to read Platformer/Main.gm\n");
             return none;
@@ -28874,7 +28874,7 @@ int main(int argc, char** argv) {
     g_vfs = &vfs;
     loadColoursFromVfs();
 
-    const auto text = vfs.readText(scriptPath);
+    const auto text = vfs.readScript(scriptPath);
     if (!text) {
         std::fprintf(stderr, "failed to read %s\n", scriptPath.c_str());
         return 1;
@@ -29465,7 +29465,7 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("loadScript", gm_loadScript, "GameMonkeyScript", &vfs);
 
     for (const char* dependency : {"Platformer/CoryPopup.gm", "Platformer/ScrollingString.gm"}) {
-        const auto source = vfs.readText(dependency);
+        const auto source = vfs.readScript(dependency);
         if (!source) {
             std::fprintf(stderr, "failed to read %s\n", dependency);
             return 1;
@@ -29481,7 +29481,7 @@ int main(int argc, char** argv) {
         for (const char* dependency : {"Platformer/OfflineLevelsTOC.gm", "Platformer/PatchfileHelper.gm",
                                        "Platformer/DLCHelper.gm", "Platformer/PersistentDataHelper.gm",
                                        "Platformer/CommonCommunityStuff.gm", "Platformer/WatermelonHelperNew.gm"}) {
-            const auto source = vfs.readText(dependency);
+            const auto source = vfs.readScript(dependency);
             if (!source) {
                 std::fprintf(stderr, "failed to read %s\n", dependency);
                 return 1;

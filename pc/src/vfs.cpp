@@ -350,6 +350,16 @@ std::optional<std::string> Vfs::readText(std::string_view path) const {
     return std::string(b->begin(), b->end());
 }
 
+std::optional<std::string> Vfs::readScript(std::string_view path) const {
+    const std::string norm = normalize(path);
+    const std::string key = lowerCopy(norm);
+    if (key.starts_with("platformer/") && key.ends_with(".gm")) {
+        for (const char* prefix : {"PS4_", "PS3_"})
+            if (auto text = readText(prefix + norm)) return text;
+    }
+    return readText(norm);
+}
+
 std::vector<std::string> Vfs::list() const {
     std::vector<std::string> paths;
     std::unordered_set<std::string> seen;
