@@ -93,10 +93,12 @@ stored-size rule above.
   unpacks single-block `.z` files. `Vfs::readText` inflates the file-level
   stream of larger `.z` text files. Binary `read` returns the bytes otherwise
   unchanged.
-- `Vfs::mountAssets` mounts the base archive, then the patch (automatically
-  found next to the base as `patch_data001.psarc`, or given with `--patch`),
-  then every `--assets DIR`. Later mounts win, so an `--assets` directory
-  overrides archived files without repacking.
+- `Vfs::mountAssets` mounts the base archive, then the patches (automatically
+  found next to the base as every `patch_data<N>.psarc`, e.g. `patch_data001`
+  … `patch_data006`, in ascending numeric order with no fixed limit; or given
+  with repeatable `--patch`, which disables discovery), then every
+  `--assets DIR`. Later mounts win, so higher-numbered patches override lower
+  ones and an `--assets` directory overrides archived files without repacking.
 - `pc/src/psarc_extract.cpp` (`make -C pc psarc_extract`) extracts a whole
   archive: `psarc_extract <archive.psarc> <output_dir>`. It rejects absolute
   paths and `..` components.

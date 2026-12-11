@@ -5,7 +5,7 @@
 # patches, edit the scripts there, then run this tool and commit pc/patches.
 #
 # Each overlay script is compared with the retail version gm_run would load
-# (patch_data001.psarc first, then game_data.psarc). The ed scripts contain
+# (patch_dataNNN.psarc from highest to lowest, then game_data.psarc). The ed scripts contain
 # only the PC additions and line numbers, not the retail text; the manifest
 # records SHA-256 checksums of the retail original and the patched result.
 #
@@ -30,7 +30,16 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 archives=("$usrdir/game_data.psarc")
-[ -f "$usrdir/patch_data001.psarc" ] && archives=("$usrdir/patch_data001.psarc" "${archives[@]}")
+# Later patches override earlier ones, so search the highest-numbered first.
+while IFS= read -r -d '' patch; do
+  archives=("$patch" "${archives[@]}")
+done < <(find "$usrdir" -maxdepth 1 -type f -iregex '.*/patch_data[0-9]+\.psarc' -print0 |
+         while IFS= read -r -d '' p; do
+           n=$(basename "$p"); n=${n:10}; n=${n%.*}
+           n=${n#"${n%%[!0]*}"}; n=${n:-0}
+           # Sort by digit count, then digits, so any number length orders numerically.
+           printf '%d\t%s\t%s\0' "${#n}" "$n" "$p"
+         done | LC_ALL=C sort -z -t $'\t' -k1,1n -k2,2 -k3 | cut -z -f3-)
 
 mapfile -d '' scripts < <(find pc/overlay -type f -name '*.gm' -print0 2>/dev/null | sort -z)
 if [ ${#scripts[@]} -eq 0 ]; then

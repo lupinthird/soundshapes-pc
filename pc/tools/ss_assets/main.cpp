@@ -19,7 +19,7 @@ const char* kUsage =
     "\n"
     "Archive options (any command that reads game files):\n"
     "  --psarc PATH    base game_data.psarc (default: $SS_PSARC or gamedata/NPUA80543/USRDIR)\n"
-    "  --patch PATH    patch archive (default: patch_data001.psarc beside the base)\n"
+    "  --patch PATH    patch archive, repeatable (default: every patch_data<N>.psarc beside the base)\n"
     "  --assets DIR    overlay directory, as for gm_run (repeatable)\n"
     "Input paths are read from disk when the file exists, otherwise from the archives.\n"
     "\n"

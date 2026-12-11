@@ -267,7 +267,7 @@ void install(const Vfs& archives, const std::filesystem::path& patchDir,
         if (sha256Hex(originalText) != entry.originalSha) {
             std::fprintf(stderr,
                          "[overlay] PC settings patch not applied: %s does not match the supported game "
-                         "version (it needs the updated game data, including patch_data001.psarc)\n",
+                         "version (it needs the updated game data, including the patch_data*.psarc archives)\n",
                          entry.path.c_str());
             return;
         }

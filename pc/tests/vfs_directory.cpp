@@ -70,6 +70,26 @@ int main() {
         std::fputs("Community .xml.z level did not resolve to its .ZML file\n", stderr);
         ok = false;
     }
+    const auto usrdir = root / "usrdir";
+    fs::create_directories(usrdir / "patch_data003.psarc.d");
+    for (const char* name : {"game_data.psarc", "patch_data010.psarc", "patch_data002.psarc",
+                             "PATCH_DATA001.PSARC", "patch_data006.psarc", "patch_data.psarc",
+                             "patch_dataX01.psarc", "patch_data004.psarc.bak",
+                             "patch_data0000000000012.psarc", "patch_data100000000000000000000.psarc"})
+        std::ofstream(usrdir / name) << "x";
+    std::vector<std::string> patches;
+    std::string error;
+    const std::vector<std::string> expectedPatches = {
+        (usrdir / "PATCH_DATA001.PSARC").string(), (usrdir / "patch_data002.psarc").string(),
+        (usrdir / "patch_data006.psarc").string(), (usrdir / "patch_data010.psarc").string(),
+        (usrdir / "patch_data0000000000012.psarc").string(),
+        (usrdir / "patch_data100000000000000000000.psarc").string()};
+    if (!Vfs::discoverPatchArchives((usrdir / "game_data.psarc").string(), patches, error) ||
+        patches != expectedPatches) {
+        std::fputs("Patch archives were not discovered in ascending numeric order\n", stderr);
+        ok = false;
+    }
+
     fs::remove_all(root);
     return ok ? 0 : 1;
 }

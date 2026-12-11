@@ -15,6 +15,9 @@ public:
     bool mountCommunityLevels(const std::string& dir);
     bool mountAssets(const std::string& base, const std::vector<std::string>& patches,
                      const std::vector<std::string>& directories, bool discoverPatch, std::string& error);
+    // Finds patch_data<N>.psarc beside the base archive, in ascending N order.
+    static bool discoverPatchArchives(const std::string& base, std::vector<std::string>& patches,
+                                      std::string& error);
 
     bool exists(std::string_view path) const;
     std::optional<std::vector<uint8_t>> read(std::string_view path) const;

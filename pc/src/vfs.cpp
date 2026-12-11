@@ -1,6 +1,7 @@
 #include "vfs.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -209,6 +210,46 @@ std::optional<std::string> Vfs::communityFilename(std::string_view path) const {
     return std::nullopt;
 }
 
+bool Vfs::discoverPatchArchives(const std::string& base, std::vector<std::string>& patches,
+                                std::string& error) {
+    patches.clear();
+    error.clear();
+    auto dir = std::filesystem::path(base).parent_path();
+    if (dir.empty()) dir = ".";
+    // PS3 updates add patch_data001, patch_data002, ...; each later patch
+    // overrides earlier ones. Scanning the directory avoids a fixed limit.
+    constexpr std::string_view prefix = "patch_data", suffix = ".psarc";
+    // Patch numbers are kept as digit strings without leading zeros so any
+    // length sorts numerically without overflow.
+    std::vector<std::pair<std::string, std::filesystem::path>> found;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(dir, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const std::string name = lowerCopy(it->path().filename().string());
+        if (name.size() <= prefix.size() + suffix.size() || !name.starts_with(prefix) ||
+            !name.ends_with(suffix))
+            continue;
+        const std::string digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+        if (!std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c); }))
+            continue;
+        std::error_code fileEc;
+        if (!it->is_regular_file(fileEc)) continue;
+        const size_t significant = std::min(digits.find_first_not_of('0'), digits.size() - 1);
+        found.emplace_back(digits.substr(significant), it->path());
+    }
+    if (ec) {
+        error = "failed to inspect patch archives in: " + dir.string();
+        return false;
+    }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
+        if (a.first.size() != b.first.size()) return a.first.size() < b.first.size();
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+    for (auto& [number, path] : found) patches.push_back(path.string());
+    return true;
+}
+
 bool Vfs::mountAssets(const std::string& base, const std::vector<std::string>& patches,
                       const std::vector<std::string>& directories, bool discoverPatch, std::string& error) {
     Vfs mounted;
@@ -220,14 +261,10 @@ bool Vfs::mountAssets(const std::string& base, const std::vector<std::string>& p
     error.clear();
     if (!mount(base)) return false;
     if (patches.empty() && discoverPatch) {
-        const auto patch = std::filesystem::path(base).parent_path() / "patch_data001.psarc";
-        std::error_code ec;
-        const bool present = std::filesystem::exists(patch, ec);
-        if (ec) {
-            error = "failed to inspect patch archive: " + patch.string();
-            return false;
-        }
-        if (present && !mount(patch.string())) return false;
+        std::vector<std::string> discovered;
+        if (!discoverPatchArchives(base, discovered, error)) return false;
+        for (const auto& patch : discovered)
+            if (!mount(patch)) return false;
     }
     for (const auto& patch : patches)
         if (!mount(patch)) return false;

@@ -33,7 +33,8 @@ retail archives:
 
 At startup, `gm_run` looks for `patches/overlay.manifest` beside the
 executable, then in `pc/patches`. For each entry it reads the script the game
-would load (`patch_data001.psarc` before `game_data.psarc`), checks its
+would load (`patch_data<N>.psarc` from highest to lowest, then
+`game_data.psarc`), checks its
 checksum, applies the ed script, checks the result, and writes it to the
 overlay directory above. All entries must succeed or none are written; an
 older or different game version leaves the retail Settings screen in place.

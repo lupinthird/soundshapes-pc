@@ -31,7 +31,7 @@ Commands that read game assets accept a filesystem path or a path relative to
 the archive root, such as `Platformer/levels/campaignTutorial.json.z`. An
 existing disk file is read directly. Archive discovery normally finds
 `gamedata/NPUA80543/USRDIR/game_data.psarc` and its sibling
-`patch_data001.psarc`; use `--psarc PATH`, `--patch PATH`, or repeatable
+`patch_data<N>.psarc` archives (001, 002, …); use `--psarc PATH`, `--patch PATH`, or repeatable
 `--assets DIR` overrides for other locations. `SS_PSARC` can also select the
 base archive.
 
