@@ -92,6 +92,17 @@ loading `EntityBase.gm`.
 Key order is not significant. Retail files are pretty-printed with four-space
 indentation, but any valid JSON loads.
 
+### Legacy play-mode behavior
+
+Levels without `formatVersion`, or with a value below 2, take the retail
+scripts' old-level load path. In play mode that path clears each ground's
+`configureData` to reduce garbage-collection use; the next ground reset then
+rebuilds it without its saved geometry. The PC host preserves registered
+entities' `configureData` during that legacy play-mode clear so their grounds
+remain intact. Unrelated tables, editor loads and format-2 levels retain the
+original clear behavior. This is a PC runtime compatibility divergence; it
+does not modify retail scripts or level files.
+
 ## Coordinates and screens
 
 - The scale unit `SW` is 0.61. A grid cell is `4 × SW` = 2.44 world units.
