@@ -6,6 +6,7 @@
 #include "jef.hpp"
 #include "overlay_patch.hpp"
 #include "shape_cache.hpp"
+#include "sequence_bindings.hpp"
 #include "entity_audio.hpp"
 #include "gmFunctionObject.h"
 #include "gmIncGC.h"
@@ -6175,28 +6176,6 @@ int GM_CDECL gm_seqSetTriggerOnNext(gmThread* a_thread) {
     const bool looped = a_thread->GetNumParams() < 3 || varTruthy(a_thread->Param(2));
     a_thread->Push(addSeqTriggerAt(a_thread->GetMachine(), nextNotePattern(beat), step,
                                    a_thread->Param(1), looped));
-    return GM_OK;
-}
-
-int GM_CDECL gm_sequenceFromTable(gmThread* a_thread) {
-    gmMachine* machine = a_thread->GetMachine();
-    gmTableObject* packed = a_thread->ParamTable(0);
-    gmTableObject* sequence = a_thread->ParamTable(1);
-    if (!packed || !sequence) return GM_EXCEPTION;
-    if (!packed->Count()) {
-        a_thread->PushNull();
-        return GM_OK;
-    }
-    int size = 0;
-    for (int i = 0; i < 16; ++i) {
-        const gmVariable value = packed->Get(i);
-        if (value.m_type != GM_INT) continue;
-        const uint32_t bits = (uint32_t)value.m_value.m_int;
-        for (int j = 0; j < 16; ++j)
-            sequence->Set(machine, size++, gmVariable((int)((bits >> (j * 2)) & 3)));
-    }
-    sequence->Set(machine, "size", gmVariable(size));
-    a_thread->PushTable(sequence);
     return GM_OK;
 }
 
@@ -14908,6 +14887,8 @@ int GM_CDECL gm_notifyEvent(gmThread* a_thread) {
 
 void installEntityBehaviorMethods(gmMachine* machine, gmTableObject* behavior) {
     if (!behavior) return;
+    // Lightweight retail entities omit this method but legacy saves can still contain a sequence.
+    installMethod(machine, behavior, "setupBlankCustomSequence", gm_setupBlankCustomSequence);
     installMethod(machine, behavior, "playSound", gm_entityPlaySound);
     installMethod(machine, behavior, "setGlobalVolume", gm_entityGlobalVolume);
     installMethod(machine, behavior, "getGlobalVolume", gm_entityGlobalVolume);
@@ -23520,7 +23501,13 @@ bool box2dFillContacts(gmMachine* machine, gmTableObject* physics, gmTableObject
             if (fieldFloat(body, machine, "_hostRetired", 0) != 0) continue;
             const gmVariable id = body->Get(machine, "_hostBox2DIdentity");
             if (id.m_type != GM_INT || id.m_value.m_int <= 0 ||
-                !g_box2dProbe->bridge.body(id.m_value.m_int)) return false;
+                !g_box2dProbe->bridge.body(id.m_value.m_int)) {
+                // Shapeless bodies are never mirrored into Box2D and cannot contact anything.
+                std::vector<HostShape> shapes;
+                bodyShapes(machine, body, shapes, true, true);
+                if (shapes.empty()) continue;
+                return false;
+            }
             bodies.emplace(id.m_value.m_int, body);
         }
         return !bodies.empty();
@@ -27995,7 +27982,7 @@ void onlineLoginDone(gmMachine& machine, const online::Response& response) {
 
 online::Request onlineLoginRequest() {
     online::Request request;
-    request.headers.push_back("X-OpenEgg-Client: OpenEgg");
+    request.headers.push_back("X-Corb-Client: SSPC");
     request.post = true;
     if (g_onlineConfig.hasCredentials()) {
         request.url = g_onlineConfig.serverUrl + "/identity/login/account";
