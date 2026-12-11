@@ -103,6 +103,17 @@ Largest script-used gaps by owner:
 - Video (26 missing), Audio (12), and Input (11).
 - SAVEDATA, Input, VMDRAWLIST, STRINGHELPER, KEYBOARD, GameSystem and COLOUR.
 
+## Deliberate PC compatibility divergences
+
+For play-mode levels with no `formatVersion` or a value below 2, retail
+`Main.gm` clears ground `configureData` as a garbage-collection optimization.
+That makes the next ground reset lose its saved geometry. The PC host skips
+that clear only for registered entities' configuration tables in legacy play
+loads; unrelated tables, editor mode and format-2 levels keep retail behavior.
+This keeps old community and development levels playable without patching
+version-specific GameMonkey scripts. See
+[level format notes](formats/level.md#legacy-play-mode-behavior).
+
 ## Car/player colour and motion comparison
 
 Native player drawing (`0x1a17a4`/`0x1a2100`) selects `ground_fill` for the

@@ -7,6 +7,7 @@
 #include "overlay_patch.hpp"
 #include "shape_cache.hpp"
 #include "sequence_bindings.hpp"
+#include "legacy_levels.hpp"
 #include "entity_audio.hpp"
 #include "gmFunctionObject.h"
 #include "gmIncGC.h"
@@ -9760,20 +9761,6 @@ int GM_CDECL gm_occludeUpdates(gmThread*) { return GM_OK; }
 
 int GM_CDECL gm_osDescription(gmThread* a_thread) {
     a_thread->PushNewString("PS3");
-    return GM_OK;
-}
-
-int GM_CDECL gm_clearTable(gmThread* a_thread) {
-    gmTableObject* table = a_thread->ParamTable(0);
-    if (!table) return GM_OK;
-    gmMachine* machine = a_thread->GetMachine();
-    std::vector<gmVariable> keys;
-    gmTableIterator it;
-    for (gmTableNode* node = table->GetFirst(it); node; node = table->GetNext(it)) keys.push_back(node->m_key);
-    // A default gmVariable is uninitialized. Storing it leaves a garbage
-    // reference, and the next screen-change collection segfaults tracing it.
-    const gmVariable nullValue(GM_NULL, 0);
-    for (const gmVariable& key : keys) table->Set(machine, key, nullValue);
     return GM_OK;
 }
 
@@ -29316,7 +29303,7 @@ int main(int argc, char** argv) {
     machine.RegisterLibraryFunction("SetIsOccludingUpdates", gm_occludeUpdates);
     machine.RegisterLibraryFunction("SuperTool", gm_occludeUpdates);
     machine.RegisterLibraryFunction("SYSTEM_GetOSDescription", gm_osDescription);
-    machine.RegisterLibraryFunction("ClearTable", gm_clearTable);
+    machine.RegisterLibraryFunction("ClearTable", legacy_levels::gm_clearTable);
     machine.RegisterLibraryFunction("INSTRUMENT", gm_instrument);
     machine.RegisterLibraryFunction("SEQUENCER", gm_independentSequencer);
     machine.RegisterLibraryFunction("SEQUENCERACTION", gm_stubTable);
